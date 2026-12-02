@@ -668,7 +668,11 @@ pub fn load(
                  once, so more tokens per pass is faster; --draft sets it"));
         }
         if load_mtp {
-            if let Some(note) = draft_too_high(opts.draft, run_draft, config.moe.is_some(), on_disk) {
+            // The draft tuner shortens a length that does not pay; only a
+            // fixed length (AIRUN_DRAFT_FIXED) runs every step at N.
+            let fixed = std::env::var("AIRUN_DRAFT_FIXED").is_ok_and(|v| v.trim() != "0");
+            if let Some(note) = draft_too_high(opts.draft, run_draft, config.moe.is_some(), on_disk)
+                .filter(|_| fixed) {
                 placement_out.notes.push(note);
             }
         }

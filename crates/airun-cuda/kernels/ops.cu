@@ -150,6 +150,113 @@ __global__ __launch_bounds__(ARGMAX_THREADS) void argmax_final_kernel(
         if (bump) *bump += 1;
     }
 }
+// The best `k` logits of each row, for sampling on the host from candidates
+// only (Sampler::sample_sparse): copying a verify's five 248k-wide rows over a
+// PCIe x1 link and selecting there took ~7.6 ms a step.
+//
+// Pass 1: TOPK_CHUNK values of a row per block, TOPK_PER in each thread's
+// registers; k rounds of a block arg-max, the winner's owner dropping it and
+// rescanning its own values. Pass 2: one block per row does the same over the
+// chunks' candidates. Ties go to the smaller index, NaN counts as -inf, and a
+// row short of k finite values pads with (-inf, n). Output: per row k values
+// best first, then k indices.
+#define TOPK_THREADS 128
+#define TOPK_PER 32
+#define TOPK_CHUNK (TOPK_THREADS * TOPK_PER)
+#define TOPK_MAX_K 64
+#define TOPK_MAX_CHUNKS 64
+#define TOPK2_THREADS 256
+#define TOPK2_PER (TOPK_MAX_CHUNKS * TOPK_MAX_K / TOPK2_THREADS)
+
+__device__ __forceinline__ bool topk_better(float a, int ai, float b, int bi) {
+    return a > b || (a == b && ai < bi);
+}
+
+// Block-wide best (value, index); every thread gets it.
+template <int THREADS>
+__device__ __forceinline__ void topk_block_best(float& best, int& idx) {
+    __shared__ float sb[THREADS / 32];
+    __shared__ int si[THREADS / 32];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (topk_better(ob, oi, best, idx)) { best = ob; idx = oi; }
+    }
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (lane == 0) { sb[warp] = best; si[warp] = idx; }
+    __syncthreads();
+    best = sb[0]; idx = si[0];
+#pragma unroll
+    for (int w = 1; w < THREADS / 32; ++w) {
+        if (topk_better(sb[w], si[w], best, idx)) { best = sb[w]; idx = si[w]; }
+    }
+    __syncthreads();   // sb/si are rewritten next round
+}
+
+// v/id: PER register slots; (lb, lj) is this thread's best slot. Runs k
+// rounds, writing round r's winner to out_v[r]/out_i[r] (thread 0).
+template <int THREADS, int PER>
+__device__ __forceinline__ void topk_rounds(float (&v)[PER], int (&id)[PER], const int k,
+                                            float* __restrict__ out_v, int* __restrict__ out_i, const int n) {
+    float lb = -INFINITY; int li = n; int lj = 0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        if (topk_better(v[j], id[j], lb, li)) { lb = v[j]; li = id[j]; lj = j; }
+    }
+    for (int r = 0; r < k; ++r) {
+        float best = lb; int idx = li;
+        topk_block_best<THREADS>(best, idx);
+        if (threadIdx.x == 0) { out_v[r] = best; out_i[r] = idx < n ? idx : n; }
+        if (li == idx && idx < n) {
+            // This thread owned the winner: drop it and find its next best.
+#pragma unroll
+            for (int j = 0; j < PER; ++j) if (j == lj) { v[j] = -INFINITY; id[j] = n; }
+            lb = -INFINITY; li = n; lj = 0;
+#pragma unroll
+            for (int j = 0; j < PER; ++j) {
+                if (topk_better(v[j], id[j], lb, li)) { lb = v[j]; li = id[j]; lj = j; }
+            }
+        }
+    }
+}
+
+// grid (chunks, rows). part: [rows][chunks][k] values, then the same of ints.
+__global__ __launch_bounds__(TOPK_THREADS) void topk_partial_kernel(
+    const float* __restrict__ x, const int n, const int k, float* __restrict__ part) {
+    const int row = blockIdx.y, chunk = blockIdx.x, chunks = gridDim.x, rows = gridDim.y;
+    const float* xr = x + (size_t)row * n;
+    float v[TOPK_PER]; int id[TOPK_PER];
+#pragma unroll
+    for (int j = 0; j < TOPK_PER; ++j) {
+        const int i = chunk * TOPK_CHUNK + j * TOPK_THREADS + threadIdx.x;
+        float val = i < n ? xr[i] : -INFINITY;
+        if (val != val) val = -INFINITY;
+        v[j] = val; id[j] = i < n ? i : n;
+    }
+    float* ov = part + ((size_t)row * chunks + chunk) * k;
+    int* oi = (int*)(part + (size_t)rows * chunks * k) + ((size_t)row * chunks + chunk) * k;
+    topk_rounds<TOPK_THREADS, TOPK_PER>(v, id, k, ov, oi, n);
+}
+
+// grid rows. out: [rows][k] values, then [rows][k] ints.
+__global__ __launch_bounds__(TOPK2_THREADS) void topk_final_kernel(
+    const float* __restrict__ part, const int chunks, const int n, const int k, float* __restrict__ out) {
+    const int row = blockIdx.x, rows = gridDim.x;
+    const int m = chunks * k;
+    const float* pv = part + (size_t)row * m;
+    const int* pi = (const int*)(part + (size_t)rows * m) + (size_t)row * m;
+    float v[TOPK2_PER]; int id[TOPK2_PER];
+#pragma unroll
+    for (int j = 0; j < TOPK2_PER; ++j) {
+        const int i = j * TOPK2_THREADS + threadIdx.x;
+        v[j] = i < m ? pv[i] : -INFINITY;
+        id[j] = i < m ? pi[i] : n;
+    }
+    topk_rounds<TOPK2_THREADS, TOPK2_PER>(v, id, k, out + (size_t)row * k,
+        (int*)(out + (size_t)rows * k) + (size_t)row * k, n);
+}
+
 // ---------------------------------------------------------------------------
 // RoPE
 // ---------------------------------------------------------------------------
@@ -2814,6 +2921,21 @@ airun_status airun_argmax_map(const void* x, int32_t n, void* out, void* scratch
         (const float*)x, n, (float*)scratch);
     argmax_final_kernel<<<1, ARGMAX_THREADS, 0, stream>>>(
         (const float*)scratch, n, (int32_t*)out, nullptr, (const int32_t*)map, base);
+    AIRUN_CHECK_LAUNCH();
+}
+// Scratch floats airun_topk_rows needs; 0 when the row is too wide.
+int64_t airun_topk_scratch(int32_t rows, int32_t n, int32_t k) {
+    const int chunks = (n + TOPK_CHUNK - 1) / TOPK_CHUNK;
+    if (n <= 0 || chunks > TOPK_MAX_CHUNKS || k <= 0 || k > TOPK_MAX_K) return 0;
+    return (int64_t)2 * rows * chunks * k;
+}
+airun_status airun_topk_rows(const void* x, int32_t rows, int32_t n, int32_t k, void* out, void* scratch,
+                             cudaStream_t stream) {
+    const int chunks = (n + TOPK_CHUNK - 1) / TOPK_CHUNK;
+    if (rows <= 0 || n <= 0 || k <= 0 || k > TOPK_MAX_K || chunks > TOPK_MAX_CHUNKS || !scratch)
+        return AIRUN_ERR_BAD_ARG;
+    topk_partial_kernel<<<dim3(chunks, rows), TOPK_THREADS, 0, stream>>>((const float*)x, n, k, (float*)scratch);
+    topk_final_kernel<<<rows, TOPK2_THREADS, 0, stream>>>((const float*)scratch, chunks, n, k, (float*)out);
     AIRUN_CHECK_LAUNCH();
 }
 airun_status airun_rope(

@@ -16,6 +16,12 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | MTP draft length tuned live from measured step times and per-position acceptance; `--draft N` is the most
+  - 27B, two 5060 Ti, `--draft 6`, temp 0.7: code 76.6 to 80.4 tok/s; chat and a story over 6 seeds 53.0 against 51.6 (fixed 4) and 50.9 (fixed 5). AIRUN_DRAFT_FIXED=1 goes back.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | MTP with temperature or repeat penalty copied 5 whole logit rows to the host every step; now the GPU sends each row's best 64 (top-k kernel)
+  - 27B `serve --parallel 4 -c 248144 --draft 4`, two 5060 Ti (head card on PCIe x1), temp 0.7 + repeat penalty 1.1: step 56.6 to 49 ms; chat 50 to 58.6 tok/s, code 60-68 to 71-80. Same text.
+
 [X] - commit `fb26c66` | `Dspofu` - `Claude` | MTP drafts learn head rows past the 64k prefix from the server's own text (saved per model); chat replies drafted at 22%
   - 27B `--draft 4`, chat replies: 53 to ~69 tok/s once warm. AIRUN_DRAFT_EXTRA=0 goes back.
 
@@ -56,6 +62,14 @@ Newest first. Move an entry between sections instead of duplicating it.
   - Also documents NVFP4 on GPUs without FP4 tensor cores in the README.
 
 ## Warn
+
+- commit `-` | `Dspofu` - `Claude` | 27B chat replies on two 5060 Ti decode at 59-65 tok/s (`--draft 4`/`6`, 400-600 tokens), at the edge of 65; the layer split keeps each GPU idle while the other runs
+  - Step 49 ms where the weights allow ~33: verify matvecs at 80-86% of DRAM bandwidth, the 4 drafts ~4.5 ms serial on the head GPU. Code replies reach 71-80.
+
+- commit `-` | `Dspofu` - `Claude` | The 5070 Ti (PCI bus 06) fell off the bus while serving ("GPU is lost", nvidia-smi); earlier freezes logged TDRs mostly on bus 03 (5060 Ti, display card)
+  - 27B serve `--parallel 4 -c 248144`, twice on 2026-11-25 (after ~40 h, then 1.5 h after a reboot): each time slot 0 in sampled decode (temp 0.7, no MTP) at 86.7k/87.4k context, 265 and 1367 tokens in. No driver event logged. Power/slot or a hung kernel at long context: not separated yet.
+  - Again 2026-11-30 with the card at 250 W and BIOS defaults, at 9.6k-23k context, ~50 s into 100% load (210-235 W, 75 C), PCIe replays 0 up to the loss: not long-context specific.
+  - After that loss, disabling and re-enabling the device left it absent from PCI enumeration (Code 45) until a reboot: the card dropped its link, which points to the card or its power, not to software.
 
 - commit `-` | `Dspofu` - `Claude` | A slot with 2 of 16 KV caches in RAM decoded at 20 tok/s at 128k, slower than one with 8 (37.8); not explained
   - 27B q4_0 `--draft 4`, 5070 Ti: ~280 ms a verify pass, where copying 2 x 151 MB should cost ~15 ms. The current plan avoids it for slot 0.

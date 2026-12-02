@@ -30,7 +30,10 @@ unsafe extern "C" {
     fn airun_argmax(x: *const c_void, n: i32, out: *mut c_void, scratch: *mut c_void,
         bump: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_argmax_map(x: *const c_void, n: i32, out: *mut c_void, scratch: *mut c_void,
-        map: *const c_void, base: i32, stream: ffi::Stream) -> Status;    fn airun_add_rmsnorm(out: *mut c_void, x: *mut c_void, b: *const c_void, weight: *const c_void,
+        map: *const c_void, base: i32, stream: ffi::Stream) -> Status;
+    fn airun_topk_scratch(rows: i32, n: i32, k: i32) -> i64;
+    fn airun_topk_rows(x: *const c_void, rows: i32, n: i32, k: i32, out: *mut c_void, scratch: *mut c_void,
+        stream: ffi::Stream) -> Status;    fn airun_add_rmsnorm(out: *mut c_void, x: *mut c_void, b: *const c_void, weight: *const c_void,
         n: i32, rows: i32, eps: f32, stream: ffi::Stream) -> Status;
     #[allow(clippy::too_many_arguments)]
     fn airun_qk_norm_rope_store(q: *mut c_void, k: *const c_void, v: *const c_void,
@@ -1092,6 +1095,40 @@ pub fn argmax_map(x: *const c_void, n: usize, out: *mut c_void, scratch: *mut c_
     unsafe { ffi::check(airun_argmax_map(x, n as i32, out, scratch, map, base as i32, stream.raw())) }
     #[cfg(not(airun_cuda))]
     { let _ = (x, out, map, stream); Err(CudaError::NotBuiltWithCuda) }
+}
+/// Scratch floats [`topk_rows`] needs for `rows` rows of `n` and `k` picks,
+/// or None when the rows are too wide (over 262144) or `k` is not 1..=64.
+pub fn topk_scratch(rows: usize, n: usize, k: usize) -> Option<usize> {
+    if rows == 0 || n > i32::MAX as usize || rows > i32::MAX as usize || k > 64 {
+        return None;
+    }
+    #[cfg(airun_cuda)]
+    {
+        // SAFETY: pure arithmetic on the arguments.
+        let f = unsafe { airun_topk_scratch(rows as i32, n as i32, k as i32) };
+        (f > 0).then_some(f as usize)
+    }
+    #[cfg(not(airun_cuda))]
+    { let _ = (n, k); None }
+}
+
+/// The best `k` of each of `rows` rows of `n` floats: `out` gets, per row,
+/// the `k` values best first (ties to the smaller index, NaN as -inf), then
+/// after all rows' values the matching i32 indices; a row short of `k`
+/// finite values pads with (-inf, n). `out` holds `2 * rows * k` 4-byte
+/// elements and `scratch` [`topk_scratch`] floats.
+pub fn topk_rows(x: *const c_void, rows: usize, n: usize, k: usize, out: *mut c_void, scratch: *mut c_void,
+                 stream: &Stream) -> Result<()> {
+    if topk_scratch(rows, n, k).is_none() || out.is_null() || scratch.is_null() {
+        return Err(bad_arg(format!("top-{k} of {rows} rows of {n}; this is a bug in the caller")));
+    }
+    #[cfg(airun_cuda)]
+    // SAFETY: x holds rows * n floats, out 2 * rows * k and scratch
+    // topk_scratch(rows, n, k) 4-byte elements, all device memory the caller
+    // owns until the stream's work is done.
+    unsafe { ffi::check(airun_topk_rows(x, rows as i32, n as i32, k as i32, out, scratch, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    { let _ = (x, out, scratch, stream); Err(CudaError::NotBuiltWithCuda) }
 }
 /// `x += b; out = rmsnorm(x) * weight`, per row of `n`: a residual add and the
 /// norm after it in one launch. Identical to [`add`] then [`rmsnorm`].

@@ -91,16 +91,16 @@ pub struct RunArgs {
     #[arg(short = 'b', long)]
     pub batch_size: Option<usize>,
 
-    /// Speculative decoding with the model's own MTP head: tokens drafted per
-    /// step (0 turns it off; default 4 on dense models, 2 on MoE models that
+    /// Speculative decoding with the model's own MTP head: the most tokens
+    /// drafted per step, airun drafting as many as its timings say pay
+    /// (0 turns it off; default 4 on dense models, 2 on MoE models that
     /// fit the GPUs whole, off on MoE models with experts in RAM, where it
-    /// measured slower). Engages only when the sampler is pure
-    /// greedy: --temp 0 AND no penalties (this command defaults to
-    /// --repeat-penalty 1.1, which disables it; pass --repeat-penalty 1.0).
-    /// The drafts are verified by the model itself, so the text is the
-    /// model's greedy text, but the verify runs a small batch: on a near-tie
-    /// it can pick the other token than one-at-a-time decoding. Files
-    /// without a usable MTP head ignore it (a note is printed).
+    /// measured slower). Works with any sampling but mirostat: with
+    /// temperature each draft is taken with the probability the sampler
+    /// gives it, so the text keeps its distribution. The verify runs a small
+    /// batch: on a near-tie greedy text can pick the other token than
+    /// one-at-a-time decoding. Files without a usable MTP head ignore it (a
+    /// note is printed).
     #[arg(long)]
     pub draft: Option<usize>,
 

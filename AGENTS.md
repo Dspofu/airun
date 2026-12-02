@@ -559,6 +559,29 @@ Every one of these has already produced a wrong conclusion here.
 - **With temperature** (`Sampler::sample_draft`): the draft is accepted with
   the probability the sampling chain gives it, else the token comes from the
   distribution without it. Mirostat has no MTP.
+- **Draft length is tuned live** (`DraftTuner`): `--draft N` is the most;
+  each step's wall time per length and each draft position's acceptance
+  (given the ones before it) are running averages, and every 16 steps the
+  length moves by one when the other promises 3% more tokens per ms. An
+  unmeasured length is costed at +5% a draft and its deeper positions taken
+  as likely as the last measured one, so it gets tried. The verify and
+  advance graphs are kept per length (`Spec::parked`). 27B, two 5060 Ti,
+  `--draft 6`: code 76.6 → 80.4 tok/s (settles at 5); chat and a story over
+  6 seeds 53.0 against 51.6 at a fixed 4. A position not reached keeps its
+  rate (decay 0.995 a step) so the tuner does not re-probe every few steps.
+  The loader's "--draft too high" note shows only with a fixed length.
+  `AIRUN_DRAFT_FIXED=1` always drafts N; `AIRUN_DRAFT_TRACE=1` prints each
+  decision.
+- **Sampling from candidates** (`Sampler::sample_sparse`,
+  `ops::topk_rows`): the verify's rows go to the host as their best 64
+  logits, not whole (5 x 248k floats were ~7.6 ms a step on the 27B, its head
+  on a PCIe x1 card). Exact only when every filter before top-k lowers scores
+  (`sparse_rank`): top-k 1..48 or greedy with penalties, no grammar, logprobs,
+  top-n-sigma or raising bias; a row whose kept ranks fall to the 64th value
+  falls back to the full row. Same tokens and draws as the full row
+  (`sparse_sampling_matches_the_full_row`). `AIRUN_NO_SPARSE_SAMPLING=1`.
+  The batched `--parallel` verify and plain sampled decode still copy whole
+  rows.
 - The text follows normal decoding but is not guaranteed identical (near-ties
   in the multi-token kernels).
 - The draft's argmax covers the first 65536 rows of the head

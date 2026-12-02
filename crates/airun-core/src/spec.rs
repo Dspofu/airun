@@ -39,6 +39,10 @@ pub(super) struct Spec {
     picks: DeviceBuffer<i32>,
     picks_host: airun_cuda::PinnedBuffer<i32>,
     scratch: DeviceBuffer<i32>,
+    /// A verify's best logits per row for sparse sampling
+    /// ([`Runtime::verify_candidates`]): values then indices, its scratch,
+    /// and the host copy. None when the vocabulary is too wide for the kernel.
+    topk: Option<(DeviceBuffer<f32>, DeviceBuffer<f32>, airun_cuda::PinnedBuffer<f32>)>,
     /// The head's cache and `pending` describe exactly the first `n_past`
     /// positions. Anything that advances the caches without the head clears it.
     pub(super) synced: bool,
@@ -50,6 +54,11 @@ pub(super) struct Spec {
     mgraph: Option<VerifyGraph>,
     /// [`Runtime::advance_graphed`]'s graphs, by accepted count - 1.
     pub(super) agraphs: Vec<Option<AdvanceGraph>>,
+    /// The verify and advance graphs of the draft lengths not in use, by
+    /// length: vgraph, vsgraph and agraphs hold those of `tuner.now`.
+    pub(super) parked: Vec<(usize, Option<VerifyGraph>, Option<ShardedVerifyGraph>, Vec<Option<AdvanceGraph>>)>,
+    /// Picks the drafts per step (see [`DraftTuner`]).
+    tuner: DraftTuner,
     /// The delta-net commit of a model split across GPUs, one graph per
     /// device and accepted count - 1 ([`Runtime::commit_graphed`]).
     pub(super) cgraphs: Vec<Vec<Option<airun_cuda::Graph>>>,
@@ -151,6 +160,127 @@ impl Spec {
     /// Drops the graph that captured the head cache's address.
     pub(super) fn forget_head_graph(&mut self) {
         self.mgraph = None;
+    }
+}
+
+/// Chooses how many tokens to draft per step, up to `--draft`, by what each
+/// length measures on this machine and this text: tokens a step yields over
+/// the step's wall time. The best length moves with both -- on the 27B over
+/// two 5060 Ti, chat replies ran fastest at 4 drafts (61.5 tok/s against 59.7
+/// at 5) and code at 5-6 (74.7 against 71.9 at 4), and a faster GPU or a
+/// cheaper head moves it again. Each draft position's acceptance (given the
+/// ones before it were taken) and each length's step time are running
+/// averages; a length not measured yet is estimated from its neighbour,
+/// which makes it worth one try. AIRUN_DRAFT_FIXED=1 always drafts `--draft`.
+pub(super) struct DraftTuner {
+    max: usize,
+    now: usize,
+    /// Per draft position: decayed counts of times it was reached and taken.
+    reached: Vec<f64>,
+    taken: Vec<f64>,
+    /// Per length (index k): step milliseconds, once measured.
+    ms: Vec<Option<f64>>,
+    /// Steps seen since the length last changed (the first two at a new
+    /// length capture its graphs).
+    since: usize,
+    fixed: bool,
+}
+
+impl DraftTuner {
+    /// About the last 30 visits' acceptance counts of a position.
+    const DECAY: f64 = 0.967;
+    const IDLE_DECAY: f64 = 0.995;
+    /// Steps between decisions (each length's first two capture graphs), and
+    /// the gain a change must promise.
+    const EVERY: usize = 16;
+    const MARGIN: f64 = 1.03;
+    /// What one more draft is assumed to add to a step before it is measured.
+    const STEP_PER_DRAFT: f64 = 0.05;
+
+    fn new(max: usize) -> Self {
+        let fixed = std::env::var("AIRUN_DRAFT_FIXED").is_ok_and(|v| v.trim() != "0");
+        Self { max, now: max.min(crate::loader::DEFAULT_DRAFT).max(1).min(max.max(1)),
+            reached: vec![0.0; max], taken: vec![0.0; max], ms: vec![None; max + 1], since: 0, fixed }
+    }
+
+    /// One step: `k` drafts verified, the first `accepted` taken, in `ms`.
+    fn observe(&mut self, k: usize, accepted: usize, ms: f64) {
+        // A position reached this step averages over its last ~30 visits;
+        // one not reached keeps its rate and fades over ~400 steps, after
+        // which it is estimated (and so tried) again.
+        let reached = k.min(accepted + 1).min(self.max);
+        for i in 0..self.max {
+            let d = if i < reached { Self::DECAY } else { Self::IDLE_DECAY };
+            self.reached[i] *= d;
+            self.taken[i] *= d;
+            if i < reached {
+                self.reached[i] += 1.0;
+                if i < accepted {
+                    self.taken[i] += 1.0;
+                }
+            }
+        }
+        self.since += 1;
+        // The first step at a new length captures its graphs; a shortened
+        // step near the context's end says nothing about the length.
+        if self.since > 2 && k == self.now && k <= self.max {
+            self.ms[k] = Some(self.ms[k].map_or(ms, |m| 0.75 * m + 0.25 * ms));
+        }
+    }
+
+    /// Tokens a step at `k` drafts is expected to yield.
+    fn yield_at(&self, k: usize) -> f64 {
+        let (mut e, mut p, mut last) = (1.0, 1.0, 0.5);
+        for i in 0..k {
+            // A position not reached lately is taken as often as the one
+            // before it: optimistic, so the tuner tries one more draft when
+            // that would pay, and measures it.
+            let a = if self.reached[i] >= 4.0 { self.taken[i] / self.reached[i] } else { last };
+            last = a;
+            p *= a;
+            e += p;
+        }
+        e
+    }
+
+    /// Milliseconds a step at `k` takes: measured, or the nearest measured
+    /// length's plus STEP_PER_DRAFT of it a draft.
+    fn ms_at(&self, k: usize) -> Option<f64> {
+        if let Some(m) = self.ms[k] {
+            return Some(m);
+        }
+        (1..=self.max).filter_map(|j| self.ms[j].map(|m| (j, m)))
+            .min_by_key(|&(j, _)| j.abs_diff(k))
+            .map(|(j, m)| m * (1.0 + Self::STEP_PER_DRAFT * (k as f64 - j as f64)))
+    }
+
+    /// The length for the next step: the current one or a neighbour.
+    fn choose(&mut self) -> usize {
+        if self.fixed || self.max <= 1 || self.since < Self::EVERY {
+            return self.now;
+        }
+        let rate = |k: usize| self.ms_at(k).map(|m| self.yield_at(k) / m);
+        let Some(here) = rate(self.now) else { return self.now };
+        let mut best = (self.now, here * Self::MARGIN);
+        for k in [self.now - 1, self.now + 1] {
+            if (1..=self.max).contains(&k) {
+                if let Some(r) = rate(k).filter(|&r| r > best.1) {
+                    best = (k, r);
+                }
+            }
+        }
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("AIRUN_DRAFT_TRACE").is_ok()) {
+            let r: Vec<String> = (1..=self.max).map(|k| format!("{k}:{:.1}/{}={}", self.yield_at(k),
+                self.ms[k].map_or("-".into(), |m| format!("{m:.1}")),
+                rate(k).map_or("-".into(), |r| format!("{:.1}", 1000.0 * r)))).collect();
+            eprintln!("draft tuner now {} -> {}  {}", self.now, best.0, r.join(" "));
+        }
+        if best.0 != self.now {
+            self.now = best.0;
+            self.since = 0;
+        }
+        self.now
     }
 }
 
@@ -328,11 +458,19 @@ impl Runtime {
             picks: DeviceBuffer::new(dev, rows)?,
             picks_host: airun_cuda::PinnedBuffer::new(rows)?,
             scratch: DeviceBuffer::new(dev, ops::ARGMAX_SCRATCH)?,
+            topk: match ops::topk_scratch(rows, cfg.vocab_size, crate::sample::SPARSE_CANDIDATES) {
+                Some(f) => Some((DeviceBuffer::new(dev, 2 * rows * crate::sample::SPARSE_CANDIDATES)?,
+                    DeviceBuffer::new(dev, f)?,
+                    airun_cuda::PinnedBuffer::new(2 * rows * crate::sample::SPARSE_CANDIDATES)?)),
+                None => None,
+            },
             synced: false,
             vgraph: None,
             vsgraph: None,
             mgraph: None,
             agraphs: Vec::new(),
+            parked: Vec::new(),
+            tuner: DraftTuner::new(k),
             cgraphs: Vec::new(),
             extra: None,
             rows_hsel: DeviceBuffer::new(dev, self.slots.len().max(1) * cfg.n_embd)?,
@@ -1048,7 +1186,7 @@ impl Runtime {
     /// where the host had waited on each head step in turn. `toks` are the m
     /// tokens after the verify's first, `pos0` the position of the first.
     fn advance_graphed(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
-        let k = self.draft;
+        let k = self.draft_now();
         let m = toks.len();
         let taken = {
             let sp = self.spec.as_mut().expect("set up by spec_init");
@@ -1104,7 +1242,7 @@ impl Runtime {
     /// The advance on the output device's stream; `with_commit` includes the
     /// delta-net commit, which is only capturable when that is the one device.
     fn queue_advance(&mut self, m: usize, toks: &[i32], positions: &[i32], with_commit: bool) -> Result<()> {
-        let k = self.draft;
+        let k = self.draft_now();
         let d = self.model.config.n_embd;
         let row = d * std::mem::size_of::<f32>();
         let si = self.states.len() - 1;
@@ -1131,6 +1269,66 @@ impl Runtime {
         let st = &self.states[si];
         let sp = self.spec.as_mut().expect("set up by spec_init");
         sp.picks.copy_to_host(&mut sp.picks_host.as_mut_slice()[..k], &st.stream)?;
+        Ok(())
+    }
+
+    /// Drafts per step right now (the tuner's choice, at most `--draft`).
+    fn draft_now(&self) -> usize {
+        self.spec.as_ref().map_or(self.draft, |sp| sp.tuner.now.min(self.draft))
+    }
+
+    /// Lets the tuner see a step and switches to the length it picks for the
+    /// next one, swapping in that length's graphs.
+    fn tune_draft(&mut self, k: usize, accepted: usize, ms: f64) {
+        let sp = self.spec.as_mut().expect("set up by spec_init");
+        let before = sp.tuner.now;
+        sp.tuner.observe(k, accepted, ms);
+        let after = sp.tuner.choose();
+        if after == before {
+            return;
+        }
+        let v = sp.vgraph.take();
+        let vs = sp.vsgraph.take();
+        let a = std::mem::take(&mut sp.agraphs);
+        sp.parked.push((before, v, vs, a));
+        if let Some(i) = sp.parked.iter().position(|p| p.0 == after) {
+            let (_, v, vs, a) = sp.parked.swap_remove(i);
+            sp.vgraph = v;
+            sp.vsgraph = vs;
+            sp.agraphs = a;
+        }
+    }
+
+    /// The best [`crate::sample::SPARSE_CANDIDATES`] logits of each of the
+    /// last verify's `n` rows, best first: (token, logit) per row, padded
+    /// with (vocab, -inf). None when the kernel cannot take this vocabulary
+    /// or AIRUN_NO_SPARSE_SAMPLING=1.
+    fn verify_candidates(&mut self, n: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("AIRUN_NO_SPARSE_SAMPLING").is_ok_and(|v| v.trim() != "0")) {
+            return Ok(None);
+        }
+        let vocab = self.model.config.vocab_size;
+        let k = crate::sample::SPARSE_CANDIDATES;
+        let st = self.states.last().expect("a runtime has at least one device");
+        device::set_device(st.device)?;
+        let sp = self.spec.as_mut().expect("set up by spec_init");
+        let Some((out, scratch, host)) = sp.topk.as_mut() else { return Ok(None) };
+        ops::topk_rows(sp.logits.as_ptr(), n, vocab, k, out.as_mut_ptr(), scratch.as_mut_ptr(), &st.stream)?;
+        out.copy_to_host(&mut host.as_mut_slice()[..2 * n * k], &st.stream)?;
+        st.stream.synchronize()?;
+        let h = host.as_slice();
+        Ok(Some((0..n * k).map(|i| (h[n * k + i].to_bits(), h[i])).collect()))
+    }
+
+    /// Every row of the last verify's logits, to the host.
+    fn verify_logits(&self, n: usize, dst: &mut Vec<f32>) -> Result<()> {
+        let vocab = self.model.config.vocab_size;
+        dst.resize(n * vocab, 0.0);
+        let st = self.states.last().expect("a runtime has at least one device");
+        device::set_device(st.device)?;
+        self.sp().logits.copy_to_host(&mut dst[..n * vocab], &st.stream)?;
+        st.stream.synchronize()?;
         Ok(())
     }
 
@@ -1250,7 +1448,7 @@ impl Runtime {
     fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
         self.kv_loan_guard(self.n_past + tokens.len())?;
         let n = tokens.len();
-        let full = n == self.draft + 1 && !graphs_disabled();
+        let full = n == self.draft_now() + 1 && !graphs_disabled();
         if full && self.states.len() > 1 && !shard_graphs_disabled() {
             return self.verify_sharded(tokens);
         }
@@ -1403,7 +1601,7 @@ impl Runtime {
         self.spec_init()?;
         // The prompt's words are the ones a reply most likely repeats.
         self.draft_extend(&hist)?;
-        let k = self.draft;
+        let mut k = self.draft_now();
 
         // The head's cache must cover every cached position; one a plain
         // generation left behind is rebuilt along with the rest.
@@ -1529,7 +1727,12 @@ impl Runtime {
                 let first = self.mtp_run(&[t], self.n_past)?;
                 drafts = self.mtp_chain(first, self.n_past, 1, room)?;
             }
+            let mut last_step: Option<(usize, usize, std::time::Instant)> = None;
             loop {
+                let t0 = std::time::Instant::now();
+                // The last step ran from its verify until these drafts were
+                // ready; the tuner sees it before the next drafts are made.
+                let seen = last_step.take().map(|(kv, acc, at)| (kv, acc, (t0 - at).as_secs_f64() * 1000.0));
                 if self.n_past + 1 + drafts.len() > self.ctx {
                     stop = StopReason::ContextFull;
                     break;
@@ -1537,7 +1740,6 @@ impl Runtime {
                 let p = self.n_past;
                 let mut input = vec![t];
                 input.extend_from_slice(&drafts);
-                let t0 = std::time::Instant::now();
                 let picks = self.verify(&input)?;
                 timing[0] += t0.elapsed().as_secs_f64();
                 // Verifies route experts too: without this, MoE experts in
@@ -1547,28 +1749,40 @@ impl Runtime {
                 let mut sampled = None;
                 if sampling {
                     // The verify left every row's logits on the output device.
+                    // Rows are sampled from their best candidates when that
+                    // is exact (Sampler::sample_sparse); the full rows come
+                    // over only for a row it refuses.
                     let n = input.len();
-                    row_logits.resize(n * vocab, 0.0);
-                    {
-                        let st = self.states.last().expect("a runtime has at least one device");
-                        device::set_device(st.device)?;
-                        self.sp().logits.copy_to_host(&mut row_logits[..n * vocab], &st.stream)?;
-                        st.stream.synchronize()?;
-                    }
+                    let cands = if sampler.sparse_rank().is_some() { self.verify_candidates(n)? } else { None };
+                    let ck = crate::sample::SPARSE_CANDIDATES;
+                    let mut full = false;
                     let mut h = hist.clone();
-                    while a < drafts.len() {
-                        let row = &mut row_logits[a * vocab..(a + 1) * vocab];
-                        let (tok, took) = sampler.sample_draft(row, &h, drafts[a]);
-                        if !took {
+                    loop {
+                        let draft = drafts.get(a).copied();
+                        let sparse = cands.as_ref().and_then(|c| {
+                            let row = &c[a * ck..(a + 1) * ck];
+                            sampler.sample_sparse(row, row[ck - 1].1, vocab, &h, draft)
+                        });
+                        let (tok, took) = match sparse {
+                            Some(r) => r,
+                            None => {
+                                if !full {
+                                    self.verify_logits(n, &mut row_logits)?;
+                                    full = true;
+                                }
+                                let row = &mut row_logits[a * vocab..(a + 1) * vocab];
+                                match draft {
+                                    Some(d) => sampler.sample_draft(row, &h, d),
+                                    None => (sampler.sample(row, &h), false),
+                                }
+                            }
+                        };
+                        if draft.is_none() || !took {
                             sampled = Some(tok);
                             break;
                         }
                         h.push(tok);
                         a += 1;
-                    }
-                    if sampled.is_none() {
-                        let row = &mut row_logits[a * vocab..(a + 1) * vocab];
-                        sampled = Some(sampler.sample(row, &h));
                     }
                 } else {
                     while a < drafts.len() && drafts[a] == picks[a] {
@@ -1577,6 +1791,7 @@ impl Runtime {
                 }
                 drafted += drafts.len();
                 accepted += a;
+                last_step = Some((drafts.len(), a, t0));
 
                 // Hand out the accepted drafts, then the main model's own next
                 // token, stopping wherever plain decoding would.
@@ -1606,6 +1821,10 @@ impl Runtime {
                 let t1 = std::time::Instant::now();
                 if ended.is_none() {
                     self.draft_extend(&[next])?;
+                }
+                if let Some((kv, acc, ms)) = seen {
+                    self.tune_draft(kv, acc, ms);
+                    k = self.draft_now();
                 }
                 let room = k.min(self.ctx.saturating_sub(p + committed + 1));
                 if ended.is_none() && room == k && k > 0 && !graphs_disabled() {
@@ -1654,8 +1873,8 @@ impl Runtime {
         self.draft_save();
         if std::env::var("AIRUN_SPEC_TIMING").is_ok() && steps > 0 {
             let ms = |x: f64| 1000.0 * x / steps as f64;
-            eprintln!("spec step: verify {:.2} ms, commit+absorb {:.2} ms, chain {:.2} ms ({steps} steps)",
-                ms(timing[0]), ms(timing[1]), ms(timing[2]));
+            eprintln!("spec step: verify {:.2} ms, commit+absorb {:.2} ms, chain {:.2} ms ({steps} steps, {drafted} drafted, now {} drafts)",
+                ms(timing[0]), ms(timing[1]), ms(timing[2]), self.draft_now());
         }
         if flush {
             let tail = decoder.flush();
@@ -1673,5 +1892,58 @@ impl Runtime {
             drafted,
             accepted,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DraftTuner;
+
+    /// Simulated steps: draft i is taken with probability acc[i] given the
+    /// ones before it, and a step at k drafts costs ms[k]. The tuner must
+    /// settle on the length with the most tokens per millisecond, from above
+    /// and from below, and move when the text changes.
+    #[test]
+    fn draft_tuner_settles_on_the_fastest_length() {
+        fn run(t: &mut DraftTuner, acc: &[f64], ms: &[f64], steps: usize, seed: &mut u64) -> Vec<usize> {
+            let mut used = vec![0usize; ms.len()];
+            for _ in 0..steps {
+                let k = t.now;
+                let mut a = 0;
+                while a < k {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    if ((*seed >> 33) as f64 / (1u64 << 31) as f64) >= acc[a] { break; }
+                    a += 1;
+                }
+                used[k] += 1;
+                t.observe(k, a, ms[k]);
+                t.choose();
+            }
+            used
+        }
+        let best = |acc: &[f64], ms: &[f64]| (1..ms.len()).max_by(|&x, &y| {
+            let y_of = |k: usize| (0..k).fold((1.0, 1.0), |(e, p), i| (e + p * acc[i], p * acc[i])).0;
+            (y_of(x) / ms[x]).total_cmp(&(y_of(y) / ms[y]))
+        }).unwrap();
+        let ms = [0.0, 41.0, 43.6, 45.9, 49.7, 52.4, 58.3];
+        let chat = [0.62, 0.6, 0.6, 0.55, 0.5, 0.5];
+        let code = [0.8, 0.85, 0.85, 0.85, 0.8, 0.8];
+        let mut seed = 7;
+        for (acc, start) in [(&chat, 6), (&code, 6), (&chat, 2), (&code, 2)] {
+            let mut t = DraftTuner::new(6);
+            t.now = start;
+            t.fixed = false;
+            run(&mut t, acc, &ms, 400, &mut seed);
+            let used = run(&mut t, acc, &ms, 400, &mut seed);
+            let want = best(acc, &ms);
+            assert!(used[want] > 300 || used[want] + used[want.saturating_sub(1)].max(used[(want + 1).min(6)]) > 360,
+                "start {start}: best {want}, used {used:?}");
+        }
+        // The text changes from chat to code: the tuner follows.
+        let mut t = DraftTuner::new(6);
+        t.fixed = false;
+        run(&mut t, &chat, &ms, 400, &mut seed);
+        let used = run(&mut t, &code, &ms, 600, &mut seed);
+        assert!(used[best(&code, &ms)] > 300, "{used:?}");
     }
 }

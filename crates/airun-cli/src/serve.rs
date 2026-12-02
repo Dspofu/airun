@@ -91,8 +91,10 @@ pub struct ServeArgs {
     #[arg(short = 'b', long)]
     pub batch_size: Option<usize>,
 
-    /// Speculative decoding with the model's own MTP head: tokens drafted per
-    /// step. Off unless given; the load says when the model has a head and
+    /// Speculative decoding with the model's own MTP head: the most tokens
+    /// drafted per step; airun times each length on the running text and
+    /// drafts as many as pay (AIRUN_DRAFT_FIXED=1 always drafts this many).
+    /// Off unless given; the load says when the model has a head and
     /// how many drafts suit it. The drafts are verified by the model, and
     /// sampling keeps its distribution, but the verify runs in a small
     /// batch: on a near-tie the text can differ from one-at-a-time decoding.

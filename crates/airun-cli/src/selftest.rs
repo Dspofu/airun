@@ -2332,6 +2332,7 @@ fn test_attention(device: i32, stream: &Stream, report: &mut Report) -> Result<(
     test_qsa(device, stream, report)?;
     test_fused_prologue(device, stream, report)?;
     test_argmax(device, stream, report)?;
+    test_topk(device, stream, report)?;
     for kv in [ops::KvType::Q8_0, ops::KvType::Q4_0] {
         test_kv_quant(device, stream, report, kv)?;
         test_kv_quant_prefill_raw(device, stream, report, kv)?;
@@ -2443,6 +2444,48 @@ fn test_argmax(device: i32, stream: &Stream, report: &mut Report) -> Result<()> 
     ops::argmax(d.as_ptr(), cases[0].len(), out.as_mut_ptr(), scratch.as_mut_ptr(), bump.as_mut_ptr(), stream)?;
     let bumped = bump.to_vec(stream)?[0];
     report.case("argmax position bump", format!("41 -> {bumped}"), bumped == 42 && out.to_vec(stream)?[0] == cpu(&cases[0]));
+    Ok(())
+}
+/// GPU top-k per row (sparse sampling's candidates) against a CPU sort:
+/// same values and indices in the same order, ties to the smaller index, NaN
+/// as -inf, short rows padded with (-inf, n).
+fn test_topk(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    let cpu = |v: &[f32], k: usize| -> (Vec<f32>, Vec<i32>) {
+        let key = |x: f32| if x.is_nan() { f32::NEG_INFINITY } else { x };
+        let mut ids: Vec<usize> = (0..v.len()).collect();
+        ids.sort_by(|&a, &b| key(v[b]).total_cmp(&key(v[a])).then(a.cmp(&b)));
+        let mut vals: Vec<f32> = ids.iter().take(k).map(|&i| key(v[i])).collect();
+        let mut idx: Vec<i32> = ids.iter().take(k).map(|&i| i as i32).collect();
+        // The GPU marks -inf entries as padding (index n).
+        for j in 0..idx.len() {
+            if vals[j] == f32::NEG_INFINITY { idx[j] = v.len() as i32; }
+        }
+        while vals.len() < k { vals.push(f32::NEG_INFINITY); idx.push(v.len() as i32); }
+        (vals, idx)
+    };
+    let mut rng = Rng::new(0x70_9C);
+    let mut bad = 0;
+    let mut total = 0;
+    for &(rows, n, k) in &[(5usize, 248_320usize, 64usize), (1, 151_936, 40), (3, 4097, 64), (2, 50, 64), (4, 262_144, 1)] {
+        let mut x = rng.floats(rows * n);
+        if n > 1000 {
+            // Ties across chunks, a NaN, and maxima at both ends.
+            x[17] = 9.0; x[n - 1] = 9.0; x[5000.min(n - 2)] = 9.0; x[3] = f32::NAN;
+        }
+        let d = DeviceBuffer::from_slice(device, &x, stream)?;
+        let out = DeviceBuffer::<f32>::new(device, 2 * rows * k)?;
+        let scratch = DeviceBuffer::<f32>::new(device, ops::topk_scratch(rows, n, k).expect("fits"))?;
+        ops::topk_rows(d.as_ptr(), rows, n, k, out.as_mut_ptr(), scratch.as_mut_ptr(), stream)?;
+        let got = out.to_vec(stream)?;
+        for r in 0..rows {
+            total += 1;
+            let (wv, wi) = cpu(&x[r * n..(r + 1) * n], k);
+            let gv = &got[r * k..(r + 1) * k];
+            let gi: Vec<i32> = got[rows * k + r * k..rows * k + (r + 1) * k].iter().map(|f| f.to_bits() as i32).collect();
+            if gv != wv.as_slice() || gi != wi { bad += 1; }
+        }
+    }
+    report.case("top-k rows on the GPU match a sort", format!("{bad} of {total} rows differ"), bad == 0);
     Ok(())
 }
 /// The fused attention prologue must reproduce rmsnorm, rope and kv_store run

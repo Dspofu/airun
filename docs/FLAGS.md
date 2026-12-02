@@ -36,7 +36,7 @@ airun selftest    check the GPU kernels against the Rust reference
 | `--prefer <what>` | `balanced` | What the automatic context favours when the GPUs differ in speed: `speed`, `balanced` or `context`. See [Automatic context](#automatic-context). |
 | `--no-fallback` | off | Errors instead of lowering batch or context to fit. Useful in automated tests. |
 | `--expert-cache <N>` | all | MoE only: how many experts per layer stay in VRAM; the others are read from the file when the model asks for them. |
-| `--draft <N>` | see [MTP](#mtp-faster-generation) | How many tokens the MTP head drafts per step. `0` turns it off. |
+| `--draft <N>` | see [MTP](#mtp-faster-generation) | The most tokens the MTP head drafts per step; airun drafts as many as its timings say pay. `0` turns it off. |
 | `--mtp <file>` | — | The MTP head in a separate file. See [MTP](#mtp-faster-generation). |
 | `--mmproj <file>` | — | The model's vision encoder. See [Images](#images). |
 | `--image-max-tokens <N>` | `1024` | Maximum tokens an image may take. |
@@ -78,9 +78,16 @@ them at once. The ones it approves come for free.
   ones above). On the 27B, `--draft 4` takes `serve` from 48 to 108 tok/s.
 - **Gain:** on the 27B, 26 → 68 tok/s greedy (`--temp 0`) and 25.7 → 47.2
   tok/s with `--temp 0.7`.
+- **`--draft N` is a ceiling.** airun times each step and counts how often
+  each draft is taken, and drafts as many (1 to N) as give the most tokens per
+  second on the text being written: chat replies usually settle at 4, code at
+  5. On the 27B with `--draft 6`, code went from 76.6 to 80.4 tok/s against a
+  fixed 4. `AIRUN_DRAFT_FIXED=1` drafts N every step.
 - **Works with any sampling except mirostat.** With temperature, each draft is
   accepted with the probability the model gives it, so the text follows the
-  same distribution as before; MTP only changes the speed.
+  same distribution as before; MTP only changes the speed. With top-k on (the
+  default 40) only each row's best 64 scores leave the GPU, which saved ~7 ms
+  a step on the 27B (`AIRUN_NO_SPARSE_SAMPLING=1` copies whole rows).
 - **In greedy mode** the text may, rarely, come out different from decoding
   without MTP: the check adds the numbers in another order, and on a near-tie
   the choice flips.
@@ -711,6 +718,9 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_KV_RAM_FEWEST=1` | With `--parallel` and KV in RAM, lays the layers out with the fewest slot caches moved, instead of every slot's but slot 0's (then brought back where they fit). More slots stay in VRAM, fewer layers sit on the fastest GPU. |
 | `AIRUN_NO_SPLIT_VERIFY=1` | MTP verify attention (several tokens over one cache) goes back to the prefill kernel, which reads the whole context per block: 27B at 25k tokens, 52.8 → 34.2 tok/s. |
 | `AIRUN_DRAFT_EXTRA=<n>` | Head rows the MTP draft keeps for tokens past its 64k-row prefix that prompts and replies used (default 8192; 0 drafts from the prefix only). Learned while serving and saved next to the expert profiles as `<model>-<size>.draft`; `AIRUN_DRAFT_PROFILE=<path>` puts the file elsewhere, `off` neither reads nor writes it. |
+| `AIRUN_DRAFT_FIXED=1` | MTP drafts exactly `--draft` tokens every step instead of the length its timings pick. |
+| `AIRUN_DRAFT_TRACE=1` | Prints each draft-length decision: expected tokens, measured step time and rate per length. |
+| `AIRUN_NO_SPARSE_SAMPLING=1` | MTP with temperature or penalties copies every verified row's logits to the host instead of the best 64 the GPU selects. |
 | `AIRUN_NO_MMA_VERIFY=1` | MTP verify attention runs on FP32 math (one warp per token) instead of fp16 tensor cores. At long context it costs about one decode attention per verified token: 27B with `--draft 4`, q4_0 cache at 128k, 72.8 → 32.2 tok/s. |
 | `AIRUN_RAM_ON_GPU=1` | Layers that stay in RAM are always copied to VRAM before running, instead of multiplied on the CPU during generation. |
 | `AIRUN_CPU_THREADS=<n>` | Threads for CPU matmuls (default: one per logical core). On the 13700's DDR5, 8 already saturate the bandwidth. |

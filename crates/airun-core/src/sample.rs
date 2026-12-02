@@ -222,6 +222,10 @@ pub struct Sampler {
     counts: Vec<u32>,
     /// Mirostat's running target surprise.
     mu: f32,
+    /// Vocabulary-sized logits, all -inf between calls, that
+    /// [`Self::sample_sparse`] scatters its candidates into so the penalties
+    /// and DRY run exactly as on a full row.
+    dense: Vec<f32>,
     /// While [`Self::sample_draft`] runs: the drafted token, and whether it
     /// was accepted.
     draft: Option<u32>,
@@ -250,6 +254,7 @@ impl Sampler {
             candidates: Vec::new(),
             counts: Vec::new(),
             mu: 2.0 * 5.0,
+            dense: Vec::new(),
             draft: None,
             draft_accepted: false,
         }
@@ -320,6 +325,97 @@ impl Sampler {
         (tok, self.draft_accepted && tok == draft)
     }
 
+    /// How many of a row's best raw logits [`Self::sample_sparse`] needs to
+    /// reach the same token as [`Self::sample`] on the whole row: Some(rank)
+    /// when every filter before top-k can only lower a score (so no token
+    /// outside the best ones can climb into the kept set) and top-k (or
+    /// greedy, rank 1) truncates before anything looks at the whole
+    /// distribution. None means the full row is needed: no top-k, top-n-sigma
+    /// (reads every logit), mirostat, a grammar, logprobs, a raising bias or
+    /// penalty.
+    pub fn sparse_rank(&self) -> Option<usize> {
+        let p = &self.params;
+        let lowers_only = p.logit_bias.iter().all(|&(_, b)| b <= 0.0)
+            && p.repeat_penalty >= 1.0 && p.presence_penalty >= 0.0 && p.frequency_penalty >= 0.0
+            && p.dry_multiplier >= 0.0;
+        if !lowers_only || p.top_n_sigma > 0.0 || p.mirostat != 0 || self.grammar.is_some()
+            || self.probs.is_some() {
+            return None;
+        }
+        if p.temperature <= 0.0 {
+            Some(1)
+        } else if p.top_k > 0 && p.top_k <= SPARSE_MAX_RANK {
+            Some(p.top_k)
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::sample_draft`] (or [`Self::sample`] with `draft` None) from a
+    /// row's best raw logits only: `cands` holds them (any order) and `bound`
+    /// is the smallest of them, which every token left out is at or below.
+    /// Returns None, having changed nothing, when the result could differ
+    /// from the full row's: a filter pushed one of the kept ranks down to
+    /// `bound`, where a left-out token might tie or beat it. The caller then
+    /// samples the full row. Otherwise the same RNG draws as on the full row
+    /// give the same token.
+    ///
+    /// Copying a verify's five rows of a 248k vocabulary to the host and
+    /// selecting over them took ~7.6 ms a step on the 27B (output head on a
+    /// PCIe x1 card), more than the drafts saved.
+    pub fn sample_sparse(&mut self, cands: &[(u32, f32)], bound: f32, vocab: usize, history: &[u32],
+                         draft: Option<u32>) -> Option<(u32, bool)> {
+        let rank = self.sparse_rank()?;
+        // The filters before top-k, on a full-size row holding only the
+        // candidates; the left-out tokens stay -inf, which every filter keeps.
+        if self.dense.len() != vocab {
+            self.dense.clear();
+            self.dense.resize(vocab, f32::NEG_INFINITY);
+        }
+        for &(t, l) in cands {
+            if let Some(d) = self.dense.get_mut(t as usize) {
+                *d = l;
+            }
+        }
+        let mut dense = std::mem::take(&mut self.dense);
+        self.prefilter(&mut dense, history);
+        self.candidates.clear();
+        for &(t, _) in cands {
+            if let Some(d) = dense.get_mut(t as usize) {
+                self.candidates.push((t, *d));
+                *d = f32::NEG_INFINITY;
+            }
+        }
+        // prefilter may have pushed a history token's -inf further down; any
+        // other entry it touched was a candidate and is reset above.
+        self.dense = dense;
+        // Best first, ties to the smaller id as argmax and the full sort do.
+        self.candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let exact = self.candidates.len() >= rank && self.candidates[rank - 1].1 > bound;
+        if !exact {
+            return None;
+        }
+
+        self.draft = draft;
+        self.draft_accepted = false;
+        let forced = self.budget.as_mut().and_then(BudgetState::forced);
+        let token = match forced {
+            Some(t) => t,
+            None if self.params.temperature <= 0.0 => {
+                let best = self.candidates[0].0;
+                self.draft_accepted = self.draft == Some(best);
+                best
+            }
+            None => self.finish(),
+        };
+        if let Some(b) = &mut self.budget {
+            b.accept(token);
+        }
+        self.draft = None;
+        let took = self.draft_accepted && Some(token) == draft;
+        Some((token, took))
+    }
+
     /// Picks the next token. `logits` is modified in place.
     pub fn sample(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
         let raw = self.probs.is_some().then(|| logits.to_vec());
@@ -345,7 +441,8 @@ impl Sampler {
         token
     }
 
-    fn pick(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
+    /// The filters ahead of truncation: bias, penalties, DRY, top-n-sigma.
+    fn prefilter(&mut self, logits: &mut [f32], history: &[u32]) {
         for &(token, bias) in &self.params.logit_bias {
             if let Some(l) = logits.get_mut(token as usize) {
                 *l += bias;
@@ -374,6 +471,10 @@ impl Sampler {
         if self.params.top_n_sigma > 0.0 {
             apply_top_n_sigma(logits, self.params.top_n_sigma);
         }
+    }
+
+    fn pick(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
+        self.prefilter(logits, history);
 
         if self.params.temperature <= 0.0 {
             let best = argmax(logits);
@@ -388,7 +489,11 @@ impl Sampler {
         self.candidates.clear();
         self.candidates
             .extend(logits.iter().copied().enumerate().map(|(i, l)| (i as u32, l)));
+        self.finish()
+    }
 
+    /// Everything from top-k on, over `self.candidates` (id, filtered logit).
+    fn finish(&mut self) -> u32 {
         // top-k first: it is the cheapest way to cut the candidate set, and
         // sorting the full vocabulary every token would dominate the cost.
         let keep = if self.params.top_k > 0 {
@@ -485,6 +590,13 @@ impl Sampler {
         self.candidates[self.candidates.len() - 1].0
     }
 }
+
+/// The most ranks [`Sampler::sparse_rank`] asks for: top-k up to this many
+/// samples from a row's best [`SPARSE_CANDIDATES`] logits, the rest keeping
+/// room for penalties to push some of those down.
+pub const SPARSE_MAX_RANK: usize = 48;
+/// Candidates per row the GPU hands [`Sampler::sample_sparse`].
+pub const SPARSE_CANDIDATES: usize = 64;
 
 /// `token`'s log-probability under softmax(`logits`) and the `n` best.
 fn token_probs(logits: &[f32], token: u32, n: usize) -> TokenProbs {
@@ -1108,4 +1220,63 @@ mod tests {
             assert!(t < 64, "sampler returned {t} for a 64-token vocabulary");
         }
     }
+
+    /// The best SPARSE_CANDIDATES raw logits must give the very token the
+    /// whole row gives, draws included, whenever sample_sparse accepts them;
+    /// a filter that pushes the kept ranks down to the bound must refuse.
+    #[test]
+    fn sparse_sampling_matches_the_full_row() {
+        let vocab = 3000;
+        let mut rng = Rng::new(11);
+        let history: Vec<u32> = (0..80).map(|i| (i * 37 % 50) as u32).collect();
+        let settings = [
+            SamplingParams { seed: 5, ..Default::default() },
+            SamplingParams { temperature: 0.0, seed: 5, ..Default::default() },
+            SamplingParams { top_k: 20, presence_penalty: 0.5, frequency_penalty: 0.2,
+                dry_multiplier: 0.8, seed: 5, ..Default::default() },
+            SamplingParams { top_k: 40, dynatemp_range: 0.3, xtc_probability: 0.5,
+                logit_bias: vec![(3, -2.0)], seed: 5, ..Default::default() },
+        ];
+        let (mut matched, mut refused) = (0, 0);
+        for params in settings {
+            let mut full = Sampler::new(params.clone());
+            let mut sparse = Sampler::new(params.clone());
+            for step in 0..400 {
+                // Peaked rows, some with the history's tokens on top so the
+                // penalties move the ranks.
+                let row: Vec<f32> = (0..vocab).map(|i| {
+                    let boost = if step % 3 == 0 && i < 50 { 6.0 } else { 0.0 };
+                    rng.next_f32() * 8.0 + boost
+                }).collect();
+                let mut order: Vec<u32> = (0..vocab as u32).collect();
+                order.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+                let cands: Vec<(u32, f32)> = order[..SPARSE_CANDIDATES].iter()
+                    .map(|&t| (t, row[t as usize])).collect();
+                let bound = cands.last().unwrap().1;
+                let draft = Some(order[(step % 4) as usize]);
+                match sparse.sample_sparse(&cands, bound, vocab, &history, draft) {
+                    Some(got) => {
+                        let want = full.sample_draft(&mut row.clone(), &history, draft.unwrap());
+                        assert_eq!(got, want, "step {step}, {params:?}");
+                        matched += 1;
+                    }
+                    None => {
+                        // Refused: both fall back to the full row, in step.
+                        let a = full.sample_draft(&mut row.clone(), &history, draft.unwrap());
+                        let b = sparse.sample_draft(&mut row.clone(), &history, draft.unwrap());
+                        assert_eq!(a, b);
+                        refused += 1;
+                    }
+                }
+                assert!(sparse.dense.iter().all(|&l| l == f32::NEG_INFINITY));
+            }
+        }
+        assert!(matched > 1000, "sparse path taken {matched} times, refused {refused}");
+        // No top-k: the whole distribution matters.
+        let s = Sampler::new(SamplingParams { top_k: 0, ..Default::default() });
+        assert_eq!(s.sparse_rank(), None);
+        let s = Sampler::new(SamplingParams { repeat_penalty: 0.9, ..Default::default() });
+        assert_eq!(s.sparse_rank(), None);
+    }
+
 }

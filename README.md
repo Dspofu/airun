@@ -54,8 +54,10 @@ generating wrong text.
   (MTP). On Qwen4 Flash-Next (78 GB, larger than VRAM) it also beats Strata.
 - **MTP: the model drafts the next tokens with the extra head it already
   ships,** and the main model checks several at once. On the 27B generation
-  almost doubles (26 → 68 tok/s), with or without temperature. The head can
-  come in a separate file (`mtp-*.gguf`, as llama.cpp produces).
+  almost doubles (26 → 68 tok/s), with or without temperature. `--draft N`
+  is a ceiling: airun times its steps and drafts as many tokens as pay on the
+  text at hand. The head can come in a separate file (`mtp-*.gguf`, as
+  llama.cpp produces).
 - **Vision:** with the model's `mmproj`, it reads images (photos, screenshots,
   pages of text). Works in `run` and in the API.
 - **Documents:** the web UI and the API take text files (any encoding) and
