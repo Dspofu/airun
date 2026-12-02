@@ -16,10 +16,10 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | MTP draft length tuned live from measured step times and per-position acceptance; `--draft N` is the most
+[X] - commit `d4b700c` | `Dspofu` - `Claude` | MTP draft length tuned live from measured step times and per-position acceptance; `--draft N` is the most
   - 27B, two 5060 Ti, `--draft 6`, temp 0.7: code 76.6 to 80.4 tok/s; chat and a story over 6 seeds 53.0 against 51.6 (fixed 4) and 50.9 (fixed 5). AIRUN_DRAFT_FIXED=1 goes back.
 
-[X] - commit `pending` | `Dspofu` - `Claude` | MTP with temperature or repeat penalty copied 5 whole logit rows to the host every step; now the GPU sends each row's best 64 (top-k kernel)
+[X] - commit `d4b700c` | `Dspofu` - `Claude` | MTP with temperature or repeat penalty copied 5 whole logit rows to the host every step; now the GPU sends each row's best 64 (top-k kernel)
   - 27B `serve --parallel 4 -c 248144 --draft 4`, two 5060 Ti (head card on PCIe x1), temp 0.7 + repeat penalty 1.1: step 56.6 to 49 ms; chat 50 to 58.6 tok/s, code 60-68 to 71-80. Same text.
 
 [X] - commit `fb26c66` | `Dspofu` - `Claude` | MTP drafts learn head rows past the 64k prefix from the server's own text (saved per model); chat replies drafted at 22%
