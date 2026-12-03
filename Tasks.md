@@ -16,10 +16,10 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `/props` and `/slots` said `total_slots: 1` and speculative off whatever `--parallel` and `--draft` were; clients sizing their queue from them saw one slot
+[X] - commit `3fe3354` | `Dspofu` - `Claude` | `/props` and `/slots` said `total_slots: 1` and speculative off whatever `--parallel` and `--draft` were; clients sizing their queue from them saw one slot
   - Now `total_slots` is `--parallel`, `/slots` lists one entry per slot (busy and last request each) and both report MTP drafting. "processing" in /hardware no longer goes false while another request still runs.
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `serve`: a short job (max_tokens <= 64, prompt <= 4096) arriving during a reply now runs alone ahead of it instead of batching both without MTP
+[X] - commit `3fe3354` | `Dspofu` - `Claude` | `serve`: a short job (max_tokens <= 64, prompt <= 4096) arriving during a reply now runs alone ahead of it instead of batching both without MTP
   - 27B, an ~880-token title prompt every 2.5 s during a 1500-token reply: 44.0 to 47.1 tok/s. Small: MTP already resumed after each batched stretch.
 
 [X] - commit `4628ea4` | `Dspofu` - `Claude` | `serve --parallel N`: a request for another chat took slot 0 (the only one all in VRAM) and evicted the conversation there
