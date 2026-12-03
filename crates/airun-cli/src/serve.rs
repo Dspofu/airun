@@ -27,7 +27,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use airun_core::grammar::{Grammar, json_object_grammar, json_schema_grammar};
 use airun_core::{ProbsSink, Runtime, Sampler, SamplingParams, TokenProbs, loader};
@@ -205,9 +205,12 @@ pub struct ServeArgs {
     pub pooling: Option<String>,
 }
 
-/// What the last request asked for and how far it got, for `/slots`.
+/// What a slot's last request asked for and how far it got, for `/slots`.
+/// These are the server's view of its --parallel slots: a request takes the
+/// first free one while it runs, whichever KV slot the scheduler gives it.
 #[derive(Default)]
 struct SlotInfo {
+    busy: bool,
     id_task: u64,
     n_prompt_tokens: usize,
     n_prompt_tokens_processed: usize,
@@ -244,9 +247,12 @@ struct AppState {
     /// when the template does not render.
     thinking: Thinking,
     ctx: usize,
-    processing: AtomicBool,
+    /// Requests generating now.
+    processing: AtomicUsize,
     tasks: AtomicU64,
-    slot: std::sync::Mutex<SlotInfo>,
+    slots: std::sync::Mutex<Vec<SlotInfo>>,
+    /// MTP drafts (a head and --draft above 0).
+    speculative: bool,
     reasoning_budget: Option<usize>,
     reasoning_budget_message: String,
     /// --reasoning and --reasoning-effort.
@@ -690,10 +696,10 @@ pub fn run(args: ServeArgs) -> Result<()> {
     let props = json!({
         // llama-server's
         "default_generation_settings": {
-            "params": generation_settings(&defaults),
+            "params": generation_settings(&defaults, runtime.speculates()),
             "n_ctx": ctx,
         },
-        "total_slots": 1,
+        "total_slots": args.parallel.max(1),
         "model_alias": model_name,
         "model_ftype": ftype,
         "model_path": model_path,
@@ -764,6 +770,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
     });
 
     let tokenizer = Arc::clone(&runtime.tokenizer);
+    let speculative = runtime.speculates();
     let shared_rt = Arc::new(Mutex::new(runtime));
     let sched = (args.parallel > 1).then(|| std::sync::Mutex::new(crate::sched::spawn(Arc::clone(&shared_rt))));
     let state = Arc::new(AppState {
@@ -783,9 +790,10 @@ pub fn run(args: ServeArgs) -> Result<()> {
         template,
         thinking,
         ctx,
-        processing: AtomicBool::new(false),
+        processing: AtomicUsize::new(0),
         tasks: AtomicU64::new(0),
-        slot: std::sync::Mutex::new(SlotInfo::default()),
+        slots: std::sync::Mutex::new((0..args.parallel.max(1)).map(|_| SlotInfo::default()).collect()),
+        speculative,
         pieces,
         eog,
         default_breakers,
@@ -878,7 +886,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
 }
 
 /// llama-server's generation_settings object for these parameters.
-fn generation_settings(spec: &GenSpec) -> Value {
+fn generation_settings(spec: &GenSpec, speculative: bool) -> Value {
     let p = &spec.params;
     let n_predict = spec.max_tokens.map_or(-1, |m| m as i64);
     json!({
@@ -911,7 +919,7 @@ fn generation_settings(spec: &GenSpec) -> Value {
         "reasoning_in_content": false,
         "generation_prompt": "",
         "samplers": ["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"],
-        "speculative.types": "none",
+        "speculative.types": if speculative { "mtp" } else { "none" },
         "timings_per_token": false, "post_sampling_probs": false, "backend_sampling": false,
         "lora": [],
     })
@@ -1044,19 +1052,19 @@ async fn slots_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     if let Err(e) = check_auth(&state, &headers) {
         return e;
     }
-    let s = state.slot.lock().unwrap();
-    Json(json!([{
-        "id": 0,
+    let slots = state.slots.lock().unwrap();
+    Json(slots.iter().enumerate().map(|(id, s)| json!({
+        "id": id,
         "n_ctx": state.ctx,
-        "speculative": false,
-        "is_processing": state.processing.load(Ordering::Relaxed),
+        "speculative": state.speculative,
+        "is_processing": s.busy,
         "id_task": s.id_task,
         "n_prompt_tokens": s.n_prompt_tokens,
         "n_prompt_tokens_processed": s.n_prompt_tokens_processed,
         "n_prompt_tokens_cache": s.n_prompt_tokens_cache,
         "params": s.params,
-        "next_token": [{ "has_next_token": false, "has_new_line": false, "n_remain": -1, "n_decoded": s.n_decoded }],
-    }])).into_response()
+        "next_token": [{ "has_next_token": s.busy, "has_new_line": false, "n_remain": -1, "n_decoded": s.n_decoded }],
+    })).collect::<Vec<_>>()).into_response()
 }
 
 /// llama-server answers 501 unless started with `--metrics`; airun has none.
@@ -1122,7 +1130,7 @@ fn hardware_reading(state: &AppState) -> Value {
             "process_committed": process.and_then(|p| p.1),
             "pinned": airun_cuda::pinned_bytes(),
         },
-        "processing": state.processing.load(Ordering::Relaxed),
+        "processing": state.processing.load(Ordering::Relaxed) > 0,
     });
     *cache = Some((std::time::Instant::now(), v.clone()));
     v
@@ -1701,7 +1709,7 @@ fn run_generation_scheduled(state: &AppState, spec: &GenSpec,
     };
     state.sched.as_ref().expect("checked by the caller").lock().unwrap_or_else(|e| e.into_inner()).send(job)
         .map_err(|_| anyhow::anyhow!("the scheduler has stopped; restart the server"))?;
-    state.processing.store(true, Ordering::Relaxed);
+    let slot = claim_slot(state);
     let mut text = String::new();
     let mut word: Option<String> = None;
     let mut seen = 0usize;
@@ -1734,24 +1742,39 @@ fn run_generation_scheduled(state: &AppState, spec: &GenSpec,
             Err(_) => break Err("the scheduler dropped the request".to_string()),
         }
     };
-    state.processing.store(false, Ordering::Relaxed);
+    release_slot(state, slot);
     let mut stats = result.map_err(|e| anyhow::anyhow!("{e}"))?;
     if word.is_some() {
         stats.stop = airun_core::runtime::StopReason::Cancelled;
     }
     log_request(&stats);
     let id_task = state.tasks.fetch_add(1, Ordering::Relaxed);
-    *state.slot.lock().unwrap() = SlotInfo {
+    state.slots.lock().unwrap()[slot] = SlotInfo {
+        busy: false,
         id_task,
         n_prompt_tokens: stats.prompt_tokens,
         n_prompt_tokens_processed: stats.processed_tokens(),
         n_prompt_tokens_cache: stats.cached_tokens,
         n_decoded: stats.generated_tokens,
-        params: generation_settings(spec),
+        params: generation_settings(spec, state.speculative),
     };
     let st = stop_type(stats.stop, word.is_some());
     let probs = std::mem::take(&mut *sink.lock().unwrap());
     Ok((GenEnd { stats, stop_type: st, stopping_word: word.unwrap_or_default(), probs }, text))
+}
+
+/// Marks the first free `/slots` entry busy for a request that starts now.
+fn claim_slot(state: &AppState) -> usize {
+    let mut slots = state.slots.lock().unwrap();
+    let i = slots.iter().position(|s| !s.busy).unwrap_or(0);
+    slots[i].busy = true;
+    state.processing.fetch_add(1, Ordering::Relaxed);
+    i
+}
+
+fn release_slot(state: &AppState, slot: usize) {
+    state.slots.lock().unwrap()[slot].busy = false;
+    state.processing.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn run_generation(state: &AppState, spec: &GenSpec,
@@ -1760,7 +1783,7 @@ fn run_generation(state: &AppState, spec: &GenSpec,
         return run_generation_scheduled(state, spec, on_text);
     }
     let mut rt = state.runtime.blocking_lock();
-    state.processing.store(true, Ordering::Relaxed);
+    let slot = claim_slot(state);
     let sink: ProbsSink = Default::default();
     let mut sampler = Sampler::new(spec.params.clone());
     if let Some((_, g)) = &spec.grammar {
@@ -1798,17 +1821,18 @@ fn run_generation(state: &AppState, spec: &GenSpec,
         on_text(&text, ambiguous_tail(&text, &spec.stops), tok, &fresh)
     });
     rt.set_prefill_hook(None);
-    state.processing.store(false, Ordering::Relaxed);
+    release_slot(state, slot);
     let stats = result?;
     log_request(&stats);
     let id_task = state.tasks.fetch_add(1, Ordering::Relaxed);
-    *state.slot.lock().unwrap() = SlotInfo {
+    state.slots.lock().unwrap()[slot] = SlotInfo {
+        busy: false,
         id_task,
         n_prompt_tokens: stats.prompt_tokens,
         n_prompt_tokens_processed: stats.processed_tokens(),
         n_prompt_tokens_cache: stats.cached_tokens,
         n_decoded: stats.generated_tokens,
-        params: generation_settings(spec),
+        params: generation_settings(spec, state.speculative),
     };
     let st = stop_type(stats.stop, word.is_some());
     let probs = std::mem::take(&mut *sink.lock().unwrap());
@@ -1937,6 +1961,7 @@ async fn native_generate(state: Arc<AppState>, req: Value, prompt_text: String, 
     let return_tokens = req.get("return_tokens").and_then(Value::as_bool).unwrap_or(false);
     let model = state.model_name.clone();
 
+    let speculative = state.speculative;
     let final_body = move |end: &GenEnd, content: &str, ids: &[u32], spec: &GenSpec, prompt: &str| json!({
         "index": 0,
         "content": content,
@@ -1946,7 +1971,7 @@ async fn native_generate(state: Arc<AppState>, req: Value, prompt_text: String, 
         "model": model,
         "tokens_predicted": end.stats.generated_tokens,
         "tokens_evaluated": end.stats.prompt_tokens,
-        "generation_settings": generation_settings(spec),
+        "generation_settings": generation_settings(spec, speculative),
         "prompt": prompt,
         "has_new_line": content.contains('\n'),
         "truncated": false,

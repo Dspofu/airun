@@ -108,6 +108,27 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
             }
         }
 
+        // A short job (a title, a yes/no, a classification) arriving while one
+        // generates runs alone ahead of it, then that one resumes, instead of
+        // both decoding in batched steps without drafts. 27B, an ~880-token
+        // title prompt every 2.5 s during a 1500-token reply: 44.0 to 47.1 tok/s.
+        if active.len() == 1 && !solo_disabled() {
+            if let Some(i) = waiting.iter().position(is_short) {
+                let job = waiting.remove(i).expect("found above");
+                if job.cancel.load(Ordering::Relaxed) {
+                    let _ = job.events.send(Event::Done(Err("cancelled".into())));
+                    continue;
+                }
+                let mut rt = runtime.blocking_lock();
+                let slot = pick_slot(&rt, &job.tokens, &active, &mut used);
+                let r = fresh(&rt, slot, job, 0, 0.0);
+                if let Some(r) = solo(&mut rt, r, &rx, &mut waiting) {
+                    active.push(r);
+                }
+                continue;
+            }
+        }
+
         // Alone: run it as without --parallel until someone else arrives.
         if active.len() + waiting.len() == 1 && !solo_disabled() {
             let r = match waiting.pop_front() {
@@ -367,6 +388,16 @@ fn sample_rows(active: &mut [Running], logits: &mut [f32], vocab: usize) -> Vec<
 /// (its cache missed them): a few hundred cost less than drafting gains over
 /// a reply.
 const REDO_FOR_DRAFTS: usize = 256;
+
+/// A job short enough to run ahead of one generating ([`run`]): at most
+/// this many tokens out and this many in (its prefill is what the other
+/// waits for, ~0.4 s at 1k tokens on the 27B).
+const SHORT_JOB_TOKENS: usize = 64;
+const SHORT_JOB_PROMPT: usize = 4096;
+
+fn is_short(job: &Job) -> bool {
+    job.max_tokens <= SHORT_JOB_TOKENS && job.tokens.len() <= SHORT_JOB_PROMPT
+}
 
 /// AIRUN_NO_PARALLEL_SOLO=1 sends a lone request through the batched path too.
 fn solo_disabled() -> bool {
