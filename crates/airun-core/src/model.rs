@@ -843,6 +843,9 @@ impl Model {
 
         let mut weight_arenas: Vec<Box<DeviceBuffer<u8>>> = Vec::new();
         let mut layers = Vec::with_capacity(n_run);
+        // Declared after the arenas and layers, so on an error it drains
+        // (Drop) before the memory its copies write is freed.
+        let uploads = Uploads::start(&placement.devices());
         for l in 0..n_run {
             let dev = placement
                 .device_for_layer(l)
@@ -1014,6 +1017,7 @@ impl Model {
             done += 1;
             progress(done, total_steps);
         }
+        uploads.finish()?;
 
         // Verify the shapes actually match what the metadata promised. A file
         // whose header and tensors disagree would otherwise produce garbage.
@@ -1373,22 +1377,156 @@ impl Drop for LayerArena {
 
 /// `bytes` of packed weights in VRAM: out of the open [`LayerArena`] when it
 /// is on this device and has the room, else an allocation of their own.
-fn upload_packed(device: i32, bytes: &[u8], stream: &Stream) -> Result<DeviceBuffer<u8>> {
-    let view = ARENA.with(|a| {
+/// Uploads of mapped weights during [`Model::load`], one thread per GPU:
+/// each copy from the file mapping is pageable, so it holds its thread until
+/// it lands, and one thread loaded the GPUs one after the other. 27B on two
+/// 5060 Ti, the second behind PCIe x1: 6.4 GB in 4.6 s, then 8.6 GB in 9.3 s.
+/// AIRUN_SERIAL_UPLOAD=1 keeps them on the loading thread.
+struct Uploads {
+    workers: Vec<(i32, std::sync::mpsc::Sender<UploadJob>, std::thread::JoinHandle<Result<()>>)>,
+}
+
+struct UploadJob {
+    /// Keeps the mapping `src` points into alive.
+    file: Arc<GgufFile>,
+    src: *const u8,
+    dst: *mut std::ffi::c_void,
+    bytes: usize,
+    sanitize: bool,
+}
+
+// SAFETY: `src` stays valid while `file` is held; `dst` is device memory the
+// loading thread does not touch until Uploads::finish has joined the worker.
+unsafe impl Send for UploadJob {}
+
+thread_local! {
+    /// The running load's workers (Uploads::start), to which upload_mapped
+    /// hands its copies.
+    static UPLOADS: RefCell<Vec<(i32, std::sync::mpsc::Sender<UploadJob>)>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Uploads {
+    fn start(devices: &[i32]) -> Self {
+        let serial = std::env::var("AIRUN_SERIAL_UPLOAD").is_ok_and(|v| v.trim() != "0");
+        let mut workers = Vec::new();
+        for &dev in devices.iter().filter(|_| !serial && devices.len() > 1) {
+            let (tx, rx) = std::sync::mpsc::channel::<UploadJob>();
+            let handle = std::thread::spawn(move || -> Result<()> {
+                airun_cuda::device::set_device(dev)?;
+                let stream = Stream::new(dev)?;
+                // Two pinned blocks: the CPU fills one from the mapping while
+                // the other crosses the bus (a pageable copy does one, then the
+                // other). Without them, a plain pageable copy.
+                const BLOCK: usize = 16 << 20;
+                let mut pinned: Vec<airun_cuda::PinnedBuffer<u8>> = (0..2)
+                    .map_while(|_| airun_cuda::PinnedBuffer::<u8>::new(BLOCK).ok()).collect();
+                if pinned.len() < 2 {
+                    pinned.clear();
+                    // SAFETY: only reads and resets the runtime's last-error slot.
+                    unsafe { airun_cuda::ffi::airun_clear_error() };
+                }
+                for job in rx {
+                    // SAFETY: see UploadJob.
+                    let src = unsafe { std::slice::from_raw_parts(job.src, job.bytes) };
+                    if pinned.is_empty() {
+                        airun_cuda::copy_h2d(job.dst, src.as_ptr().cast(), job.bytes, &stream)?;
+                    } else {
+                        for (k, part) in src.chunks(BLOCK).enumerate() {
+                            let buf = &mut pinned[k % 2];
+                            // The block's previous copy (two back) ended at
+                            // the last synchronize.
+                            buf.as_mut_slice()[..part.len()].copy_from_slice(part);
+                            stream.synchronize()?;
+                            airun_cuda::copy_h2d(job.dst.wrapping_byte_add(k * BLOCK), buf.as_raw(), part.len(),
+                                &stream)?;
+                        }
+                    }
+                    if job.sanitize {
+                        airun_cuda::ops::nvfp4_sanitize(job.dst, job.bytes / 36, &stream)?;
+                    }
+                    stream.synchronize()?;
+                    job.file.release_bytes(src);
+                }
+                Ok(())
+            });
+            UPLOADS.with(|u| u.borrow_mut().push((dev, tx.clone())));
+            workers.push((dev, tx, handle));
+        }
+        Self { workers }
+    }
+
+    /// Waits for every queued copy; the first that failed is the error.
+    fn finish(mut self) -> Result<()> {
+        self.drain()
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        UPLOADS.with(|u| u.borrow_mut().clear());
+        let mut first = Ok(());
+        for (_, tx, handle) in self.workers.drain(..) {
+            drop(tx);
+            let done = handle.join().unwrap_or_else(|_| Err(CoreError::Other(
+                "a weight upload thread panicked; run the load again".into())));
+            if first.is_ok() {
+                first = done;
+            }
+        }
+        first
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        let _ = self.drain();
+    }
+}
+
+/// A mapped tensor's bytes into the layer arena on `device`, by that GPU's
+/// upload thread when one runs (the copy lands by Uploads::finish), else
+/// here. `sanitize` zeroes NVFP4 0x7F run scales after it lands.
+fn upload_mapped(gguf: &Arc<GgufFile>, device: i32, bytes: &[u8], sanitize: bool, stream: &Stream)
+    -> Result<DeviceBuffer<u8>> {
+    let tx = UPLOADS.with(|u| u.borrow().iter().find(|w| w.0 == device).map(|w| w.1.clone()));
+    if let Some(tx) = tx {
+        if let Some(v) = arena_view(device, bytes.len()) {
+            let job = UploadJob { file: Arc::clone(gguf), src: bytes.as_ptr(), dst: v.as_mut_ptr(),
+                                  bytes: bytes.len(), sanitize };
+            if tx.send(job).is_ok() {
+                return Ok(v);
+            }
+            // The worker stopped on an error, which Uploads::finish reports.
+            return Err(CoreError::Other(format!(
+                "uploading weights to GPU {device} failed; see the error below, then load again")));
+        }
+    }
+    let data = upload_packed(device, bytes, stream)?;
+    if sanitize {
+        airun_cuda::ops::nvfp4_sanitize(data.as_mut_ptr(), data.len() / 36, stream)?;
+    }
+    Ok(data)
+}
+
+/// The next `bytes` of the open layer arena, when it is on `device` and has
+/// room.
+fn arena_view(device: i32, bytes: usize) -> Option<DeviceBuffer<u8>> {
+    ARENA.with(|a| {
         let mut a = a.borrow_mut();
         let (arena, used) = a.as_mut()?;
         // SAFETY: the pointer is the live LayerArena's box (cleared on its drop).
         let arena = unsafe { &**arena };
-        let end = *used + bytes.len();
+        let end = *used + bytes;
         if arena.device() != device || end > arena.len() {
             return None;
         }
         let at = *used;
         *used = end.div_ceil(256) * 256;
         // SAFETY: the model keeps the arena for as long as its tensors (Model::weight_arenas).
-        unsafe { DeviceBuffer::<u8>::view(arena, at, bytes.len()) }.ok()
-    });
-    match view {
+        unsafe { DeviceBuffer::<u8>::view(arena, at, bytes) }.ok()
+    })
+}
+
+fn upload_packed(device: i32, bytes: &[u8], stream: &Stream) -> Result<DeviceBuffer<u8>> {
+    match arena_view(device, bytes.len()) {
         Some(v) => {
             v.copy_from_host_at(0, bytes, stream)?;
             stream.synchronize()?;
@@ -1537,13 +1675,10 @@ fn load_cached(
             file: Arc::clone(gguf), info: info.clone(), slots: RefCell::new(ExpertSlots::new(slots)),
         }))
     } else {
-        let data = upload_packed(device, gguf.tensor_bytes(info)?, stream)?;
         // ggml reads a 0x7F NVFP4 run scale as zero and the FP4 tensor cores as
         // NaN; zeroing it keeps every path on ggml's reading.
-        if info.ty == airun_gguf::GgmlType::NVFP4 && airun_cuda::ops::fp4_supported() {
-            airun_cuda::ops::nvfp4_sanitize(data.as_mut_ptr(), data.len() / 36, stream)?;
-        }
-        (data, None)
+        let sanitize = info.ty == airun_gguf::GgmlType::NVFP4 && airun_cuda::ops::fp4_supported();
+        (upload_mapped(gguf, device, gguf.tensor_bytes(info)?, sanitize, stream)?, None)
     };
 
     let global_scale = global_scale_of(gguf, name);

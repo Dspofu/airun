@@ -68,10 +68,15 @@ struct SlotStore {
 struct TurnSnapshot {
     /// Tokens before the header; the state is what they leave.
     tokens: Vec<u32>,
-    /// [`Runtime::walk_state`] without the KV rows, in pinned memory: the
-    /// copies are queued on each shard's stream, in order with the prefill,
-    /// and nothing waits for them. Kept across turns, as its size is fixed.
-    bytes: SnapBytes,
+    /// Whether the bytes are in `Runtime::snap_dev`, the active slot's copy
+    /// in VRAM, one buffer per shard. A copy within a GPU costs nothing; the
+    /// host round trip it replaces took ~190 ms a turn on a card behind PCIe
+    /// x1 (27B, 151 MB of state). A slot switched out moves it to `host`.
+    on_device: bool,
+    /// [`Runtime::walk_state`] without the KV rows, in pinned memory when it
+    /// can be: the copies are queued on each shard's stream, in order with
+    /// the prefill, and nothing waits for them. Kept, as its size is fixed.
+    host: Option<SnapBytes>,
     /// Whether `bytes` ends with the MTP head's `pending` row at the same
     /// point (hidden of the last token): the prefill that took it ran the
     /// head too, so the head's cache rows before it are good.
@@ -886,6 +891,17 @@ pub struct Runtime {
     mixed_graph_off: bool,
     /// Hybrids only: the recurrent state at the last turn boundary prefilled.
     turn_snap: Option<TurnSnapshot>,
+    /// Where the active slot's turn snapshot sits in VRAM, per shard (the
+    /// last one also holds the MTP head's `pending` row). The plan counts it
+    /// (Config::ssm_bytes_per_layer). None until first used, or for good
+    /// once an allocation failed (then the snapshot goes to RAM).
+    snap_dev: Option<Vec<DeviceBuffer<u8>>>,
+    snap_dev_off: bool,
+    /// Set for one pass: the row of the batch at which each delta-net layer
+    /// copies its state into `snap_dev` (mid_snapshot). A turn's tail after
+    /// the snapshot point then rides in the same pass instead of a pass of
+    /// its own (~50 ms on 27B over two GPUs).
+    snap_mid: std::cell::Cell<Option<usize>>,
     /// Greedy decoding's pick on the device, its pinned landing slot and the
     /// argmax scratch.
     pick: Option<(DeviceBuffer<i32>, airun_cuda::PinnedBuffer<i32>, DeviceBuffer<i32>)>,
@@ -911,6 +927,9 @@ pub struct Runtime {
     /// of the token lookup.
     image_rows: Option<usize>,
     embeds_ready: bool,
+    /// While the MTP head runs an image's rows: its embedding rows are already
+    /// in `spec.e` (spec::head_image_rows), in place of the token lookup.
+    head_embeds: bool,
     /// Rotation positions the cached images saved (each takes max(rows,
     /// cols) positions for rows * cols slots): the text's position is its slot
     /// minus this. Mirrored into every shard's `rope_shift`.
@@ -1358,6 +1377,9 @@ impl Runtime {
             rows_logits: None,
             mixed_graph_off: false,
             turn_snap: None,
+            snap_dev: None,
+            snap_dev_off: false,
+            snap_mid: std::cell::Cell::new(None),
             pick: None,
             chain: None,
             logits_host: None,
@@ -1367,6 +1389,7 @@ impl Runtime {
             images: Vec::new(),
             image_rows: None,
             embeds_ready: false,
+            head_embeds: false,
             rope_shift: 0,
             image_spans: Vec::new(),
             slots: vec![SlotStore::default()],
@@ -1593,9 +1616,16 @@ impl Runtime {
     /// [`TurnSnapshot`]).
     fn walk_state(&self, kv: bool, mut f: impl FnMut(StateBuf<'_>, usize, usize, &Stream) -> Result<()>)
         -> Result<()> {
+        self.walk_state_at(kv, |_, buf, offset, len, stream| f(buf, offset, len, stream))
+    }
+
+    /// [`walk_state`], also naming the shard each buffer is on.
+    fn walk_state_at(&self, kv: bool,
+                     mut f: impl FnMut(usize, StateBuf<'_>, usize, usize, &Stream) -> Result<()>) -> Result<()> {
         let cfg = &self.model.config;
         let row = cfg.kv_type.row_bytes(cfg.head_dim);
-        for st in &self.states {
+        for (si, st) in self.states.iter().enumerate() {
+            let mut f = |buf: StateBuf<'_>, offset: usize, len: usize, stream: &Stream| f(si, buf, offset, len, stream);
             device::set_device(st.device)?;
             for state in &st.states {
                 match state {
@@ -2756,7 +2786,7 @@ impl Runtime {
                 let ids = &prompt[done..done + run];
                 let img = self.images.iter().find(|im| im.ids.as_slice() == ids).cloned().ok_or_else(||
                     CoreError::Other("the prompt names an image that is not registered (register_image)".into()))?;
-                self.prefill_image(&img)?;
+                self.prefill_image(&img, false)?;
                 done += run;
                 self.prefill_report(done, prompt.len(), from, start);
             } else {
@@ -2775,7 +2805,7 @@ impl Runtime {
     }
 
     /// Where a cached prefix may end: not inside an image.
-    fn image_safe_prefix(prompt: &[u32], cached: usize) -> usize {
+    pub(crate) fn image_safe_prefix(prompt: &[u32], cached: usize) -> usize {
         let mut c = cached;
         while c > 0 && c < prompt.len() && is_image_token(prompt[c]) && is_image_token(prompt[c - 1]) {
             c -= 1;
@@ -2785,8 +2815,10 @@ impl Runtime {
 
     /// Runs an image's embeddings at the next cache slots. Its tokens rotate
     /// by (t, t + row, t + col), t the next text position, as Qwen-VL places
-    /// them; the text after it continues at t + max(rows, cols).
-    fn prefill_image(&mut self, img: &ImageInput) -> Result<()> {
+    /// them; the text after it continues at t + max(rows, cols). With `head`
+    /// the MTP head takes the rows too (the image's embeddings standing for
+    /// the token lookup), so its cache stays whole and the reply drafts.
+    pub(crate) fn prefill_image(&mut self, img: &ImageInput, head: bool) -> Result<()> {
         let n = img.nx * img.ny;
         let n_embd = self.model.config.n_embd;
         if self.n_past + n > self.ctx {
@@ -2794,8 +2826,10 @@ impl Runtime {
                 "the image's {n} tokens do not fit: the conversation would reach {} of a {} context; raise \
                  --ctx-size or send a smaller image", self.n_past + n, self.ctx)));
         }
-        if let Some(sp) = self.spec.as_mut() {
-            sp.synced = false;
+        if !head {
+            if let Some(sp) = self.spec.as_mut() {
+                sp.synced = false;
+            }
         }
         let start_slot = self.n_past;
         let before = self.rope_shift;
@@ -2828,6 +2862,9 @@ impl Runtime {
             self.embeds_ready = false;
             self.image_rows = None;
             r?;
+            if head {
+                self.head_image_rows(&img.embeds[i0 * n_embd..(i0 + len) * n_embd], self.n_past, len)?;
+            }
             self.n_past += len;
             self.history.extend_from_slice(&img.ids[i0..i0 + len]);
             self.rebalance_experts()?;
@@ -2901,6 +2938,17 @@ impl Runtime {
         if s == self.active_slot { &self.history } else { &self.slots[s].history }
     }
 
+    /// Where slot `s`'s last turn starts: its last `<|im_start|>` (the
+    /// header of the answer it generated). A prompt that reuses this much
+    /// continues that conversation; one that reuses less would evict it.
+    pub fn slot_turn_start(&self, s: usize) -> usize {
+        let history = self.slot_history(s);
+        match self.tokenizer.id_of("<|im_start|>") {
+            Some(start) => history.iter().rposition(|&t| t == start).unwrap_or(history.len()),
+            None => history.len(),
+        }
+    }
+
     /// How much of `tokens` slot `s` already holds (see [`Self::reusable_prefix`]).
     pub fn slot_prefix(&self, s: usize, tokens: &[u32]) -> usize {
         if s == self.active_slot {
@@ -2966,6 +3014,7 @@ impl Runtime {
         self.slots[a].history = std::mem::take(&mut self.history);
         self.slots[a].rope_shift = self.rope_shift;
         self.slots[a].image_spans = std::mem::take(&mut self.image_spans);
+        self.snapshot_to_host();
         self.slots[a].turn_snap = self.turn_snap.take();
         self.n_past = self.slots[s].n_past;
         self.history = std::mem::take(&mut self.slots[s].history);
@@ -3314,8 +3363,11 @@ impl Runtime {
     /// Where a prefill of `prompt` from `from` stops to take the turn
     /// snapshot: just before the last `<|im_start|>`, if it lies ahead.
     pub(crate) fn snapshot_point(&self, prompt: &[u32], from: usize) -> Option<usize> {
-        if !self.model.config.is_hybrid() || snapshot_disabled() || !self.image_spans.is_empty()
-            || prompt.iter().any(|&t| is_image_token(t)) {
+        // Images are fine: the point is a text token after them, a rewind
+        // there keeps their spans and rotation (rewind_to), and their KV rows
+        // stay. Without it every turn of a chat with an image ran the whole
+        // conversation, image included, again.
+        if !self.model.config.is_hybrid() || snapshot_disabled() {
             return None;
         }
         let start = self.tokenizer.id_of("<|im_start|>")?;
@@ -3342,42 +3394,166 @@ impl Runtime {
     }
 
     fn try_take_snapshot(&mut self, with_head: bool) -> Result<()> {
-        let mut total = 0usize;
-        self.walk_state(false, |buf, offset, len, _| { total += buf.raw(offset, len).1; Ok(()) })?;
-        let pending_bytes = self.model.config.n_embd * std::mem::size_of::<f32>();
         let with_head = with_head && self.spec.is_some();
-        let need = total + if with_head { pending_bytes } else { 0 };
-        // The previous snapshot's buffer, if it is big enough. Its last
-        // restore was queued on the streams that queue the copies below.
-        let mut bytes = match self.turn_snap.take() {
-            Some(s) if s.bytes.len() >= need => s.bytes,
-            _ => SnapBytes::new(total + pending_bytes),
+        let prev = self.turn_snap.take();
+        let mut snap = TurnSnapshot {
+            tokens: self.history[..self.n_past].to_vec(),
+            on_device: self.snap_dev_ready()?,
+            host: prev.and_then(|s| s.host),
+            pending: with_head,
         };
-        let base = bytes.as_raw();
-        let mut at = 0usize;
-        let copied = self.walk_state(false, |buf, offset, len, stream| {
-            let (src, n) = buf.raw(offset, len);
-            airun_cuda::copy_d2h(base.wrapping_byte_add(at), src, n, stream)?;
-            at += n;
-            Ok(())
-        }).and_then(|_| {
-            if with_head {
-                let st = self.states.last().expect("a runtime has at least one device");
-                device::set_device(st.device)?;
-                let sp = self.spec.as_ref().expect("checked above");
-                airun_cuda::copy_d2h(base.wrapping_byte_add(at), sp.pending.as_ptr(), pending_bytes, &st.stream)?;
+        if !snap.on_device {
+            let need = self.snap_sizes()?.iter().sum::<usize>() + self.pending_bytes();
+            if snap.host.as_ref().is_none_or(|h| h.len() < need) {
+                snap.host = Some(SnapBytes::new(need));
             }
-            Ok(())
-        });
-        if let Err(e) = copied {
-            // Copies queued before the failure may still be writing `bytes`;
-            // let them land before it is freed.
+        }
+        if let Err(e) = self.snap_copy(&mut snap, true) {
+            // Copies queued before the failure may still be writing the
+            // buffers; let them land before they are freed.
             for st in &self.states {
                 let _ = device::set_device(st.device).map(|_| st.stream.synchronize());
             }
             return Err(e);
         }
-        self.turn_snap = Some(TurnSnapshot { tokens: self.history[..self.n_past].to_vec(), bytes, pending: with_head });
+        self.turn_snap = Some(snap);
+        Ok(())
+    }
+
+    /// Bytes of recurrent state on each shard (walk_state without KV rows).
+    fn snap_sizes(&self) -> Result<Vec<usize>> {
+        let mut sizes = vec![0usize; self.states.len()];
+        self.walk_state_at(false, |si, buf, offset, len, _| { sizes[si] += buf.raw(offset, len).1; Ok(()) })?;
+        Ok(sizes)
+    }
+
+    fn pending_bytes(&self) -> usize {
+        self.model.config.n_embd * std::mem::size_of::<f32>()
+    }
+
+    /// Whether the snapshot can live in VRAM, allocating its buffers the
+    /// first time.
+    fn snap_dev_ready(&mut self) -> Result<bool> {
+        if self.snap_dev.is_some() || self.snap_dev_off {
+            return Ok(self.snap_dev.is_some());
+        }
+        let sizes = self.snap_sizes()?;
+        let last = sizes.len() - 1;
+        let mut bufs = Vec::with_capacity(sizes.len());
+        for (si, &n) in sizes.iter().enumerate() {
+            let n = n + if si == last { self.pending_bytes() } else { 0 };
+            match DeviceBuffer::<u8>::new(self.states[si].device, n.max(1)) {
+                Ok(b) => bufs.push(b),
+                Err(e) => {
+                    eprintln!("note: the chat-turn snapshot stays in RAM ({e}); each turn copies the recurrent \
+                               state there and back, which a GPU on a narrow PCIe link takes a while to do");
+                    // SAFETY: only reads and resets the runtime's last-error slot.
+                    unsafe { airun_cuda::ffi::airun_clear_error() };
+                    self.snap_dev_off = true;
+                    return Ok(false);
+                }
+            }
+        }
+        self.snap_dev = Some(bufs);
+        Ok(true)
+    }
+
+    /// Queues the copies between the live state and `snap` (`save`: into
+    /// it), on each shard's stream in order with the prefill. The head's
+    /// `pending` row goes last, when the snapshot carries it.
+    fn snap_copy(&self, snap: &mut TurnSnapshot, save: bool) -> Result<()> {
+        let n_shards = self.states.len();
+        let mut at = vec![0usize; n_shards];
+        let host = match (&mut snap.host, snap.on_device) {
+            (Some(h), false) => h.as_raw(),
+            (_, true) => std::ptr::null_mut(),
+            (None, false) => return Err(CoreError::Other("turn snapshot without a buffer; this is a bug".into())),
+        };
+        let dev = if snap.on_device {
+            Some(self.snap_dev.as_ref().ok_or_else(|| CoreError::Other(
+                "turn snapshot in VRAM without its buffers; this is a bug".into()))?)
+        } else {
+            None
+        };
+        // Host bytes run shard after shard; each device buffer from zero.
+        let mut host_at = 0usize;
+        let mut copy = |si: usize, live: *mut std::ffi::c_void, n: usize, stream: &Stream| -> Result<()> {
+            let other = match dev {
+                Some(d) => d[si].offset_ptr(at[si]),
+                None => host.wrapping_byte_add(host_at),
+            };
+            match (dev.is_some(), save) {
+                (true, _) => airun_cuda::copy_d2d(if save { other } else { live },
+                                                   if save { live } else { other }, n, stream)?,
+                (false, true) => airun_cuda::copy_d2h(other, live, n, stream)?,
+                (false, false) => airun_cuda::copy_h2d(live, other, n, stream)?,
+            }
+            at[si] += n;
+            host_at += n;
+            Ok(())
+        };
+        self.walk_state_at(false, |si, buf, offset, len, stream| {
+            let (live, n) = buf.raw(offset, len);
+            copy(si, live, n, stream)
+        })?;
+        if snap.pending && self.spec.is_some() {
+            let st = self.states.last().expect("a runtime has at least one device");
+            device::set_device(st.device)?;
+            let sp = self.spec.as_ref().expect("checked above");
+            copy(n_shards - 1, sp.pending.as_mut_ptr(), self.pending_bytes(), &st.stream)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the active slot's snapshot out of VRAM, before another slot
+    /// takes the buffers. Queued like any copy, so it lands before a later
+    /// snapshot overwrites them; dropped if it cannot be kept.
+    fn snapshot_to_host(&mut self) {
+        let Some(mut snap) = self.turn_snap.take() else { return };
+        if !snap.on_device {
+            self.turn_snap = Some(snap);
+            return;
+        }
+        let moved = self.snap_sizes().and_then(|sizes| {
+            let need = sizes.iter().sum::<usize>() + self.pending_bytes();
+            if snap.host.as_ref().is_none_or(|h| h.len() < need) {
+                snap.host = Some(SnapBytes::new(need));
+            }
+            self.snap_dev_to_host(&mut snap)
+        });
+        match moved {
+            Ok(()) => {
+                snap.on_device = false;
+                self.turn_snap = Some(snap);
+            }
+            Err(e) => {
+                eprintln!("warning: could not move the turn snapshot to RAM ({e}); that chat's next turn                            reprocesses its prompt");
+                // SAFETY: only reads and resets the runtime's last-error slot.
+                unsafe { airun_cuda::ffi::airun_clear_error() };
+            }
+        }
+    }
+
+    /// Copies the VRAM snapshot into `out`'s host buffer, in the layout
+    /// [`snap_copy`] reads it from.
+    fn snap_dev_to_host(&self, out: &mut TurnSnapshot) -> Result<()> {
+        let dev = self.snap_dev.as_ref().ok_or_else(|| CoreError::Other(
+            "turn snapshot in VRAM without its buffers; this is a bug".into()))?;
+        let host = out.host.as_mut().expect("set by the caller").as_raw();
+        let mut at = vec![0usize; self.states.len()];
+        let mut host_at = 0usize;
+        let mut copy = |si: usize, n: usize, stream: &Stream| -> Result<()> {
+            airun_cuda::copy_d2h(host.wrapping_byte_add(host_at), dev[si].offset_ptr(at[si]), n, stream)?;
+            at[si] += n;
+            host_at += n;
+            Ok(())
+        };
+        self.walk_state_at(false, |si, buf, offset, len, stream| copy(si, buf.raw(offset, len).1, stream))?;
+        if out.pending {
+            let st = self.states.last().expect("a runtime has at least one device");
+            device::set_device(st.device)?;
+            copy(self.states.len() - 1, self.pending_bytes(), &st.stream)?;
+        }
         Ok(())
     }
 
@@ -3387,28 +3563,81 @@ impl Runtime {
     fn restore_snapshot(&mut self, n: usize) -> Result<()> {
         let mut snap = self.turn_snap.take().filter(|s| s.tokens.len() == n).ok_or_else(|| CoreError::Other(
             "no turn snapshot at that point; this is a bug".into()))?;
-        let base = snap.bytes.as_raw();
-        let mut at = 0usize;
-        let loaded = self.walk_state(false, |buf, offset, len, stream| {
-            let (dst, bytes) = buf.raw(offset, len);
-            airun_cuda::copy_h2d(dst, base.wrapping_byte_add(at), bytes, stream)?;
-            at += bytes;
-            Ok(())
-        });
+        // A snapshot taken without the head keeps its old pending row out.
         let head = snap.pending && self.spec.is_some();
-        if head {
-            let st = self.states.last().expect("a runtime has at least one device");
-            device::set_device(st.device)?;
-            let sp = self.spec.as_ref().expect("checked above");
-            airun_cuda::copy_h2d(sp.pending.as_mut_ptr(), base.wrapping_byte_add(at),
-                self.model.config.n_embd * std::mem::size_of::<f32>(), &st.stream)?;
-        }
+        let loaded = self.snap_copy(&mut snap, false);
         if let Some(sp) = self.spec.as_mut() {
             // The head's cache rows before n were written with these tokens.
             sp.synced = head;
         }
         self.turn_snap = Some(snap);
         loaded
+    }
+
+    /// Where a prefill chunk of `take` tokens from `from` can take the turn
+    /// snapshot inside itself: `snap_at`, when it falls strictly within the
+    /// chunk and the state is only delta-net layers (no QSA ring, no PLE
+    /// history) with the snapshot in VRAM.
+    pub(crate) fn mid_snapshot(&mut self, snap_at: Option<usize>, from: usize, take: usize) -> Option<usize> {
+        let p = snap_at.filter(|&p| p > from && p < from + take)?;
+        let cfg = &self.model.config;
+        if cfg.indexer.is_some() || cfg.hc.is_some() || std::env::var("AIRUN_NO_MID_SNAPSHOT").is_ok() {
+            return None;
+        }
+        self.snap_dev_ready().ok()?.then_some(p)
+    }
+
+    /// Runs `chunk` (from history position `from`) taking the turn snapshot
+    /// at `p` inside it, and the head's `pending` row from xb when
+    /// `with_head`. The caller saw [`mid_snapshot`] return `p`.
+    pub(crate) fn step_with_snapshot(&mut self, chunk: &[u32], from: usize, p: usize, with_head: bool)
+        -> Result<()> {
+        self.with_mid_snapshot(from, p, with_head, |rt| rt.step(chunk))
+    }
+
+    /// [`step_with_snapshot`] around any pass over the chunk from `from`.
+    pub(crate) fn with_mid_snapshot<T>(&mut self, from: usize, p: usize, with_head: bool,
+                                       pass: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.snap_mid.set(Some(p - from));
+        let ran = pass(self);
+        self.snap_mid.set(None);
+        let out = ran?;
+        let with_head = with_head && self.spec.is_some();
+        let prev = self.turn_snap.take();
+        if with_head {
+            let sizes = self.snap_sizes()?;
+            let last = sizes.len() - 1;
+            let st = self.states.last().expect("a runtime has at least one device");
+            device::set_device(st.device)?;
+            let dev = self.snap_dev.as_ref().expect("mid_snapshot checked it");
+            let row = self.pending_bytes();
+            airun_cuda::copy_d2d(dev[last].offset_ptr(sizes[last]), st.xb.offset_ptr((p - from - 1) * (row / 4)),
+                row, &st.stream)?;
+        }
+        self.turn_snap = Some(TurnSnapshot {
+            tokens: self.history[..p].to_vec(),
+            on_device: true,
+            host: prev.and_then(|s| s.host),
+            pending: with_head,
+        });
+        Ok(out)
+    }
+
+    /// Where layer state `delta` of shard `si` sits in the VRAM snapshot:
+    /// its state's and its convolution history's addresses. None for a
+    /// state the shard does not hold (another slot's).
+    fn snap_dest(&self, si: usize, delta: &LayerState) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void)> {
+        let dev = self.snap_dev.as_ref()?;
+        let mut at = 0usize;
+        for state in &self.states[si].states {
+            if let LayerState::Delta { state: s, conv: c } = state {
+                if std::ptr::eq(state, delta) {
+                    return Some((dev[si].offset_ptr(at), dev[si].offset_ptr(at + s.bytes())));
+                }
+                at += s.bytes() + c.bytes();
+            }
+        }
+        None
     }
 
     /// Whether the turn snapshot carries the MTP head's state.
@@ -4153,6 +4382,13 @@ impl Runtime {
                 "a linear-attention layer was given a KV cache".into(),
             ));
         };
+        // A turn snapshot inside this batch (snap_mid): the row, and where
+        // this layer's state and convolution history go.
+        let mid = match self.snap_mid.get() {
+            Some(p) if p > 0 && p < n && stash.is_none() && self.mixed.is_none() && n > 1 =>
+                self.snap_dest(si, delta_state).map(|d| (p, d)),
+            _ => None,
+        };
 
         // Projections.
         matvec(&l.qkv, &st.xb, &h.qkv, n, &st.q8act, stream)?;
@@ -4227,6 +4463,16 @@ impl Runtime {
                 }
             }
             &h.qkv
+        } else if let Some((p, (_, conv_dst))) = mid {
+            // The turn snapshot's point falls inside this batch: convolve up
+            // to it, keep the history there, then the rest.
+            let qd = ssm.qkv_dim();
+            hybrid::causal_conv1d_oop(h.qkv.as_ptr(), h.conv_out.as_mut_ptr(), l.conv1d.as_ptr(),
+                conv.as_mut_ptr(), p, qd, ssm.conv_kernel, silu, reverse, true, stream)?;
+            airun_cuda::copy_d2d(conv_dst, conv.as_ptr(), conv.bytes(), stream)?;
+            hybrid::causal_conv1d_oop(h.qkv.offset_ptr(p * qd), h.conv_out.offset_ptr(p * qd), l.conv1d.as_ptr(),
+                conv.as_mut_ptr(), n - p, qd, ssm.conv_kernel, silu, reverse, true, stream)?;
+            &h.conv_out
         } else if n > 1 {
             hybrid::causal_conv1d_oop(h.qkv.as_ptr(), h.conv_out.as_mut_ptr(), l.conv1d.as_ptr(),
                 conv.as_mut_ptr(), n, ssm.qkv_dim(), ssm.conv_kernel, silu, reverse, stash.is_none(), stream)?;
@@ -4348,6 +4594,16 @@ impl Runtime {
                     h.beta.offset_ptr(b * ssm.n_v_heads), st.attn.offset_ptr(b * ssm.v_dim()), 1,
                     ssm.n_k_heads, ssm.n_v_heads, ssm.head_k_dim(), ssm.head_v_dim(), true, stream)?;
             }
+        } else if let Some((p, (state_dst, _))) = mid {
+            let (vd, vh) = (ssm.v_dim(), ssm.n_v_heads);
+            hybrid::delta_rule_ex(state.as_mut_ptr(), st.q.as_ptr(), st.k.as_ptr(), h.core.as_ptr(),
+                h.decay.as_ptr(), h.beta.as_ptr(), st.attn.as_mut_ptr(), p, ssm.n_k_heads, vh,
+                ssm.head_k_dim(), ssm.head_v_dim(), true, stream)?;
+            airun_cuda::copy_d2d(state_dst, state.as_ptr(), state.bytes(), stream)?;
+            hybrid::delta_rule_ex(state.as_mut_ptr(), st.q.offset_ptr(p * k_dim), st.k.offset_ptr(p * k_dim),
+                h.core.offset_ptr(p * vd), h.decay.offset_ptr(p * vh), h.beta.offset_ptr(p * vh),
+                st.attn.offset_ptr(p * vd), n - p, ssm.n_k_heads, vh, ssm.head_k_dim(), ssm.head_v_dim(),
+                true, stream)?;
         } else {
         hybrid::delta_rule_ex(
             state.as_mut_ptr(),
@@ -4938,7 +5194,10 @@ impl Runtime {
             eprintln!("note: speculative decoding (--draft) is off for this generation: mirostat sampling \
                        does not run with drafts");
         }
-        if can_spec && self.speculates() && !has_images {
+        // A prompt ending in an image has no text token to pick the first
+        // reply token after; the plain path handles it.
+        let ends_in_image = prompt.last().is_some_and(|&t| is_image_token(t));
+        if can_spec && self.speculates() && !(has_images && ends_in_image) {
             return self.generate_spec(prompt, max_tokens, sampler, decoder, flush, on_token);
         }
         let start = std::time::Instant::now();
@@ -4974,20 +5233,34 @@ impl Runtime {
                 continue;
             }
             let mut take = (prompt.len() - prompt_done).min(self.max_batch);
-            if let Some(p) = snap_at.filter(|&p| p > prompt_done) {
+            // The snapshot point inside this chunk is taken in the same pass
+            // when it can be; else the chunk stops there.
+            let mid = self.mid_snapshot(snap_at, prompt_done, take);
+            if let Some(p) = snap_at.filter(|&p| p > prompt_done && mid.is_none()) {
                 take = take.min(p - prompt_done);
             }
+            let from = prompt_done;
             let chunk = &prompt[prompt_done..prompt_done + take];
             prompt_done += take;
-            if prompt_done < prompt.len() {
-                self.step(chunk)?;
-                if snap_at == Some(prompt_done) {
-                    self.take_snapshot(false)?;
+            let last = prompt_done == prompt.len();
+            let pass = |rt: &mut Self| -> Result<Option<u32>> {
+                if !last {
+                    rt.step(chunk)?;
+                    Ok(None)
+                } else if greedy {
+                    rt.forward_argmax(chunk).map(Some)
+                } else {
+                    rt.forward_pinned(chunk).map(|_| None)
                 }
-            } else if greedy {
-                next = Some(self.forward_argmax(chunk)?);
-            } else {
-                self.forward_pinned(chunk)?;
+            };
+            let pick = match mid {
+                Some(p) => self.with_mid_snapshot(from, p, false, pass)?,
+                None => pass(self)?,
+            };
+            if last {
+                next = pick;
+            } else if snap_at == Some(prompt_done) {
+                self.take_snapshot(false)?;
             }
             self.prefill_report(prompt_done, prompt.len(), prompt_cached, start);
         }

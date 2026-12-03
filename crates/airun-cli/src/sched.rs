@@ -375,26 +375,76 @@ fn solo_disabled() -> bool {
 }
 
 /// A slot whose KV cache is partly in RAM reads it over PCIe every step (at
-/// 128k that halves decoding): it must hold this many more tokens of the
-/// prompt than one all in VRAM to be picked, about what prefilling them
-/// costs against a few hundred tokens decoded at half speed.
-const RAM_SLOT_PENALTY: usize = 8192;
+/// 128k that halves decoding): with every attention layer's cache there and
+/// a prompt of [`RAM_PENALTY_FULL_AT`] tokens or more, it must hold this many
+/// more tokens of the prompt than one all in VRAM to be picked, about what
+/// prefilling them costs against a few hundred tokens decoded at half speed.
+/// It shrinks with the share of layers in RAM and with the prompt: a short
+/// chat barely notices the copies.
+const RAM_SLOT_PENALTY: i64 = 8192;
+const RAM_PENALTY_FULL_AT: i64 = 16384;
 
-/// The free slot a job goes to: the most reusable prefix first (less
-/// [`RAM_SLOT_PENALTY`] for a slot with KV in RAM); on a tie (often none at
-/// all) the one with the fewest KV caches in RAM, then the least recently
-/// used, so an unrelated request does not evict the conversation that will
-/// come back next while an idle slot sits there.
+/// How good slot `s` is for a prompt of `prompt` tokens that reuses `reuse`
+/// of the `held` tokens it holds, with `in_ram` of its `attn_layers`
+/// attention caches in RAM. A prompt that stops short of `turn` (where the
+/// slot's last turn starts) is another conversation, which pays `held` less
+/// `reuse` again if it comes back: with a flat penalty, an unrelated request
+/// beat every idle slot to slot 0 (the only one all in VRAM) and two chats
+/// in turn each prefilled from zero.
+fn slot_score(reuse: usize, held: usize, turn: usize, in_ram: usize, attn_layers: usize, prompt: usize) -> i64 {
+    let ram = if in_ram == 0 {
+        0
+    } else {
+        RAM_SLOT_PENALTY * in_ram as i64 / attn_layers.max(in_ram) as i64
+            * (prompt as i64).min(RAM_PENALTY_FULL_AT) / RAM_PENALTY_FULL_AT
+    };
+    let evicted = if reuse >= turn { 0 } else { held.saturating_sub(reuse) as i64 };
+    reuse as i64 - ram - evicted
+}
+
+/// The free slot a job goes to: the best [`slot_score`]; on a tie (often
+/// idle slots) the one with the fewest KV caches in RAM, then the least
+/// recently used.
 fn pick_slot(rt: &Runtime, tokens: &[u32], active: &[Running], used: &mut [u64]) -> usize {
     let busy: Vec<usize> = active.iter().map(|r| r.slot).collect();
     let free = (0..used.len()).filter(|s| !busy.contains(s));
+    let cfg = &rt.model.config;
+    let attn_layers = (0..cfg.n_run_layers())
+        .filter(|&l| cfg.layer_kind(l) == airun_core::config::LayerKind::Attention).count();
     let slot = free.max_by_key(|&s| {
         let in_ram = rt.model.placement.kv_ram_layers_of_slot(s);
-        let reuse = rt.slot_prefix(s, tokens) as i64 - if in_ram > 0 { RAM_SLOT_PENALTY as i64 } else { 0 };
-        (reuse, std::cmp::Reverse(in_ram), std::cmp::Reverse(used[s]), usize::MAX - s)
+        let score = slot_score(rt.slot_prefix(s, tokens), rt.slot_history(s).len(), rt.slot_turn_start(s), in_ram,
+            attn_layers, tokens.len());
+        (score, std::cmp::Reverse(in_ram), std::cmp::Reverse(used[s]), usize::MAX - s)
     }).expect("a slot is free");
     used[slot] = used.iter().max().copied().unwrap_or(0) + 1;
     slot
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::slot_score;
+
+    #[test]
+    fn an_unrelated_short_chat_takes_an_idle_slot_over_evicting_one() {
+        // Slot 0 all in VRAM holds a 300-token chat; slot 1 is idle with 1
+        // of 16 caches in RAM.
+        assert!(slot_score(0, 0, 0, 1, 16, 60) > slot_score(0, 300, 120, 0, 16, 60));
+    }
+
+    #[test]
+    fn a_long_prompt_still_avoids_a_slot_mostly_in_ram() {
+        // 100k-token prompt, nothing reusable: an empty slot with every cache
+        // in RAM loses to evicting a 2k chat from the VRAM slot.
+        assert!(slot_score(0, 2000, 1800, 0, 16, 100_000) > slot_score(0, 0, 0, 16, 16, 100_000));
+    }
+
+    #[test]
+    fn the_conversation_s_own_slot_wins() {
+        // Back to the turn snapshot: the old answer is rewritten, not evicted.
+        assert!(slot_score(58, 210, 58, 0, 16, 103) > slot_score(0, 0, 0, 1, 16, 103));
+        assert!(slot_score(500, 520, 500, 8, 16, 560) > slot_score(0, 0, 0, 0, 16, 560));
+    }
 }
 
 /// A job's state before its first token.

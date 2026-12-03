@@ -18,6 +18,54 @@ pub fn pinned_bytes() -> u64 {
     PINNED.load(Ordering::Relaxed)
 }
 
+/// Zeroed pinned blocks allocated ahead ([`prepin`]) for
+/// [`DeviceBuffer::in_ram`] to take: (bytes, host address).
+static PREPINNED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static PREPIN_JOB: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Starts pinning and zeroing `count` blocks of `bytes` on another thread,
+/// for the KV caches a load is about to put in RAM: pinning and clearing
+/// 7 GB took 1.5 s after the weights had uploaded, and the upload, bound by
+/// the PCIe link, leaves the CPU idle meanwhile. A block that cannot be
+/// pinned ends the run; in_ram then allocates the rest itself.
+pub fn prepin(bytes: usize, count: usize) {
+    release_prepinned();
+    let job = std::thread::spawn(move || {
+        for _ in 0..count {
+            let mut host: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `host` is a valid out-parameter.
+            if unsafe { ffi::airun_host_alloc(bytes as u64, &mut host) } != ffi::AIRUN_OK {
+                break;
+            }
+            // SAFETY: a fresh allocation of exactly `bytes` that nothing else sees yet.
+            unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes) };
+            PREPINNED.lock().unwrap_or_else(|e| e.into_inner()).push((bytes, host as usize));
+        }
+    });
+    *PREPIN_JOB.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
+}
+
+/// A [`prepin`] block of exactly `bytes`, once the pinning has finished.
+fn take_prepinned(bytes: usize) -> Option<*mut c_void> {
+    if let Some(job) = PREPIN_JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = job.join();
+    }
+    let mut pool = PREPINNED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = pool.iter().position(|b| b.0 == bytes)?;
+    Some(pool.swap_remove(i).1 as *mut c_void)
+}
+
+/// Frees the [`prepin`] blocks nothing took.
+pub fn release_prepinned() {
+    if let Some(job) = PREPIN_JOB.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = job.join();
+    }
+    for (_, host) in PREPINNED.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        // SAFETY: allocated by prepin and owned by the pool alone.
+        unsafe { ffi::airun_host_free(host as *mut c_void) };
+    }
+}
+
 /// A typed allocation in one GPU's memory.
 ///
 /// Freed on drop, on the device it was allocated on. `DeviceBuffer` is `Send`
@@ -88,8 +136,15 @@ impl<T: Copy> DeviceBuffer<T> {
     pub fn in_ram(device: i32, len: usize) -> Result<Self> {
         let bytes = std::mem::size_of::<T>() * len;
         let mut host: *mut c_void = std::ptr::null_mut();
+        let ahead = take_prepinned(bytes);
         // SAFETY: `host` is a valid out-parameter.
-        let status = unsafe { ffi::airun_host_alloc(bytes as u64, &mut host) };
+        let status = match ahead {
+            Some(h) => {
+                host = h;
+                ffi::AIRUN_OK
+            }
+            None => unsafe { ffi::airun_host_alloc(bytes as u64, &mut host) },
+        };
         if status != ffi::AIRUN_OK {
             return Err(CudaError::Runtime {
                 code: status as i32,
@@ -101,8 +156,10 @@ impl<T: Copy> DeviceBuffer<T> {
                 ),
             });
         }
-        // SAFETY: a fresh allocation of exactly `bytes`, not yet seen by any stream.
-        unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes) };
+        if ahead.is_none() {
+            // SAFETY: a fresh allocation of exactly `bytes`, not yet seen by any stream.
+            unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes) };
+        }
         let mut ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `host` is a live airun_host_alloc allocation; `ptr` a valid out-parameter.
         let status = unsafe { ffi::airun_host_device_ptr(device, host, &mut ptr) };

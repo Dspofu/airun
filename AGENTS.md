@@ -365,6 +365,9 @@ Every one of these has already produced a wrong conclusion here.
 - Prefill of 64+ tokens with 128-wide heads: chunked WY form on tensor cores
   (`kernels/delta_chunk.cu`, bf16 products, fp32 state; +8% prefill).
   `AIRUN_NO_DELTA_CHUNK=1`. Decode and the MTP verify stay on the recurrence.
+  Its rounding, like the batch size, moves a near-tie's logprobs by up to a
+  nat or two: to check that two prefill paths compute the same thing,
+  compare them with `AIRUN_NO_DELTA_CHUNK=1` and the same chunking.
 - V-head → K-head mapping is `kh = vh % n_k_heads` (ggml's repeat), and
   `rmsnorm_gated` is norm → weight → gate. Both were wrong once and masked
   each other (see pitfall 15).
@@ -449,7 +452,7 @@ Every one of these has already produced a wrong conclusion here.
   (`DeviceBuffer::in_ram`), which is why memory copies use
   `cudaMemcpyDefault`.
 - Not counted by the plan: the CUDA context (~140 MiB), the prompt kernels'
-  lazy scratch, the turn snapshot. `split_ffn` leaves `SPLIT_SLACK` on top of
+  lazy scratch. `split_ffn` leaves `SPLIT_SLACK` on top of
   `--vram-reserve`. cudaMalloc rounds large allocations to 2 MiB, so a layer
   is one allocation (`LayerArena`).
 - `AIRUN_SHOW_PLAN=1` prints the plan from any command.
@@ -482,6 +485,12 @@ Every one of these has already produced a wrong conclusion here.
   SSD's ceiling. If the MoE experts do not fit the budget either, all of them
   are streamed from the file (no half-mapped state). With layers on disk, MTP defaults to 6 drafts
   (`DISK_DEFAULT_DRAFT`): more tokens per pass is what helps.
+- Load runs one upload thread per GPU (`Uploads` in `model.rs`): a copy
+  from the file mapping is pageable and holds its thread, so one thread
+  filled the GPUs one after the other. The tokenizer builds meanwhile, and
+  the KV caches the plan keeps in RAM are pinned and zeroed on another thread
+  (`airun_cuda::prepin`). On two 5060 Ti the second card's PCIe x1 link is
+  now the whole load. `AIRUN_SERIAL_UPLOAD=1` uploads from the loading thread.
 - On Windows, `GgufFile::release` takes uploaded pages out of the working set
   during load; without it RAM rose to the model's size. Every VRAM allocation
   still counts against the commit limit on WDDM: a small page file can fail a
@@ -606,18 +615,31 @@ Every one of these has already produced a wrong conclusion here.
   in the batched steps (`spec_step`, head per slot). Models with QSA,
   hyper-connections or PLE refuse `--parallel` > 1. Overlapping requests'
   greedy text may differ from one at a time (sum order). Every slot gets the
-  whole `-c` (llama-server divides it); `pick_slot` prefers slots with no KV
-  in RAM (`RAM_SLOT_PENALTY` tokens of prefix outweigh that). A batched step
+  whole `-c` (llama-server divides it); `pick_slot` scores each free slot
+  (`slot_score`): reused prefix, less a KV-in-RAM penalty that grows with
+  the share of its caches in RAM and the prompt length (`RAM_SLOT_PENALTY`
+  tokens at 16k+ with all in RAM), less the other conversation's tokens it
+  would evict. A batched step
   with any row's cache in RAM runs the attention row by row.
 - **Turn cache on hybrids** (`TurnSnapshot`): the template rewrites the last
-  answer's `<think>`, so the prefill stops before the prompt's last
-  `<|im_start|>`, snapshots the recurrent state and restores it next turn
-  (`AIRUN_NO_STATE_SNAPSHOT=1`). Tokenizing happens outside the runtime lock.
+  answer's `<think>`, so the prefill snapshots the recurrent state at the
+  prompt's last `<|im_start|>` and restores it next turn
+  (`AIRUN_NO_STATE_SNAPSHOT=1`). The snapshot sits in VRAM beside the slot
+  states (`snap_dev`, one per shard, counted in `ssm_bytes_per_layer`): the
+  round trip through RAM cost ~190 ms a turn on a GPU behind PCIe x1. When
+  the point falls inside a prompt chunk, each delta-net layer runs its
+  convolution and recurrence up to it, copies its state, then the rest
+  (`snap_mid`), so the turn's tail needs no pass of its own
+  (`AIRUN_NO_MID_SNAPSHOT=1` stops the chunk there instead). A slot switched
+  out moves its snapshot to RAM (`snapshot_to_host`). Tokenizing happens
+  outside the runtime lock.
 - **Images:** sentinel ids from the embeddings' hash, so the next turn reuses
   them. `<__media__>` is a slot only in `run --image` and `/completion` with
   `multimodal_data`; elsewhere a per-process random marker is used and the
-  literal text stays text. With an image, MTP is off and `save_state`
-  refuses the chat.
+  literal text stays text. `save_state` refuses a chat holding images. MTP
+  stays on: `prefill_image` also runs the head over the image rows from their
+  embeddings (`head_image_rows`, `head_embeds`), the turn snapshot works past
+  an image, and only a prompt ending in an image decodes without MTP.
 - **Stream replay** (`replay.rs`): requests with `X-Conversation-Id` keep
   generating without the client.
 

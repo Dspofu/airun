@@ -1134,6 +1134,31 @@ impl Runtime {
         Ok(())
     }
 
+    /// The head's rows for `len` image slots from cache position `pos0`, just
+    /// run through the main model (prefill_image): each pairs the hidden
+    /// before it with the image's embedding row, as text rows pair it with
+    /// the token's. RoPE reads the image's (t, row, col) positions, which
+    /// prefill_image left in every shard's `mpos`. Before this, a chat that
+    /// held an image drafted nothing: 27B, 73 -> ~25 tok/s from that turn on.
+    pub(super) fn head_image_rows(&mut self, embeds: &[f32], pos0: usize, len: usize) -> Result<()> {
+        self.spec_init()?;
+        self.stage_h(true, len - 1)?;
+        self.save_pending(len - 1)?;
+        {
+            let st = self.states.last().expect("a runtime has at least one device");
+            device::set_device(st.device)?;
+            self.sp().e.copy_from_host_at(0, embeds, &st.stream)?;
+        }
+        let ids = vec![0i32; len];
+        let pos: Vec<i32> = (0..len).map(|i| (pos0 + i) as i32).collect();
+        self.image_rows = Some(len);
+        self.head_embeds = true;
+        let r = self.mtp_queue(&ids, &pos);
+        self.head_embeds = false;
+        self.image_rows = None;
+        r
+    }
+
     /// The head over the `n` tokens and positions already on the output
     /// device, reading `spec.h`; its normed output rows land in xb and the last
     /// row's greedy pick in `picks[slot]`.
@@ -1147,8 +1172,10 @@ impl Runtime {
         let stream = &st.stream;
         let d = cfg.n_embd;
         let embd = &self.model.token_embd;
-        ops::embed(embd.kernel_type(), sp.e.as_mut_ptr(), self.model.embedding_ptr(st.device)?,
-            st.tokens.as_ptr(), n, d, embd.row_bytes, embd.rows, stream)?;
+        if !self.head_embeds {
+            ops::embed(embd.kernel_type(), sp.e.as_mut_ptr(), self.model.embedding_ptr(st.device)?,
+                st.tokens.as_ptr(), n, d, embd.row_bytes, embd.rows, stream)?;
+        }
         ops::rmsnorm(sp.e.as_mut_ptr(), sp.e.as_ptr(), mtp.enorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
         ops::rmsnorm(st.xb2.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
         let row = d * std::mem::size_of::<f32>();
@@ -1605,7 +1632,7 @@ impl Runtime {
 
         // The head's cache must cover every cached position; one a plain
         // generation left behind is rebuilt along with the rest.
-        let mut cached = self.reusable_prefix(prompt);
+        let mut cached = Self::image_safe_prefix(prompt, self.reusable_prefix(prompt));
         // Back to the turn snapshot: the head's cache is good only if the
         // prefill that took it ran the head too.
         let to_snapshot = cached > 0 && cached < self.history.len();
@@ -1627,10 +1654,22 @@ impl Runtime {
         let mut t = 0u32;
         let snap_at = self.snapshot_point(prompt, cached);
         self.prefill_report(prompt_done, prompt.len(), cached, start);
+        let has_images = prompt.iter().any(|&t| crate::runtime::is_image_token(t));
         while prompt_done < prompt.len() {
+            // An image: through the main model and the head at once.
+            if crate::runtime::is_image_token(prompt[prompt_done]) {
+                let run = prompt[prompt_done..].iter().take_while(|&&t| crate::runtime::is_image_token(t)).count();
+                let ids = &prompt[prompt_done..prompt_done + run];
+                let img = self.images.iter().find(|im| im.ids.as_slice() == ids).cloned().ok_or_else(||
+                    CoreError::Other("the prompt names an image that is not registered (register_image)".into()))?;
+                self.prefill_image(&img, true)?;
+                prompt_done += run;
+                self.prefill_report(prompt_done, prompt.len(), cached, start);
+                continue;
+            }
             // As in generate_with: whole batches before the last, layer by
             // layer, each batch's rows through the head as it comes out.
-            let span = self.layered_take(prompt, prompt_done, snap_at);
+            let span = if has_images { 0 } else { self.layered_take(prompt, prompt_done, snap_at) };
             if span > 0 {
                 let tokens = prompt[prompt_done..prompt_done + span].to_vec();
                 self.step_layered(&tokens, &mut |rt, chunk, pos0| {
@@ -1647,13 +1686,21 @@ impl Runtime {
                 }
                 continue;
             }
-            let mut take = (prompt.len() - prompt_done).min(self.max_batch);
-            if let Some(p) = snap_at.filter(|&p| p > prompt_done) {
+            // Text stops at the next image.
+            let mut take = prompt[prompt_done..prompt_done + (prompt.len() - prompt_done).min(self.max_batch)]
+                .iter().take_while(|&&t| !crate::runtime::is_image_token(t)).count();
+            // The snapshot point inside this chunk is taken in the same pass
+            // when it can be; else the chunk stops there.
+            let mid = self.mid_snapshot(snap_at, prompt_done, take);
+            if let Some(p) = snap_at.filter(|&p| p > prompt_done && mid.is_none()) {
                 take = take.min(p - prompt_done);
             }
             let chunk = prompt[prompt_done..prompt_done + take].to_vec();
             let pos0 = self.n_past;
-            self.step(&chunk)?;
+            match mid {
+                Some(p) => self.step_with_snapshot(&chunk, prompt_done, p, true)?,
+                None => self.step(&chunk)?,
+            }
             prompt_done += take;
             self.prefill_report(prompt_done, prompt.len(), cached, start);
             if prompt_done == prompt.len() {

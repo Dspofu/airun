@@ -628,10 +628,32 @@ pub fn load(
         // Steps of Model::load: embedding, output norm, output, then one per
         // layer. On more than one GPU the stage names where the layers go, so
         // the load shows each GPU taking its share.
+        // The KV caches this plan keeps in RAM, pinned and cleared while the
+        // weights upload; whatever is not taken is freed with the guard.
+        struct Prepinned;
+        impl Drop for Prepinned {
+            fn drop(&mut self) {
+                airun_cuda::release_prepinned();
+            }
+        }
+        let kv_ram: usize = placement.shards.iter().map(|s| s.kv_ram_cells.len()).sum();
+        if kv_ram > 0 {
+            airun_cuda::prepin(config.n_head_kv * placement.ctx * config.kv_type.row_bytes(config.head_dim), 2 * kv_ram);
+        }
+        let _prepinned = Prepinned;
         let labels = upload_labels(&placement, config.n_run_layers());
-        let attempt = Model::load(&gguf, config.clone(), placement.clone(), &streams, expert_slots.as_deref(), profile.as_ref(), mtp_src.as_ref(), |d, t| {
-            let stage = labels.get(d.min(labels.len().saturating_sub(1))).map_or("uploading weights", |s| s.as_str());
-            progress(stage, d, t)
+        // The tokenizer (2 s for a 248k vocabulary) builds while the weights
+        // upload.
+        let (attempt, tokenizer) = std::thread::scope(|scope| {
+            let tok = scope.spawn(|| Tokenizer::from_gguf(&gguf));
+            let attempt = Model::load(&gguf, config.clone(), placement.clone(), &streams, expert_slots.as_deref(),
+                profile.as_ref(), mtp_src.as_ref(), |d, t| {
+                let stage = labels.get(d.min(labels.len().saturating_sub(1))).map_or("uploading weights", |s| s.as_str());
+                progress(stage, d, t)
+            });
+            let tokenizer = tok.join().unwrap_or_else(|_| Err(CoreError::Other(
+                "building the tokenizer panicked; run the load again".into()).into()));
+            (attempt, tokenizer)
         });
 
         let mut model = match attempt {
@@ -655,8 +677,7 @@ pub fn load(
         model.draft_profile = crate::expert_profile::profile_path(gguf.path(), gguf.file_len(), "draft",
             "AIRUN_DRAFT_PROFILE");
 
-        progress("building tokenizer", 0, 1);
-        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let tokenizer = tokenizer?;
 
         let weight_bytes = model.total_bytes;
         let mut placement_out = model.placement.clone();

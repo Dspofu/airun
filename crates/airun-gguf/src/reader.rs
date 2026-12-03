@@ -424,6 +424,11 @@ impl GgufFile {
     /// read held goes back to the system. Without it, loading a 20 GB model
     /// held 20 GB of RAM "in use" until the load ended, so on a machine with
     /// little free RAM other apps had to be closed to load it.
+    /// [`release`] for one range of the mapping (a tensor's bytes).
+    pub fn release_bytes(&self, bytes: &[u8]) {
+        release_pages(bytes);
+    }
+
     pub fn release(&self, prefix: &str) {
         for info in self.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
             if let Ok(bytes) = self.tensor_bytes(info) {

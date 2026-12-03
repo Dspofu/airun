@@ -16,6 +16,18 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | `serve --parallel N`: a request for another chat took slot 0 (the only one all in VRAM) and evicted the conversation there
+  - `pick_slot` now counts the evicted conversation's tokens and scales the KV-in-RAM penalty with the share in RAM and the prompt length. Two chats in turn on the 27B: every follow-up reused its turn (was 0 cached).
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Load: one upload thread per GPU, tokenizer built meanwhile, KV caches in RAM pinned during the upload
+  - 27B `serve --parallel 4 -c 248144`, two 5060 Ti (second on PCIe x1), file cached: 16.7 to 13.6 s. The x1 link (8.6 GB) is now the load.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Chat turn snapshot kept in VRAM and taken inside the prompt chunk; each turn copied 151 MB of state to RAM and back and ran its last 3 tokens as a pass of its own
+  - 27B same command, ~25 new tokens a turn: prefill 258-275 to 105-125 ms; first request ~300 to ~130 ms. Same logprobs as a whole-prompt prefill (AIRUN_NO_DELTA_CHUNK=1).
+
+[X] - commit `pending` | `Dspofu` - `Claude` | A chat with an image lost MTP for every later turn and prefilled again from the image on
+  - The head now runs over the image rows (their embeddings) and the turn snapshot works past an image. 27B, 4-turn image chat: 24.9 to 41-48 tok/s, follow-up prefill of ~30 tokens instead of the text since the image.
+
 [X] - commit `d4b700c` | `Dspofu` - `Claude` | MTP draft length tuned live from measured step times and per-position acceptance; `--draft N` is the most
   - 27B, two 5060 Ti, `--draft 6`, temp 0.7: code 76.6 to 80.4 tok/s; chat and a story over 6 seeds 53.0 against 51.6 (fixed 4) and 50.9 (fixed 5). AIRUN_DRAFT_FIXED=1 goes back.
 

@@ -95,8 +95,8 @@ them at once. The ones it approves come for free.
   without the head (`--no-mtp`) and the head into an `mtp-<name>.gguf` next to
   it. airun finds that file on its own in the model's folder (it checks it is
   from the same model), or use `--mtp <file>`.
-- **No MTP** when there is an image in the prompt. With `serve --parallel`
-  above 1, MTP runs only while one request is generating alone (see below).
+- Images in the prompt keep MTP on; only a prompt that ends in an image
+  decodes without it. With `serve --parallel` above 1, MTP runs only while one request is generating alone (see below).
 - When MTP cannot run in a generation, airun prints a `note:` saying why.
 
 ### MoE: what is automatic
@@ -296,8 +296,9 @@ airun run model.gguf --mmproj mmproj-BF16.gguf --image photo.jpg -p "What is in 
 ```
 
 Image processing follows llama.cpp's (`tools/mtmd`), so the same image yields
-the same description in both. Today the Qwen3.5/3.8 `mmproj` works. With an
-image in the prompt MTP is off for that generation.
+the same description in both. Today the Qwen3.5/3.8 `mmproj` works. MTP stays
+on with images, and a chat's next turn reuses the image without encoding it
+again.
 
 ### Output
 
@@ -698,6 +699,8 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_NO_MMQ_STREAMK=1` | Async MMQ goes back to the whole-tile grid (with split-K where it fills the GPU poorly). With stream-K the last tiles are split into equal K slices across all SMs: 128-token prefill on Qwen3-4B from 2767 to 3269 t/s. |
 | `AIRUN_NO_FP4_GLU=1` | In an NVFP4 FFN on RTX 50, gate and up go back to two FP4 matmuls, with SwiGLU in the down's quantization. By default the three are one launch (SwiGLU in the epilogue): +2% prefill on the 27B. |
 | `AIRUN_NO_DELTA_CHUNK=1` | Delta-net layer prefill goes back to the token-by-token recurrence. By default, batches of 64+ tokens use the chunked form on the tensor cores (bf16, fp32 accumulation): +8.5% prefill on the 27B, +7% on the 35B, same perplexity. |
+| `AIRUN_NO_MID_SNAPSHOT=1` | A chat turn's prefill stops at the turn snapshot's point and runs the rest as a pass of its own, instead of taking the snapshot inside the chunk. |
+| `AIRUN_SERIAL_UPLOAD=1` | Loading uploads the weights to the GPUs one after the other from the loading thread, instead of one upload thread per GPU at once. |
 | `AIRUN_NO_MMQ_SPLIT=1` | No split-K in MMQ (where stream-K does not run: synchronous kernel, Q6_K). |
 | `AIRUN_MMQ_TC=64` or `=128` | Forces MMQ's token tile width. Default: 128 from 128 tokens. |
 | `AIRUN_NO_MMQ_GLU=1` | Prefill gate, up and SwiGLU in three launches instead of one. |

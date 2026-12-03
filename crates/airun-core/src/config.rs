@@ -757,7 +757,9 @@ impl Config {
     /// Recurrent and convolution state bytes for one linear-attention layer.
     pub fn ssm_bytes_per_layer(&self) -> u64 {
         match &self.ssm {
-            Some(s) => ((s.state_elements() + s.conv_state_elements()) * 4 * self.slots.max(1)) as u64,
+            // One per slot, and the active slot's chat-turn snapshot
+            // (Runtime::snap_dev), which stays beside it in VRAM.
+            Some(s) => ((s.state_elements() + s.conv_state_elements()) * 4 * (self.slots.max(1) + 1)) as u64,
             None => 0,
         }
     }

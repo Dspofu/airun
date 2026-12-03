@@ -20,7 +20,7 @@ pub mod qsa;
 pub mod stream;
 pub mod vision;
 
-pub use buffer::{DeviceBuffer, PinnedBuffer, pinned_bytes};
+pub use buffer::{DeviceBuffer, PinnedBuffer, pinned_bytes, prepin, release_prepinned};
 pub use ops::KernelType;
 pub use device::{Device, Generation, devices, device_count};
 pub use error::{CudaError, Result};
