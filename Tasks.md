@@ -19,7 +19,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `serve --parallel N` on Qwen4 (qwen4exp) failed to load ("run it with --parallel 1"); each slot now keeps its own QSA keys and PLE history and the slots take turns of 64 tokens
+[X] - commit `3ce68eb` | `Dspofu` - `Claude` | `serve --parallel N` on Qwen4 (qwen4exp) failed to load ("run it with --parallel 1"); each slot now keeps its own QSA keys and PLE history and the slots take turns of 64 tokens
   - Qwen4-35B-A3B, 4 slots, temp 0: 4 concurrent requests give the same text as each alone (with every expert in VRAM; experts in RAM vary run to run, AGENTS.md §9).
 
 [X] - commit `47e0391` | `Dspofu` - `Claude` | MoE model whose KV cache left too little VRAM for the active experts failed to load, advising `--alloc auto` (the mode in use); the expert plan now moves the fewest KV caches to RAM and the planner keeps them there
