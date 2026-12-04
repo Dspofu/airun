@@ -39,7 +39,7 @@ impl ChatTemplate {
             fmt.replace("%Y", &y.to_string()).replace("%m", &format!("{m:02}")).replace("%d", &format!("{d:02}"))
                 .replace("%B", MONTHS[(m - 1) as usize]).replace("%b", &MONTHS[(m - 1) as usize][..3])
         });
-        env.add_template_owned("chat", source)
+        env.add_template_owned("chat", without_generation_tags(&source))
             .map_err(|e| anyhow!("the model's chat template does not parse: {e}"))?;
         Ok(Self { env, bos, eos })
     }
@@ -62,6 +62,29 @@ impl ChatTemplate {
         tmpl.render(minijinja::Value::from_serialize(&ctx))
             .map_err(|e| anyhow!("the chat template failed on this request: {e}"))
     }
+}
+
+/// HF's `{% generation %}...{% endgeneration %}` marks the assistant tokens
+/// for `return_assistant_tokens_mask` and renders its body unchanged; Jinja
+/// (and minijinja) have no such tag, so Qwen4's template did not parse. Each
+/// becomes an `if true` block, keeping the tag's whitespace control.
+fn without_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{%") {
+        let Some(len) = rest[start..].find("%}") else { break };
+        let tag = &rest[start..start + len + 2];
+        let inner = tag[2..tag.len() - 2].trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+        out.push_str(&rest[..start]);
+        match inner {
+            "generation" => out.push_str(&tag.replacen("generation", "if true", 1)),
+            "endgeneration" => out.push_str(&tag.replacen("endgeneration", "endif", 1)),
+            _ => out.push_str(tag),
+        }
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn normalize_messages(messages: &Value) -> Value {
@@ -335,6 +358,15 @@ fn floor_char(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hf_generation_tags_render_their_body() {
+        let src = "{%- for m in messages -%}[{%- generation -%}\n{{ m.content }}\n{%- endgeneration -%}]\
+                   {%- endfor -%}".to_string();
+        let t = ChatTemplate::new(src, String::new(), String::new()).unwrap();
+        let out = t.render(&json!([{"role": "assistant", "content": "hi"}]), None, false, &Map::new()).unwrap();
+        assert_eq!(out, "[hi]");
+    }
 
     #[test]
     fn qwen_xml_tool_calls_parse() {

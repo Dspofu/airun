@@ -14,7 +14,24 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## In progress
 
+[ ] - commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode on an RTX 5060 Ti (PCIe 4.0 x8): ~31-33 tok/s; a rebalance stops the GPU ~27 ms every 8 tokens
+  - Swaps moved beside decode gave the same speed (the copies share the DDR5 the CPU experts read); discarded, AGENTS.md §12.
+
 ## Fixed
+
+[X] - commit `pending` | `Dspofu` - `Claude` | MoE model whose KV cache left too little VRAM for the active experts failed to load, advising `--alloc auto` (the mode in use); the expert plan now moves the fewest KV caches to RAM and the planner keeps them there
+  - Qwen4-35B-A3B on an RTX 5060 8 GB at `-c 262144 --kv-type q8_0`: fails -> ~55 tok/s (37.5 at position 32768), same tokens as all-VRAM. The context fallback replans the experts; the error's advice follows the --alloc mode.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Plain sampled decode samples from the GPU's top 64 logits (`forward_sparse`) instead of copying the 248k row: same tokens per seed, host sampling 0.14 -> 0.01 ms, decode speed unchanged within noise
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Sampling with top-k picked candidates with a select over the whole vocabulary (~0.55 ms a token on Qwen4's 248k, GPU idle meanwhile); one blocked pass now takes ~0.15 ms, Qwen4-35B-A3B ~64 -> ~66 tok/s
+
+[X] - commit `pending` | `Dspofu` - `Claude` | `AIRUN_DENSE_Q6K=1`: dense Q8_0 matrices converted to Q6_K at load; Qwen4-35B-A3B on an 8 GB GPU keeps 56-63 tok/s with other apps open (21-67 without), same peak, perplexity +0.5%
+
+[X] - commit `pending` | `Dspofu` - `Claude` | MoE layers with Q4_K/Q5_K experts (most K-quant GGUFs) never used the CPU expert path and copied every RAM expert over PCIe; Qwen4-35B-A3B Q4_K_M on an RTX 5060 8 GB: ~35 -> ~66 tok/s, perplexity unchanged
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B GGUFs failed to load: fused `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` tensors now read as their parts; the template's `{% generation %}` tag parses
+  - `--draft` on qwen4exp is now ignored with a note (its MTP head is not implemented) instead of failing on `blk.40.attn_norm`.
 
 [X] - commit `3fe3354` | `Dspofu` - `Claude` | `/props` and `/slots` said `total_slots: 1` and speculative off whatever `--parallel` and `--draft` were; clients sizing their queue from them saw one slot
   - Now `total_slots` is `--parallel`, `/slots` lists one entry per slot (busy and last request each) and both report MTP drafting. "processing" in /hardware no longer goes false while another request still runs.

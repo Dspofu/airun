@@ -29,7 +29,7 @@ inspect model.gguf` shows it):
 |---|---|---|
 | **`qwen35`** | **Dense Qwen3.5 and Qwen3.8** (e.g. Qwen3.8-27B) | **Main focus.** Everything works: MTP, vision, `--parallel`, NVFP4 |
 | **`qwen35moe`** | **Qwen3.5 and Qwen3.8 MoE** (e.g. Qwen3.8-35B-A3B) | Complete. MTP exists but is off by default (it is slower on MoE) |
-| `qwen4exp` | Qwen4 Flash-Next | Complete, except `--parallel` |
+| `qwen4exp` | Qwen4 Flash-Next and Qwen4-35B-A3B | Complete, except `--parallel` and MTP (`--draft` is ignored) |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | Same block as `qwen35` |
 | `qwen3` | Dense Qwen3 (0.6B to 32B) | Complete (these models have no MTP or vision) |
 | `qwen2`, `llama` | Models with the same block layout | Work, but lightly tested |
@@ -51,7 +51,8 @@ generating wrong text.
 
 - **Faster than llama.cpp** on Qwen3.8-27B NVFP4: in prompt processing, in
   generation, with contexts up to 128k tokens and with speculative decoding
-  (MTP). On Qwen4 Flash-Next (78 GB, larger than VRAM) it also beats Strata.
+  (MTP). On Qwen4-35B-A3B with an 8 GB GPU it generates 1.6x faster than
+  llama.cpp at a 262k context.
 - **MTP: the model drafts the next tokens with the extra head it already
   ships,** and the main model checks several at once. On the 27B generation
   almost doubles (26 → 68 tok/s), with or without temperature. `--draft N`
@@ -271,14 +272,30 @@ average of 5 requests with ~2.3k-token prompts and 400 generated tokens
 
 With a short prompt generation reaches 73-75 tok/s.
 
+### Qwen4-35B-A3B Q4_K_M on one RTX 5060 8 GB
+
+The ~21 GB MoE on an 8 GB card: most experts live in RAM and the CPU computes
+the routed ones while the GPU runs the rest. Both servers at `-c 262144`,
+5 chat requests of 400 generated tokens each, generation tok/s:
+
+| KV cache | airun | llama.cpp b12986 | |
+|---|---:|---:|---:|
+| `q4_0` | **60.4** | 38.3 | +58% |
+| `q8_0` | **54.6** | | |
+
+llama.cpp at its fastest on this card: `-ngl 99 --n-cpu-moe 35 --load-mode
+none -fa on -t 16` (its automatic `--fit` gave ~36). With `q8_0` airun keeps
+the cache of 3 attention layers in RAM to fit the active experts; 32k tokens
+into a conversation it still generates 37.5 tok/s.
+
 ### Qwen4 Flash-Next (78 GB MoE, larger than both GPUs combined)
 
 792-token prompt, prompt / generation
 (2026-11-01d):
 
-| | airun | Strata 0.1.55 | llama.cpp |
-|---|---:|---:|---:|
-| prompt / generation | **418 / 40.7** | 316 / 34.4 | 36 / 9.9 |
+| | airun | llama.cpp |
+|---|---:|---:|
+| prompt / generation | **418 / 40.7** | 36 / 9.9 |
 
 Experts that do not fit in VRAM stay in RAM; airun brings them over PCIe
 while the GPU computes the others.
@@ -444,5 +461,6 @@ docs/           option reference
 ## License
 
 [Apache 2.0](LICENSE). The IQ codebooks come from ggml, and the sparse
-attention block selection follows Strata's, both under MIT; the notices are in
+attention block selection follows Strata's, the reference airun's Qwen4
+support started from; both are under MIT, and the notices are in
 [NOTICE](NOTICE).

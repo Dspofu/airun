@@ -487,8 +487,13 @@ impl Sampler {
         }
 
         self.candidates.clear();
-        self.candidates
-            .extend(logits.iter().copied().enumerate().map(|(i, l)| (i as u32, l)));
+        let k = self.params.top_k;
+        if k > 0 && k * 64 < logits.len() {
+            top_k_into(logits, k, &mut self.candidates);
+        } else {
+            self.candidates
+                .extend(logits.iter().copied().enumerate().map(|(i, l)| (i as u32, l)));
+        }
         self.finish()
     }
 
@@ -854,6 +859,46 @@ fn apply_top_n_sigma(logits: &mut [f32], n: f32) {
 /// descending probability: min-p and top-p both read `candidates[0]` as the
 /// most likely token, and leaving them the typicality order would silently
 /// measure everything against the wrong reference.
+/// The `k` highest logits as (id, logit), in no particular order, in one pass:
+/// only values above the k-th best seen so far enter the buffer, which is cut
+/// back to `k` when it fills. The same set `finish`'s select over the whole
+/// vocabulary keeps (ties at the cut aside, which neither orders), without
+/// writing and partitioning a pair per token: on a 248k vocabulary that was
+/// ~0.5 ms of every sampled decode step, the GPU idle meanwhile.
+fn top_k_into(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
+    let cap = (k * 8).max(256);
+    out.reserve(cap);
+    let mut floor = f32::NEG_INFINITY;
+    // Blocks whose maximum (a branch-free, vectorized reduction) does not beat
+    // the floor are skipped whole: past the first few thousand logits, nearly
+    // all of them.
+    const BLOCK: usize = 64;
+    for (b, block) in logits.chunks(BLOCK).enumerate() {
+        let mut m = f32::NEG_INFINITY;
+        for &l in block {
+            m = if l > m { l } else { m };
+        }
+        if m <= floor && out.len() >= k {
+            continue;
+        }
+        for (j, &l) in block.iter().enumerate() {
+            // NaN never passes; -inf (masked) only while the buffer is short.
+            if l > floor || (out.len() < k && !l.is_nan()) {
+                out.push(((b * BLOCK + j) as u32, l));
+                if out.len() == cap {
+                    out.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+                    out.truncate(k);
+                    floor = out[k - 1].1;
+                }
+            }
+        }
+    }
+    if out.len() > k {
+        out.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        out.truncate(k);
+    }
+}
+
 fn apply_typical(candidates: &mut Vec<(u32, f32)>, typical_p: f32) {
     let entropy: f32 = -candidates
         .iter()
@@ -948,6 +993,41 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn streamed_top_k_keeps_the_same_set() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for &(n, k) in &[(248_320usize, 20usize), (5000, 40), (300, 1), (100_000, 64)] {
+            // Rising values put the worst case on the buffer: every one passes.
+            for rising in [false, true] {
+                let logits: Vec<f32> = (0..n).map(|i| if rising { i as f32 * 1e-3 }
+                    else { (next() % 100_000) as f32 / 997.0 - 50.0 }).collect();
+                let mut fast = Vec::new();
+                top_k_into(&logits, k, &mut fast);
+                let mut all: Vec<(u32, f32)> = logits.iter().copied().enumerate().map(|(i, l)| (i as u32, l)).collect();
+                all.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let mut want: Vec<f32> = all[..k].iter().map(|c| c.1).collect();
+                let mut got: Vec<f32> = fast.iter().map(|c| c.1).collect();
+                want.sort_by(f32::total_cmp);
+                got.sort_by(f32::total_cmp);
+                assert_eq!(got, want, "n {n} k {k} rising {rising}");
+                assert!(fast.iter().all(|&(i, l)| logits[i as usize] == l));
+            }
+        }
+        // Masked logits (grammar) still leave k candidates.
+        let mut logits = vec![f32::NEG_INFINITY; 10_000];
+        logits[7] = 1.0;
+        let mut fast = Vec::new();
+        top_k_into(&logits, 5, &mut fast);
+        assert_eq!(fast.len(), 5);
+        assert!(fast.iter().any(|&(i, _)| i == 7));
+    }
 
     fn penalties(logits: &mut [f32], history: &[u32], last_n: usize, r: f32, p: f32, f: f32) {
         let mut counts = Vec::new();

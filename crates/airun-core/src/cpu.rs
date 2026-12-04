@@ -547,13 +547,16 @@ pub fn matvec(ty: GgmlType, w: &[u8], row_bytes: usize, k: usize, rows: usize, x
 
 /// One row of an integer-kernel type against one token's int8 activations.
 /// The caller checked [`moe_expert_type`] and that `k` is a whole number of
-/// blocks; the K-quants' minimums are not handled (no expert type has one).
-fn int_row1(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32]) -> f32 {
+/// blocks. `dsum` is each activation block's scale times its int8 sum, which
+/// Q4_K/Q5_K's minimums multiply (see [`block_sums`]).
+fn int_row1(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32], dsum: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: moe_expert_type checked AVX2 and FMA; `w` holds one row of k
     // elements, `q` and `d` one token of k.
     unsafe {
         let v = match ty {
+            GgmlType::Q4_K => avx2::q4k_row4(w, k, q, d, dsum, 0, 1),
+            GgmlType::Q5_K => avx2::q5k_row4(w, k, q, d, dsum, 0, 1),
             GgmlType::IQ4_NL => avx2::iq4nl_row4(w, k, q, d, 0, 1),
             GgmlType::IQ4_XS => avx2::iq4xs_row4(w, k, q, d, 0, 1),
             GgmlType::IQ2_S => avx2::iq2s_row4(w, k, q, d, 0, 1),
@@ -567,7 +570,7 @@ fn int_row1(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32]) -> f32 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (ty, w, k, q, d);
+        let _ = (ty, w, k, q, d, dsum);
         0.0
     }
 }
@@ -575,7 +578,15 @@ fn int_row1(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32]) -> f32 {
 /// Types [`moe_experts`] multiplies.
 pub fn moe_expert_type(ty: GgmlType) -> bool {
     has_avx2() && matches!(ty, GgmlType::IQ4_NL | GgmlType::IQ4_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS
-        | GgmlType::IQ3_S | GgmlType::Q2_0 | GgmlType::Q6_K | GgmlType::Q8_0)
+        | GgmlType::IQ3_S | GgmlType::Q2_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0)
+}
+
+/// Each 32-value block's scale times the sum of its int8 values: what the
+/// K-quants' per-block minimums multiply.
+fn block_sums(q: &[i8], d: &[f32], out: &mut [f32]) {
+    for ((o, qs), &dv) in out.iter_mut().zip(q.chunks_exact(32)).zip(d) {
+        *o = dv * qs.iter().map(|&v| i32::from(v)).sum::<i32>() as f32;
+    }
 }
 
 /// One token through routed experts held in RAM, on the CPU threads:
@@ -608,8 +619,9 @@ pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8]
     // The calling thread takes chunks too (the pool's workers already flush).
     flush_denormals();
     let _stats = Stats::start(n * (2 * ff * g_row + k * d_row));
-    let (mut q, mut d) = (vec![0i8; k], vec![0f32; k / 32]);
+    let (mut q, mut d, mut ds) = (vec![0i8; k], vec![0f32; k / 32], vec![0f32; k / 32]);
     quantize_into(&x[..k], &mut q, &mut d);
+    block_sums(&q, &d, &mut ds);
     // One pool job: the gate/up chunks of every expert (GU rows each), then
     // the down chunks (DN rows of one expert each). The pool hands chunks out
     // in order, so the gate/up ones are all taken first; a down chunk waits
@@ -624,19 +636,21 @@ pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8]
     let mut h = vec![0f32; n * ff];
     let mut hq = vec![0i8; n * ff];
     let mut hd = vec![0f32; n * ff / 32];
+    let mut hs = vec![0f32; n * ff / 32];
     let mut part = vec![0f32; n * k];
     let left: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(per)).collect();
     let ready: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
     {
-        let (hp, hqp, hdp, pp) = (Ptr(h.as_mut_ptr()), Ptr(hq.as_mut_ptr()), Ptr(hd.as_mut_ptr()), Ptr(part.as_mut_ptr()));
-        let (hp, hqp, hdp, pp, q, d, left, ready) = (&hp, &hqp, &hdp, &pp, &q, &d, &left, &ready);
+        let (hp, hqp, hdp, hsp, pp) = (Ptr(h.as_mut_ptr()), Ptr(hq.as_mut_ptr()), Ptr(hd.as_mut_ptr()),
+            Ptr(hs.as_mut_ptr()), Ptr(part.as_mut_ptr()));
+        let (hp, hqp, hdp, hsp, pp, q, d, ds, left, ready) = (&hp, &hqp, &hdp, &hsp, &pp, &q, &d, &ds, &left, &ready);
         pool().run(n * per + n * dper, &|c| {
             if c < n * per {
                 let (j, r0) = (c / per, c % per * GU);
                 let (gw, uw) = (experts[j].0, experts[j].1);
                 for r in r0..r0 + GU {
-                    let g = int_row1(gty, &gw[r * g_row..(r + 1) * g_row], k, q, d);
-                    let u = int_row1(gty, &uw[r * g_row..(r + 1) * g_row], k, q, d);
+                    let g = int_row1(gty, &gw[r * g_row..(r + 1) * g_row], k, q, d, ds);
+                    let u = int_row1(gty, &uw[r * g_row..(r + 1) * g_row], k, q, d, ds);
                     // SAFETY: (j, r) belongs to this chunk only.
                     unsafe { *hp.0.add(j * ff + r) = g / (1.0 + (-g).exp()) * u };
                 }
@@ -648,7 +662,9 @@ pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8]
                         let hj = std::slice::from_raw_parts(hp.0.add(j * ff), ff);
                         let qj = std::slice::from_raw_parts_mut(hqp.0.add(j * ff), ff);
                         let dj = std::slice::from_raw_parts_mut(hdp.0.add(j * ff / 32), ff / 32);
+                        let sj = std::slice::from_raw_parts_mut(hsp.0.add(j * ff / 32), ff / 32);
                         quantize_into(hj, qj, dj);
+                        block_sums(qj, dj, sj);
                     }
                     ready[j].store(true, Ordering::Release);
                 }
@@ -659,13 +675,14 @@ pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8]
                     std::hint::spin_loop();
                 }
                 // SAFETY: published by `ready`; read-only from here on.
-                let (qj, dj) = unsafe {
+                let (qj, dj, sj) = unsafe {
                     (std::slice::from_raw_parts(hqp.0.add(j * ff) as *const i8, ff),
-                     std::slice::from_raw_parts(hdp.0.add(j * ff / 32) as *const f32, ff / 32))
+                     std::slice::from_raw_parts(hdp.0.add(j * ff / 32) as *const f32, ff / 32),
+                     std::slice::from_raw_parts(hsp.0.add(j * ff / 32) as *const f32, ff / 32))
                 };
                 let (dw, wj) = (experts[j].2, experts[j].3);
                 for r in r0..(r0 + DN).min(k) {
-                    let v = wj * int_row1(dty, &dw[r * d_row..(r + 1) * d_row], ff, qj, dj);
+                    let v = wj * int_row1(dty, &dw[r * d_row..(r + 1) * d_row], ff, qj, dj, sj);
                     // SAFETY: (j, r) belongs to this chunk only.
                     unsafe { *pp.0.add(j * k + r) = v };
                 }
@@ -1483,10 +1500,13 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        // ff a whole number of Q2_0 blocks (64), as the model's 640.
-        let (k, ff) = (512usize, 128usize);
+        // ff a whole number of Q2_0 blocks (64), as the model's 640, and of
+        // K-quant super-blocks (256), as Qwen4-35B-A3B's 512.
+        let (k, ff) = (512usize, 256usize);
         for (gty, dty) in [(GgmlType::IQ3_XXS, GgmlType::IQ4_NL), (GgmlType::IQ2_S, GgmlType::Q2_0),
-                           (GgmlType::IQ3_S, GgmlType::IQ4_NL), (GgmlType::IQ4_XS, GgmlType::Q2_0)] {
+                           (GgmlType::IQ3_S, GgmlType::IQ4_NL), (GgmlType::IQ4_XS, GgmlType::Q2_0),
+                           (GgmlType::Q4_K, GgmlType::Q5_K), (GgmlType::Q5_K, GgmlType::Q6_K),
+                           (GgmlType::IQ4_XS, GgmlType::Q5_K)] {
             let bytes = |ty: GgmlType, n: usize| ty.layout().map(|l| n / l.elements as usize * l.bytes as usize).unwrap();
             let (g_row, d_row) = (bytes(gty, k), bytes(dty, ff));
             let mut mat = |ty: GgmlType, rows: usize, row: usize| -> Vec<u8> {
@@ -1494,7 +1514,16 @@ mod tests {
                 let mut w: Vec<u8> = (0..rows * row).map(|_| next() as u8).collect();
                 for b in w.chunks_exact_mut(block) {
                     let s = half::f16::from_f32(0.002 + (next() % 100) as f32 / 20000.0).to_bits().to_le_bytes();
-                    b[0..2].copy_from_slice(&s);
+                    let m = half::f16::from_f32((next() % 100) as f32 / 50000.0).to_bits().to_le_bytes();
+                    match ty {
+                        // d and dmin lead the block; d trails it.
+                        GgmlType::Q4_K | GgmlType::Q5_K => {
+                            b[0..2].copy_from_slice(&s);
+                            b[2..4].copy_from_slice(&m);
+                        }
+                        GgmlType::Q6_K => b[208..210].copy_from_slice(&s),
+                        _ => b[0..2].copy_from_slice(&s),
+                    }
                 }
                 w
             };

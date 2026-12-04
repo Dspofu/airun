@@ -909,6 +909,9 @@ pub struct Runtime {
     chain: Option<ChainGraph>,
     /// Pinned landing buffer for the logits a sampler reads, reused per token.
     logits_host: Option<airun_cuda::PinnedBuffer<f32>>,
+    /// A sampled decode step's best SPARSE_CANDIDATES logits: the top-k's
+    /// output and scratch on the output device, and the pinned landing slot.
+    sparse: Option<(DeviceBuffer<f32>, DeviceBuffer<f32>, airun_cuda::PinnedBuffer<f32>)>,
     /// decode_rows' logits, on the output device and pinned on the host,
     /// kept: allocating them each step synchronized the device (cudaFree).
     rows_logits: Option<(DeviceBuffer<f32>, airun_cuda::PinnedBuffer<f32>)>,
@@ -1383,6 +1386,7 @@ impl Runtime {
             pick: None,
             chain: None,
             logits_host: None,
+            sparse: None,
             defer: false,
             skip_logits: false,
             spec: None,
@@ -1729,6 +1733,58 @@ impl Runtime {
         st.stream.synchronize()?;
         cpu_experts_ok(&self.states)?;
         Ok(self.logits_host.as_mut().expect("allocated above").as_mut_slice())
+    }
+
+    /// [`Self::forward_pinned`] for a sampler that can work from a row's best
+    /// logits (`Sampler::sparse_rank`): the GPU selects the best
+    /// SPARSE_CANDIDATES, and only they (512 bytes) cross to the host. The
+    /// full row stays on the device for [`Self::logits_to_host`] in case the
+    /// sampler refuses them. None when there is no top-k scratch (an
+    /// unsupported vocabulary) or AIRUN_NO_SPARSE_SAMPLING=1.
+    ///
+    /// Copying Qwen4's 248k logits and selecting over them on the host left
+    /// the GPU idle ~0.3 ms of every sampled token.
+    fn forward_sparse(&mut self, tokens: &[u32]) -> Result<Option<Vec<(u32, f32)>>> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_SPARSE_SAMPLING").is_ok_and(|v| v.trim() != "0"));
+        let vocab = self.model.config.vocab_size;
+        let k = crate::sample::SPARSE_CANDIDATES;
+        let Some(scratch) = ops::topk_scratch(1, vocab, k).filter(|_| !off) else {
+            self.forward_pinned(tokens)?;
+            return Ok(None);
+        };
+        self.step(tokens)?;
+        let st = &self.states[self.states.len() - 1];
+        device::set_device(st.device)?;
+        if self.sparse.is_none() {
+            self.sparse = Some((DeviceBuffer::new(st.device, 2 * k)?, DeviceBuffer::new(st.device, scratch)?,
+                airun_cuda::PinnedBuffer::new(2 * k)?));
+        }
+        let logits = st.logits.as_ref()
+            .ok_or_else(|| CoreError::Other("output shard has no logits buffer".into()))?;
+        let (out, scratch, host) = self.sparse.as_mut().expect("allocated above");
+        ops::topk_rows(logits.as_ptr(), 1, vocab, k, out.as_mut_ptr(), scratch.as_mut_ptr(), &st.stream)?;
+        out.copy_to_host(host.as_mut_slice(), &st.stream)?;
+        st.stream.synchronize()?;
+        cpu_experts_ok(&self.states)?;
+        let h = host.as_slice();
+        Ok(Some((0..k).map(|i| (h[k + i].to_bits(), h[i])).collect()))
+    }
+
+    /// The last step's logits row, still on the device, to the pinned host
+    /// buffer (after [`Self::forward_sparse`], when the sampler refused).
+    fn logits_to_host(&mut self) -> Result<&mut [f32]> {
+        let st = &self.states[self.states.len() - 1];
+        device::set_device(st.device)?;
+        let logits = st.logits.as_ref()
+            .ok_or_else(|| CoreError::Other("output shard has no logits buffer".into()))?;
+        if self.logits_host.as_ref().is_none_or(|h| h.len() != logits.len()) {
+            self.logits_host = Some(airun_cuda::PinnedBuffer::new(logits.len())?);
+        }
+        let host = self.logits_host.as_mut().expect("allocated above");
+        logits.copy_to_host(host.as_mut_slice(), &st.stream)?;
+        st.stream.synchronize()?;
+        Ok(host.as_mut_slice())
     }
 
     /// [`forward`] for greedy decoding: the argmax of the logits, computed on
@@ -5279,16 +5335,35 @@ impl Runtime {
         // accepted, and the one after it.
         let chain = greedy && self.chain_eligible();
         let mut inflight: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        // The last decode step's best logits, when the sampler takes them.
+        let mut cands: Option<Vec<(u32, f32)>> = None;
+        // Whether logits_host holds the latest row (the prompt's last pass
+        // copies it; a sparse step leaves it on the device).
+        let mut on_host = true;
+        let vocab = self.model.config.vocab_size;
 
         let mut stop = StopReason::MaxTokens;
         for _ in 0..max_tokens {
             let token = match next.take() {
                 Some(t) => t,
                 None => {
-                    let logits = self.logits_host.as_mut().ok_or_else(|| CoreError::Other(
-                        "generate has no logits to sample; the prompt must not be empty".into()))?;
                     let t = host_timing().then(std::time::Instant::now);
-                    let token = sampler.sample(logits.as_mut_slice(), &history);
+                    let sparse = cands.take().and_then(|c| {
+                        let bound = c[c.len() - 1].1;
+                        sampler.sample_sparse(&c, bound, vocab, &history, None).map(|(tok, _)| tok)
+                    });
+                    let token = match sparse {
+                        Some(tok) => tok,
+                        None => {
+                            if !on_host {
+                                self.logits_to_host()?;
+                                on_host = true;
+                            }
+                            let logits = self.logits_host.as_mut().ok_or_else(|| CoreError::Other(
+                                "generate has no logits to sample; the prompt must not be empty".into()))?;
+                            sampler.sample(logits.as_mut_slice(), &history)
+                        }
+                    };
                     if let Some(t) = t {
                         eprintln!("host: sampled in {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -5332,8 +5407,13 @@ impl Runtime {
                 next = Some(self.chain_read(slot)?);
             } else if greedy {
                 next = Some(self.forward_argmax(&[token])?);
+            } else if sampler.sparse_rank().is_some() {
+                cands = self.forward_sparse(&[token])?;
+                // None: it fell back to forward_pinned, the row is on the host.
+                on_host = cands.is_none();
             } else {
                 self.forward_pinned(&[token])?;
+                on_host = true;
             }
         }
         if !inflight.is_empty() {

@@ -867,7 +867,13 @@ impl Model {
                 let need: usize = gguf.tensors().iter().filter(|t| t.name.starts_with(&prefix)).map(|t| {
                     let ffn = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"].iter().any(|s| t.name.ends_with(s));
                     let bytes = t.nbytes as usize;
-                    (if ffn && config.ffn_len > 0 { bytes / config.ffn_len * keep } else { bytes }) + 256
+                    // A fused tensor loads as two parts, each 256-aligned.
+                    let parts = if ["attn_qkv_gate.weight", "ssm_beta_alpha.weight", "_down_inject.weight"].iter().any(|s| t.name.ends_with(s)) {
+                        2
+                    } else {
+                        1
+                    };
+                    (if ffn && config.ffn_len > 0 { bytes / config.ffn_len * keep } else { bytes }) + 256 * parts
                 }).sum();
                 LayerArena::open(dev, need)
             } else {
@@ -1189,8 +1195,11 @@ fn tensor_info<'a>(gguf: &'a GgufFile, name: &str, arch: &str) -> Result<&'a Ten
 ///
 /// The head is block `n_run_layers()`: `block_count` counts it, so it is the
 /// last block, not one past it.
+///
+/// Qwen4's head (qwen4exp) mixes hyper-connection streams in and out
+/// (`nextn.hc_head_*`), which the head runtime does not do yet: never run.
 pub fn mtp_supported(gguf: &GgufFile, config: &Config) -> bool {
-    config.nextn_predict_layers == 1 && config.is_hybrid() && mtp_head_present(gguf, config)
+    config.nextn_predict_layers == 1 && config.is_hybrid() && config.hc.is_none() && mtp_head_present(gguf, config)
 }
 
 /// Bytes of the MTP head's own tensors (block `n_run_layers()`) in `src`; a
@@ -1626,6 +1635,10 @@ fn load_cached(
              example)")));
     }
 
+    if slots.is_none() && dense_q6k(info, n_experts) {
+        return requantize(gguf, info, airun_gguf::GgmlType::Q6_K, device, stream);
+    }
+
     let mapped_mode = experts_mapped();
     let mut mapped = None;
     let (data, host_experts) = if let Some(slots) = slots.filter(|&s| s < n_experts && mapped_mode) {
@@ -1885,10 +1898,18 @@ pub fn set_head_q8() {
 /// (2.37 GiB) on one 16 GB card.
 fn load_head_q8(gguf: &Arc<GgufFile>, device: i32, stream: &Stream, config: &Config) -> Result<GpuTensor> {
     let info = tensor_info(gguf, "output.weight", &config.arch_name)?;
+    requantize(gguf, info, airun_gguf::GgmlType::Q8_0, device, stream).map_err(|_| CoreError::Other(
+        "could not requantize output.weight to Q8_0; run with AIRUN_NO_HEAD_Q8=1 to keep it as stored".into()))
+}
+
+/// A matrix decoded and re-encoded as `ty` on the CPU threads, then uploaded.
+fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_gguf::GgmlType, device: i32,
+              stream: &Stream) -> Result<GpuTensor> {
     let (k, rows) = (info.row_size() as usize, info.n_rows() as usize);
+    let layout = ty.layout().ok_or_else(|| CoreError::Other(format!("{ty} has no block layout")))?;
+    let row_bytes = k / layout.elements as usize * layout.bytes as usize;
     let src = gguf.tensor_bytes(info)?;
     let src_row = src.len() / rows;
-    let row_bytes = k / 32 * 34;
     let mut dst = vec![0u8; rows * row_bytes];
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
     let per = rows.div_ceil(threads);
@@ -1902,7 +1923,7 @@ fn load_head_q8(gguf: &Arc<GgufFile>, device: i32, stream: &Stream, config: &Con
                 for (j, o) in out.chunks_exact_mut(row_bytes).enumerate() {
                     let r = i * per + j;
                     if airun_gguf::dequantize(info.ty, &src[r * src_row..(r + 1) * src_row], k, &mut row).is_err()
-                        || { buf.clear(); airun_gguf::quantize(airun_gguf::GgmlType::Q8_0, &row, k, &mut buf).is_err() }
+                        || { buf.clear(); airun_gguf::quantize(ty, &row, k, &mut buf).is_err() }
                     {
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
@@ -1913,14 +1934,14 @@ fn load_head_q8(gguf: &Arc<GgufFile>, device: i32, stream: &Stream, config: &Con
         }
     });
     if failed.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(CoreError::Other("could not requantize output.weight to Q8_0; run with AIRUN_NO_HEAD_Q8=1 \
-            to keep it as stored".into()));
+        return Err(CoreError::Other(format!("could not requantize {} from {} to {ty}", info.name, info.ty)));
     }
+    gguf.release_bytes(src);
     Ok(GpuTensor {
-        data: DeviceBuffer::<u8>::from_slice(device, &dst, stream)?,
+        data: upload_packed(device, &dst, stream)?,
         host_experts: None,
         mapped: None,
-        ty: airun_gguf::GgmlType::Q8_0,
+        ty,
         k,
         rows,
         row_bytes,
@@ -1930,6 +1951,17 @@ fn load_head_q8(gguf: &Arc<GgufFile>, device: i32, stream: &Stream, config: &Con
         global_scale: 1.0,
         ram: None,
     })
+}
+
+/// AIRUN_DENSE_Q6K=1: the non-expert Q8_0 matrices (attention, delta-net,
+/// hyper-connection, shared-expert and output projections) go to VRAM as
+/// Q6_K. Decode reads every one of them each token, so on a MoE whose
+/// experts mostly miss VRAM they are most of the GPU's bytes.
+fn dense_q6k(info: &airun_gguf::TensorInfo, n_experts: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AIRUN_DENSE_Q6K").is_ok_and(|v| v.trim() == "1"))
+        && info.ty == airun_gguf::GgmlType::Q8_0 && n_experts == 1 && info.dims.len() == 2
+        && info.row_size() % 256 == 0
 }
 
 /// Set by the loader when --disk-offload finds no RAM for mapped experts.
@@ -1972,7 +2004,7 @@ fn load_f32(gguf: &GgufFile, name: &str, device: i32, stream: &Stream) -> Result
         .tensor(name)
         .ok_or_else(|| CoreError::MissingTensor {
             name: name.to_string(),
-            arch: String::new(),
+            arch: gguf.architecture().unwrap_or("").to_string(),
         })?;
     let n = info.n_elements() as usize;
     let mut host = vec![0f32; n];
@@ -2001,7 +2033,7 @@ fn load_delta_decay_coeff(
         .tensor(name)
         .ok_or_else(|| CoreError::MissingTensor {
             name: name.to_string(),
-            arch: String::new(),
+            arch: gguf.architecture().unwrap_or("").to_string(),
         })?;
     let n = info.n_elements() as usize;
     let mut host = vec![0f32; n];

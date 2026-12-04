@@ -34,8 +34,7 @@ pub enum CoreError {
     #[error(
         "model {model:?} needs {} but only {} of GPU memory is usable at context {ctx}.\n  \
          {detail}\n  \
-         Try: --alloc auto to keep what the GPUs cannot hold in RAM (slower, but it runs), \
-         a smaller --ctx-size, a more compact quantization, or adding a GPU with --gpus.",
+         Try: {hint}.",
         airun_cuda::human_bytes(*needed),
         airun_cuda::human_bytes(*available)
     )]
@@ -45,6 +44,8 @@ pub enum CoreError {
         available: u64,
         ctx: usize,
         detail: String,
+        /// What to change, given the --alloc mode in use.
+        hint: String,
     },
 
     #[error("no usable CUDA device; run `airun gpu` to see what was detected")]

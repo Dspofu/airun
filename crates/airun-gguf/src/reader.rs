@@ -94,7 +94,63 @@ pub struct GgufFile {
     metadata: Metadata,
     tensors: Vec<TensorInfo>,
     tensor_index: BTreeMap<String, usize>,
+    /// Row ranges of fused tensors under the names of their parts (see
+    /// [`fused_views`]). Found by [`GgufFile::tensor`], never listed by
+    /// [`GgufFile::tensors`], so `inspect` and `quantize` see the file as is.
+    views: BTreeMap<String, TensorInfo>,
     shards: Vec<Shard>,
+}
+
+/// Fused projections some converters write (llama.cpp's current one does for
+/// the Qwen3.5/3.8/4 delta-net layers), split back into the tensors airun
+/// loads. Each fused tensor stacks its parts' output rows, so a part is a
+/// contiguous row range: `attn_qkv_gate` = `[attn_qkv | attn_gate]` with
+/// `ssm.state_size * ssm.time_step_rank` gate rows, and `ssm_beta_alpha` =
+/// `[ssm_beta | ssm_alpha]` with half the rows each, and the hyper-connection
+/// `<mix>_down_inject` = `[<mix>_down | <mix>_inject]` with
+/// `hyper_connection.count` inject rows. Only made where the separate tensors
+/// are absent.
+fn fused_views(metadata: &Metadata, tensors: &[TensorInfo], index: &BTreeMap<String, usize>) -> BTreeMap<String, TensorInfo> {
+    let arch = metadata.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+    let key = |k: &str| metadata.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64());
+    let z_rows = key("ssm.state_size").zip(key("ssm.time_step_rank")).map(|(s, r)| s * r);
+    let mut views = BTreeMap::new();
+    for t in tensors {
+        let Some(name) = t.name.strip_suffix(".weight") else { continue };
+        let (first, second, second_rows) = if let Some(blk) = name.strip_suffix(".attn_qkv_gate") {
+            let Some(z) = z_rows else { continue };
+            (format!("{blk}.attn_qkv.weight"), format!("{blk}.attn_gate.weight"), z)
+        } else if let Some(blk) = name.strip_suffix(".ssm_beta_alpha") {
+            let Some(&rows) = t.dims.get(1) else { continue };
+            (format!("{blk}.ssm_beta.weight"), format!("{blk}.ssm_alpha.weight"), rows / 2)
+        } else if let Some(mix) = name.strip_suffix("_down_inject") {
+            let Some(count) = key("hyper_connection.count") else { continue };
+            (format!("{mix}_down.weight"), format!("{mix}_inject.weight"), count)
+        } else {
+            continue;
+        };
+        if t.dims.len() != 2 || index.contains_key(&first) || index.contains_key(&second) {
+            continue;
+        }
+        let rows = t.dims[1];
+        if second_rows == 0 || second_rows >= rows || t.nbytes % rows != 0 {
+            continue;
+        }
+        let row_bytes = t.nbytes / rows;
+        let part = |name: String, start: u64, n: u64| TensorInfo {
+            name,
+            dims: vec![t.dims[0], n],
+            ty: t.ty,
+            offset: t.offset + start * row_bytes,
+            file_offset: t.file_offset + start * row_bytes,
+            nbytes: n * row_bytes,
+            shard: t.shard,
+        };
+        let first_rows = rows - second_rows;
+        views.insert(first.clone(), part(first, 0, first_rows));
+        views.insert(second.clone(), part(second, first_rows, second_rows));
+    }
+    views
 }
 
 struct Shard {
@@ -175,12 +231,14 @@ impl GgufFile {
                     "tensor {:?} appears twice across the split files", t.name)));
             }
         }
+        let views = fused_views(&first.metadata, &tensors, &tensor_index);
         Ok(Self {
             version: first.version,
             alignment: first.alignment,
             metadata: first.metadata,
             tensors,
             tensor_index,
+            views,
             shards,
         })
     }
@@ -382,7 +440,7 @@ impl GgufFile {
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensor_index.get(name).map(|&i| &self.tensors[i])
+        self.tensor_index.get(name).map(|&i| &self.tensors[i]).or_else(|| self.views.get(name))
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {

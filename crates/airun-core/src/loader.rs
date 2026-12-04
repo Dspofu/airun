@@ -271,6 +271,7 @@ pub fn load(
                 alloc: AllocMode::Gpu,
                 main_gpu: opts.main_gpu,
                 device_order: Vec::new(),
+                kv_ram_min: 0,
             }).is_ok();
             let keep = std::env::var("AIRUN_VISION_RESIDENT").is_ok_and(|v| v.trim() == "1");
             vision_streamed = !keep && opts.alloc != AllocMode::Gpu && streamed < resident
@@ -348,7 +349,9 @@ pub fn load(
     let load_mtp = mtp_src.is_some();
     config.spec_rows = if load_mtp { draft + 1 } else { 0 };
     if draft > 0 && !load_mtp && opts.draft.is_some() {
-        let reason = if config.nextn_predict_layers == 0 {
+        let reason = if config.hc.is_some() {
+            "the Qwen4 (qwen4exp) MTP head is not supported yet, so the model decodes one token per step"
+        } else if config.nextn_predict_layers == 0 {
             "the file has no MTP head, and no mtp-*.gguf for it sits next to it (--mtp names one)"
         } else if config.nextn_predict_layers != 1 {
             "the file declares more than one MTP head"
@@ -395,6 +398,7 @@ pub fn load(
                 alloc: AllocMode::Gpu,
                 main_gpu: opts.main_gpu,
                 device_order: Vec::new(),
+                kv_ram_min: 0,
             };
             if plan(&config, &probe, &devices, &req).is_err() {
                 crate::model::set_head_q8();
@@ -429,6 +433,7 @@ pub fn load(
     let mut split = opts.split.clone();
     let mut device_order: Vec<i32> = Vec::new();
     let mut expert_note = None;
+    let mut kv_ram_min = 0;
     let expert_slots: Option<Vec<usize>> = match opts.expert_cache {
         Some(slots) => {
             let moe = config.moe.as_ref().ok_or_else(|| CoreError::Other(
@@ -451,6 +456,7 @@ pub fn load(
                     device_order = p.order;
                 }
                 expert_note = Some(p.note);
+                kv_ram_min = p.kv_ram;
                 Some(p.slots)
             }
             None => None,
@@ -564,6 +570,7 @@ pub fn load(
             alloc: opts.alloc,
             main_gpu: opts.main_gpu,
             device_order: device_order.clone(),
+            kv_ram_min,
         };
 
         let mut placement = match plan(&config, &sizes, &devices, &req) {
@@ -815,6 +822,12 @@ fn place_on_disk(placement: &mut Placement, sizes: &WeightSizes, gguf: &GgufFile
 /// vocabulary and trunk depth.
 fn mtp_source(path: &Path, gguf: &std::sync::Arc<GgufFile>, config: &Config, explicit: Option<&Path>)
               -> Result<Option<std::sync::Arc<GgufFile>>> {
+    if config.hc.is_some() {
+        if let Some(file) = explicit {
+            eprintln!("note: --mtp {} is ignored: the Qwen4 (qwen4exp) MTP head is not supported yet.", file.display());
+        }
+        return Ok(None);
+    }
     if let Some(file) = explicit {
         let side = GgufFile::open(file).map_err(|e| CoreError::Other(format!(
             "--mtp {}: {e}. Pass the mtp-*.gguf written for this model (llama.cpp: convert_hf_to_gguf.py --mtp)",
@@ -926,6 +939,7 @@ fn auto_ctx(config: &Config, sizes: &WeightSizes, devices: &[Device], opts: &Loa
         alloc: AllocMode::Gpu,
         main_gpu: opts.main_gpu,
         device_order: Vec::new(),
+        kv_ram_min: 0,
     };
     let Ok(at_base) = plan(config, &sizes_at(base), devices, &req_at(base, opts.split.clone())) else {
         return base;
@@ -1077,6 +1091,7 @@ fn auto_batch(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: &[
             alloc: opts.alloc,
             main_gpu: opts.main_gpu,
             device_order: Vec::new(),
+            kv_ram_min: 0,
         };
         let mut p = plan(config, sizes, devices, &req).ok().filter(|p| p.ctx == opts.ctx && p.batch == batch)?;
         // As the load does: feed-forward columns in RAM where that applies.
@@ -1109,6 +1124,8 @@ struct ExpertPlan {
     /// The device order `counts` is in, which the planner must follow.
     order: Vec<i32>,
     note: String,
+    /// KV caches the slots were sized on leaving VRAM (PlacementRequest::kv_ram_min).
+    kv_ram: usize,
 }
 
 /// Host-to-device bandwidth below which a GPU only takes layers whose experts
@@ -1121,9 +1138,36 @@ const SLOW_LINK_GBPS: f64 = 8.0;
 /// layers, all experts resident; the rest of the layers go to the fast-link
 /// GPUs with as many expert slots per layer as their VRAM holds, the other
 /// experts left in host memory.
+/// What [`plan_experts_at`] found at one context size.
+enum ExpertFit {
+    /// The whole model fits the GPUs: no expert stays in RAM.
+    NotNeeded,
+    Plan(ExpertPlan),
+    /// Not even the active experts fit beside the rest.
+    TooFew,
+}
+
+/// The expert plan at the requested context or, if that leaves no room for
+/// the active experts and fallback is allowed, at the largest halving of it
+/// that does; the planner then shrinks the context to the same size. Before,
+/// a context too large for the experts gave up on the plan and the planner
+/// shrank to 512 with every expert counted in VRAM, then failed.
 fn plan_experts(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: &[Device],
     opts: &LoadOptions) -> Option<ExpertPlan> {
-    let moe = config.moe.as_ref()?;
+    let mut ctx = opts.ctx;
+    loop {
+        match plan_experts_at(gguf, config, sizes, devices, opts, ctx) {
+            ExpertFit::NotNeeded => return None,
+            ExpertFit::Plan(p) => return Some(p),
+            ExpertFit::TooFew if opts.allow_fallback && ctx > 512 => ctx = (ctx / 2).max(512),
+            ExpertFit::TooFew => return None,
+        }
+    }
+}
+
+fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: &[Device],
+    opts: &LoadOptions, ctx: usize) -> ExpertFit {
+    let Some(moe) = config.moe.as_ref() else { return ExpertFit::NotNeeded };
     let ne = moe.n_experts as u64;
     let mut used: Vec<&Device> = match &opts.split {
         SplitMode::Single(target) => devices.iter().filter(|d| d.ordinal == *target).collect(),
@@ -1139,7 +1183,7 @@ fn plan_experts(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: 
     }
     let n_layers = config.n_run_layers();
     let state = |l: usize| match config.layer_kind(l) {
-        crate::config::LayerKind::Attention => config.kv_bytes_per_layer(opts.ctx),
+        crate::config::LayerKind::Attention => config.kv_bytes_per_layer(ctx),
         crate::config::LayerKind::LinearAttention => config.ssm_bytes_per_layer(),
     };
     let experts: Vec<u64> = (0..n_layers).map(|l| ["gate", "up", "down"].iter()
@@ -1152,7 +1196,7 @@ fn plan_experts(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: 
     let fixed = sizes.embedding + sizes.output + sizes.other;
     let full: u64 = (0..n_layers).map(|l| sizes.per_layer[l] + state(l)).sum::<u64>() + fixed;
     if full <= total_budget {
-        return None;
+        return ExpertFit::NotNeeded;
     }
 
     let mut slow: Vec<bool> = if used.len() > 1 {
@@ -1193,11 +1237,31 @@ fn plan_experts(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: 
     let fast_fixed = sizes.embedding + if out_on_fast { sizes.output + sizes.other } else { 0 };
     let base: u64 = (0..end).map(|l| sizes.per_layer[l] - experts[l] + state(l)).sum::<u64>() + fast_fixed;
     let per_slot: u64 = (0..end).map(|l| experts[l] / ne).sum();
-    let slots_fast = if per_slot == 0 { moe.n_experts } else {
-        ((fast_budget.checked_sub(base)? / per_slot) as usize).min(moe.n_experts)
+    let fit = |base: u64| if per_slot == 0 { moe.n_experts } else {
+        ((fast_budget.saturating_sub(base) / per_slot) as usize).min(moe.n_experts)
     };
+    let mut slots_fast = fit(base);
+    // Too little room for the active experts: count on the planner keeping
+    // the fewest KV caches in RAM (plan.rs, kv_spill_order) that make it,
+    // each read through one VRAM stage per GPU. Qwen4-35B-A3B on an RTX 5060
+    // 8 GB at -c 262144 --kv-type q8_0: 3.4 GiB of cache left room for 2.
+    let mut kv_moved = 0;
+    if slots_fast < moe.n_experts_used && crate::plan::kv_spills(config, opts.alloc) {
+        let one = config.kv_stage_bytes(ctx);
+        let cells = (0..end).filter(|&l| config.layer_kind(l) == crate::config::LayerKind::Attention).count()
+            * config.slots.max(1);
+        for m in 1..=cells {
+            let freed = (m as u64 * one).saturating_sub(fast.len() as u64 * one);
+            let s = fit(base.saturating_sub(freed));
+            if s >= moe.n_experts_used {
+                slots_fast = s;
+                kv_moved = m;
+                break;
+            }
+        }
+    }
     if slots_fast < moe.n_experts_used {
-        return None;
+        return ExpertFit::TooFew;
     }
     // Split the fast layers in proportion to the fast GPUs' budgets.
     let mut left = end;
@@ -1216,11 +1280,12 @@ fn plan_experts(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: 
     } else {
         format!("MoE expert cache: {slots_fast} slots per layer (sized to fill the GPUs; --expert-cache overrides)")
     };
-    Some(ExpertPlan {
+    ExpertFit::Plan(ExpertPlan {
         slots,
         counts: (whole > 0).then(|| counts.iter().map(|&c| c as f32).collect()),
         order: used.iter().map(|d| d.ordinal).collect(),
         note,
+        kv_ram: kv_moved,
     })
 }
 

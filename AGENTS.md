@@ -30,7 +30,7 @@ airun is built for the **Qwen family**. Architectures (`general.architecture`):
 |---|---|---|
 | `qwen35` | Dense hybrid Qwen3.5 / Qwen3.8 (e.g. 27B) | main focus: MTP, vision, `--parallel`, NVFP4 |
 | `qwen35moe` | Qwen3.5 / Qwen3.8 MoE (e.g. 35B-A3B) | complete |
-| `qwen4exp` | Qwen4 Flash-Next (hyper-connections, PLE, QSA) | complete, no `--parallel`, no MTP head |
+| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete, no `--parallel`, no MTP head (`--draft` is ignored with a note) |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | same hybrid block |
 | `qwen3` | Dense Qwen3 | complete |
 | `qwen2`, `llama` | same block layout | works, lightly tested |
@@ -355,6 +355,11 @@ Every one of these has already produced a wrong conclusion here.
   ~2 ms of WDDM launches per step on the 27B over two GPUs.
 - Quantized KV cache (`--kv-type f16|q8_0|q4_0`): GGUF blocks per head row,
   decoded by the same `dequant`.
+- Fused projections (llama.cpp's current converter writes them): the GGUF
+  reader exposes `attn_qkv_gate` = `[attn_qkv | attn_gate]`,
+  `ssm_beta_alpha` = `[ssm_beta | ssm_alpha]` and `hc_*_down_inject` =
+  `[hc_*_down | hc_*_inject]` under the parts' names as row ranges
+  (`fused_views` in `reader.rs`); `tensors()` still lists the file as is.
 - QSA sparse attention (qwen4exp, `kernels/qsa.cu`, `Runtime::qsa_select`):
   layers with `compress_ratio` r attend to `top_k + r - 1` cells chosen by an
   indexer (store → pool → score → radix select, ties to the lower block). With
@@ -503,6 +508,13 @@ Every one of these has already produced a wrong conclusion here.
 - **Experts in mapped RAM** (default when the MoE does not fit;
   `plan_experts`): `slots` experts per layer in VRAM, the rest pinned and
   mapped, found through address tables (`moe_*_tab`) so decode fits a graph.
+  When the KV cache leaves room for fewer slots than active experts, the
+  plan counts on the fewest caches in RAM that make room and passes that
+  count as `PlacementRequest::kv_ram_min`, which the planner keeps even if
+  the rest would fit without its margin (eating the margin pushed WDDM into
+  shared memory: 35B-A3B at 262k q8_0 on 8 GB, 25 instead of 55 tok/s).
+  A context too large even so is halved until the active experts fit, and
+  the planner shrinks to the same size.
   Decode copies the routed RAM experts into a VRAM staging area on a side
   stream (few blocks: `AIRUN_STAGE_BLOCKS`/`AIRUN_STAGE_STREAMS`; many blocks
   stuck on PCIe take the GPU from the resident kernels).
@@ -512,7 +524,25 @@ Every one of these has already produced a wrong conclusion here.
   mailbox counter with a plain volatile increment: atomics on host-mapped
   memory need PCIe atomics. If the CPU answers late
   (50 ms), the GPU takes them back over PCIe; the generation must not abort.
-  `AIRUN_MOE_CPU=0` turns it off.
+  `AIRUN_MOE_CPU=0` turns it off. A layer qualifies only when all three
+  expert tensors have a CPU kernel (`moe_expert_type`); Q4_K/Q5_K, the
+  K-quant GGUFs' usual expert types, need the activation block sums
+  (`block_sums`). Without them Qwen4-35B-A3B Q4_K_M sent every RAM expert
+  over PCIe: ~35 tok/s on an RTX 5060 8 GB, ~66 with them.
+- Qwen4-35B-A3B decode on an 8 GB GPU, per token: ~6 ms of Q8_0 matvecs over
+  ~2.3 GB of non-expert weights (the output head near peak bandwidth, the
+  rest ~290 GB/s), ~1.5 ms waiting for the CPU experts, ~1.7 ms of resident
+  experts, ~0.7 ms of rebalance copies; GPU idle time is small. With the
+  dense Q8_0 matrices as Q6_K (`AIRUN_DENSE_Q6K=1`, `requantize` in
+  model.rs) the kernels take ~9% less, but the host-side waits grow by as
+  much: same peak, steadier when other programs hold VRAM. Off by default.
+  Under `--cuda-graph-trace=node` nsys drops the last layer's kernels on this
+  model (the gap it shows before the logits copy is not real); the host time
+  between steps is the sampler (top-k in one blocked pass, `top_k_into`,
+  ~0.15 ms on a 248k vocabulary; the full select was ~0.55; now from the
+  GPU's top 64, ~0.01) plus the next step's first launch. The token must
+  reach the host before the PLE layer (its rows are hashed and read there),
+  so a greedy-style chain of sampled steps would not hide it.
 - **Adaptive residency:** `rebalance_experts` every 8 steps (also after every
   MTP verify), swaps batched (`SwapBatch`; it counts the shared stage area in
   **bytes**, because expert sizes differ by layer — counting in experts wrote
@@ -589,8 +619,11 @@ Every one of these has already produced a wrong conclusion here.
   top-n-sigma or raising bias; a row whose kept ranks fall to the 64th value
   falls back to the full row. Same tokens and draws as the full row
   (`sparse_sampling_matches_the_full_row`). `AIRUN_NO_SPARSE_SAMPLING=1`.
-  The batched `--parallel` verify and plain sampled decode still copy whole
-  rows.
+  Plain sampled decode takes the same path (`Runtime::forward_sparse`):
+  the host's sampling went 0.14 -> 0.01 ms a token on Qwen4, tokens
+  identical, decode speed unchanged within noise (the top-k and its sync cost
+  the GPU about what the host saved). The batched `--parallel` verify still
+  copies whole rows.
 - The text follows normal decoding but is not guaranteed identical (near-ties
   in the multi-token kernels).
 - The draft's argmax covers the first 65536 rows of the head
@@ -771,6 +804,9 @@ Measured; do not repeat without a new reason.
 - Unpinned memory for the expert RAM tier (page file); VRAM expert slots
   evicted by count instead of recency; more VRAM slots via a smaller reserve.
 - Rebalancing less often (hit rate falls more than swaps cost).
+- Expert swaps beside decode (host copies on a side stream, a VRAM exchange
+  at the step boundary, the evicted expert parked in the stage area): the
+  copies contend for the DDR5 the CPU experts read; no gain on Flash-Next.
 - Layer-by-layer prefill with layers only in pinned RAM (loses the GPU
   overlap; kept only with layers on disk or a single GPU).
 

@@ -387,6 +387,49 @@ mod tests {
     }
 
     #[test]
+    fn fused_delta_net_tensors_read_as_their_parts() {
+        let dir = std::env::temp_dir().join("airun-writer-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fused.gguf");
+
+        // 4 qkv rows + 2 gate rows (state_size 1 x time_step_rank 2), and
+        // 2 beta + 2 alpha rows, 2 hc down + 1 inject row, 32 wide.
+        let mut w = GgufWriter::create(&path).unwrap();
+        w.set_str("general.architecture", "qwen4exp");
+        w.set_u32("qwen4exp.ssm.state_size", 1);
+        w.set_u32("qwen4exp.ssm.time_step_rank", 2);
+        w.set_u32("qwen4exp.hyper_connection.count", 1);
+        w.add_tensor("blk.0.attn_qkv_gate.weight", vec![32, 6], GgmlType::F32).unwrap();
+        w.add_tensor("blk.0.ssm_beta_alpha.weight", vec![32, 4], GgmlType::F32).unwrap();
+        w.add_tensor("blk.0.hc_ffn_down_inject.weight", vec![32, 3], GgmlType::F32).unwrap();
+        w.write_header().unwrap();
+        let rows = |n: usize| -> Vec<u8> {
+            (0..n * 32).flat_map(|i| ((i / 32) as f32).to_le_bytes()).collect()
+        };
+        w.write_tensor_data("blk.0.attn_qkv_gate.weight", &rows(6)).unwrap();
+        w.write_tensor_data("blk.0.ssm_beta_alpha.weight", &rows(4)).unwrap();
+        w.write_tensor_data("blk.0.hc_ffn_down_inject.weight", &rows(3)).unwrap();
+        w.finish().unwrap();
+
+        let f = GgufFile::open(&path).unwrap();
+        assert_eq!(f.tensors().len(), 3, "views are not listed");
+        let first_row = |name: &str| -> (Vec<u64>, f32) {
+            let t = f.tensor(name).unwrap();
+            let b = f.tensor_bytes(t).unwrap();
+            (t.dims.clone(), f32::from_le_bytes(b[..4].try_into().unwrap()))
+        };
+        assert_eq!(first_row("blk.0.attn_qkv.weight"), (vec![32, 4], 0.0));
+        assert_eq!(first_row("blk.0.attn_gate.weight"), (vec![32, 2], 4.0));
+        assert_eq!(first_row("blk.0.ssm_beta.weight"), (vec![32, 2], 0.0));
+        assert_eq!(first_row("blk.0.ssm_alpha.weight"), (vec![32, 2], 2.0));
+        assert_eq!(first_row("blk.0.hc_ffn_down.weight"), (vec![32, 2], 0.0));
+        assert_eq!(first_row("blk.0.hc_ffn_inject.weight"), (vec![32, 1], 2.0));
+        assert_eq!(f.tensor_bytes_by_name("blk.0.attn_gate.weight").unwrap().len(), 2 * 32 * 4);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn writing_out_of_order_is_rejected() {
         let dir = std::env::temp_dir().join("airun-writer-test");
         std::fs::create_dir_all(&dir).unwrap();

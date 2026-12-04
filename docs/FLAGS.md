@@ -107,7 +107,7 @@ them at once. The ones it approves come for free.
   into VRAM as routing shifts.
 - **RAM experts on the CPU during generation:** when the CPU has AVX2 and has
   kernels for the experts' types (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0,
-  Q6_K, Q8_0), each generated token's experts that are in RAM are multiplied
+  Q4_K, Q5_K, Q6_K, Q8_0), each generated token's experts that are in RAM are multiplied
   by the CPU, reading them straight from RAM, while the GPU computes the ones
   in VRAM; only the activations cross PCIe. The prompt still copies them to the
   GPU. It uses two thirds of the logical cores (`AIRUN_CPU_THREADS`
@@ -146,6 +146,10 @@ them at once. The ones it approves come for free.
    context no longer dropped to 131072. In a long conversation the copy grows:
    at position 65536, 18.9 tok/s, the same as before. `AIRUN_NO_KV_RAM=1` goes
    back to the old behavior.
+   MoE models too: when the cache leaves no room for the active experts in
+   VRAM, the caches that make room go to RAM. Qwen4-35B-A3B on an RTX 5060
+   8 GB, `-c 262144 --kv-type q8_0` (which used to fail to load): ~55 tok/s
+   at the start of a conversation, 37.5 at position 32768.
    With `--parallel N` the cache moves **one slot at a time**: slot N−1's
    first, then the one before, and slot 0 (where a request alone runs) last.
    While slot 0 keeps its cache, the layers are laid out as if every other
@@ -723,7 +727,7 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_DRAFT_EXTRA=<n>` | Head rows the MTP draft keeps for tokens past its 64k-row prefix that prompts and replies used (default 8192; 0 drafts from the prefix only). Learned while serving and saved next to the expert profiles as `<model>-<size>.draft`; `AIRUN_DRAFT_PROFILE=<path>` puts the file elsewhere, `off` neither reads nor writes it. |
 | `AIRUN_DRAFT_FIXED=1` | MTP drafts exactly `--draft` tokens every step instead of the length its timings pick. |
 | `AIRUN_DRAFT_TRACE=1` | Prints each draft-length decision: expected tokens, measured step time and rate per length. |
-| `AIRUN_NO_SPARSE_SAMPLING=1` | MTP with temperature or penalties copies every verified row's logits to the host instead of the best 64 the GPU selects. |
+| `AIRUN_NO_SPARSE_SAMPLING=1` | Sampling with temperature or penalties (plain decode and MTP verifies) copies every row's logits to the host instead of the best 64 the GPU selects. |
 | `AIRUN_NO_MMA_VERIFY=1` | MTP verify attention runs on FP32 math (one warp per token) instead of fp16 tensor cores. At long context it costs about one decode attention per verified token: 27B with `--draft 4`, q4_0 cache at 128k, 72.8 → 32.2 tok/s. |
 | `AIRUN_RAM_ON_GPU=1` | Layers that stay in RAM are always copied to VRAM before running, instead of multiplied on the CPU during generation. |
 | `AIRUN_CPU_THREADS=<n>` | Threads for CPU matmuls (default: one per logical core). On the 13700's DDR5, 8 already saturate the bandwidth. |
@@ -749,6 +753,7 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_MOE_GPU_SHARE=<0..1>` | With the CPU experts on: the share of a layer's RAM experts still copied to the GPU, so PCIe and the CPU work at once (default 0). |
 | `AIRUN_MOE_CPU_STATS=1` | Every 480 CPU expert requests (10 tokens of a 48-layer model), the mean time serving one and how many experts it held. |
 | `AIRUN_REBALANCE_EVERY=<n>` | Tokens between rebalances of the experts kept in VRAM (default 8). Less often costs fewer swaps but a lower hit rate (Flash-Next: every 32, 47% → 33%). |
+| `AIRUN_DENSE_Q6K=1` | The non-expert Q8_0 matrices (attention, delta-net, hyper-connection, shared-expert and output projections) go to VRAM as Q6_K, converted at load: ~25% fewer bytes read per token and ~0.5 GB less VRAM on Qwen4-35B-A3B, perplexity +0.5%. Peak decode does not rise (the host becomes the limit), but on a GPU that other programs also use it keeps decode steady: on an RTX 5060 8 GB with a browser and chat apps open, 56-63 tok/s against 21-67 without it. |
 | `AIRUN_HC_Q8=0` | Keeps BF16 hyper-connection matrices (Qwen4) in BF16; by default they are converted to Q8_0 at load, half the bytes per token at the same perplexity. |
 | `AIRUN_MAX_SWAPS=<n>` | Experts swapped into VRAM per layer at each rebalance, at most (default 16). |
 | `AIRUN_PLE_MAP=1` | The PLE rows of a generated token are read through the file's memory mapping instead of with positional reads. |

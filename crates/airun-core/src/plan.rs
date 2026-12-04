@@ -87,6 +87,10 @@ pub struct PlacementRequest {
     /// An exact device order, overriding the performance order and
     /// `main_gpu` (the MoE expert plan, whose layer counts are in its order).
     pub device_order: Vec<i32>,
+    /// KV caches (slot, layer) to keep in RAM at least, when the request
+    /// lets caches spill: the MoE expert plan sized its VRAM slots on them
+    /// leaving the GPUs.
+    pub kv_ram_min: usize,
 }
 
 impl Default for PlacementRequest {
@@ -101,6 +105,7 @@ impl Default for PlacementRequest {
             alloc: AllocMode::Auto,
             main_gpu: None,
             device_order: Vec::new(),
+            kv_ram_min: 0,
         }
     }
 }
@@ -583,18 +588,26 @@ pub fn plan(
     let attention: Vec<usize> = (0..n_layers)
         .filter(|&l| cfg.layer_kind(l) == crate::config::LayerKind::Attention)
         .collect();
-    let kv_to_ram = req.alloc.spills() && cfg.moe.is_none() && !attention.is_empty()
-        && cfg.kv_type.row_bytes(cfg.head_dim) % 4 == 0
-        && std::env::var("AIRUN_NO_KV_RAM").is_err();
+    // MoE included: the expert plan (loader.rs) sizes its VRAM slots on the
+    // caches it counts on moving here. Qwen4-35B-A3B on an 8 GB GPU at -c
+    // 262144 --kv-type q8_0 left room for fewer than its 8 active experts.
+    let kv_to_ram = kv_spills(cfg, req.alloc) && !attention.is_empty();
+    // The caches the expert plan counted on leaving VRAM: without them in
+    // RAM the plan fits only by eating the planner's margin, and the GPU
+    // spills into shared memory (Qwen4-35B-A3B at -c 262144 --kv-type q8_0
+    // on an 8 GB GPU: 25 instead of 55 tok/s).
+    let forced = if kv_to_ram { req.kv_ram_min.min(attention.len() * cfg.slots.max(1)) } else { 0 };
     let place = |ctx: usize, notes: Vec<String>| {
-        let first = try_place(cfg, sizes, &ordered, &budgets, req, ctx, notes.clone(), &[], !kv_to_ram);
-        if first.is_ok() || !kv_to_ram {
-            return first;
+        if forced == 0 {
+            let first = try_place(cfg, sizes, &ordered, &budgets, req, ctx, notes.clone(), &[], !kv_to_ram);
+            if first.is_ok() || !kv_to_ram {
+                return first;
+            }
         }
         // The fewest caches that, moved, let the rest fit (see kv_spill_order).
         let order = kv_spill_order(&attention, cfg.slots);
         let others = (cfg.slots.max(1) - 1) * attention.len();
-        for k in 1..=order.len() {
+        for k in forced.max(1)..=order.len() {
             let Ok(p) = try_place(cfg, sizes, &ordered, &budgets, req, ctx, notes.clone(), &order[..k], false)
             else { continue };
             // While slot 0 keeps its cache, lay the layers out with every
@@ -610,7 +623,7 @@ pub fn plan(
             } else {
                 p
             };
-            return Ok(unspill_kv(p, cfg, ctx));
+            return Ok(unspill_kv(p, cfg, ctx, forced));
         }
         // Then weights too. The cache goes back to VRAM first: weights in
         // RAM are read from DDR by the CPU (cpu.rs), a cache in RAM crosses
@@ -639,6 +652,11 @@ pub fn plan(
                         available: total_budget,
                         ctx,
                         detail: shortfall.detail,
+                        hint: if req.alloc.spills() {
+                            "a smaller --ctx-size, a more compact --kv-type (q4_0), a more compact quantization,                              or adding a GPU with --gpus".into()
+                        } else {
+                            "--alloc auto to keep what the GPUs cannot hold in RAM (slower, but it runs), a                              smaller --ctx-size, a more compact quantization, or adding a GPU with --gpus".into()
+                        },
                     });
                 }
                 let next = (ctx / 2).max(min_ctx);
@@ -654,6 +672,13 @@ pub fn plan(
     }
 }
 
+/// Whether `alloc` lets the planner keep KV caches of attention layers in RAM
+/// (read through a VRAM stage each pass) for this model.
+pub fn kv_spills(cfg: &Config, alloc: AllocMode) -> bool {
+    alloc.spills() && cfg.kv_type.row_bytes(cfg.head_dim) % 4 == 0
+        && std::env::var("AIRUN_NO_KV_RAM").is_err()
+}
+
 /// The order (slot, layer) KV caches go to RAM in: the last slot's first,
 /// from its last attention layer (they sit with the output head on the
 /// fastest GPU) back, then the slot before. One cache at a time, so the plan
@@ -667,17 +692,23 @@ fn kv_spill_order(attention: &[usize], slots: usize) -> Vec<(usize, usize)> {
 
 /// Brings KV caches a plan put in RAM back to VRAM on every GPU with room
 /// for them, slot 0's first, without moving a layer. The last one on a GPU
-/// always fits: its stage, then freed, is the size of one cache.
-fn unspill_kv(mut p: Placement, cfg: &Config, ctx: usize) -> Placement {
+/// always fits: its stage, then freed, is the size of one cache. At least
+/// `keep` caches stay in RAM across the plan.
+fn unspill_kv(mut p: Placement, cfg: &Config, ctx: usize, keep: usize) -> Placement {
     let one = cfg.kv_stage_bytes(ctx);
+    let mut in_ram: usize = p.shards.iter().map(|s| s.kv_ram_cells.len()).sum();
     for s in &mut p.shards {
         s.kv_ram_cells.sort();
         while let Some(&cell) = s.kv_ram_cells.first() {
+            if in_ram <= keep {
+                break;
+            }
             let freed = if s.kv_ram_cells.len() == 1 { s.kv_stage_bytes } else { 0 };
             if s.headroom() + (freed as i64) < one as i64 {
                 break;
             }
             s.kv_ram_cells.retain(|&c| c != cell);
+            in_ram -= 1;
             s.kv_bytes += one;
             s.kv_ram_bytes -= one;
             if s.kv_ram_cells.is_empty() {
@@ -1551,6 +1582,29 @@ mod tests {
         let gpu_only = PlacementRequest { ctx: 40960, alloc: AllocMode::Gpu, ..Default::default() };
         let p = plan(&cfg, &sz, &devs, &gpu_only).unwrap();
         assert!(p.ctx < 40960 && p.shards[0].kv_ram_cells.is_empty(), "--alloc gpu shrinks the context instead");
+    }
+
+    /// The caches the MoE expert plan counted on leaving VRAM stay in RAM
+    /// even when the plan would fit without moving them (it would only fit by
+    /// eating the margin the expert slots were sized with); --alloc gpu
+    /// moves none.
+    #[test]
+    fn caches_the_expert_plan_counted_on_stay_in_ram() {
+        let cfg = config(40);
+        let sz = sizes(40, 300);
+        let devs = vec![device(0, 15, 70, 256)];
+        let free = PlacementRequest { ctx: 8192, ..Default::default() };
+        assert!(plan(&cfg, &sz, &devs, &free).unwrap().shards[0].kv_ram_cells.is_empty(), "fits as it is");
+
+        let forced = PlacementRequest { ctx: 8192, kv_ram_min: 3, ..Default::default() };
+        let p = plan(&cfg, &sz, &devs, &forced).unwrap();
+        let s = &p.shards[0];
+        assert_eq!(s.kv_ram_cells, vec![(0, 39), (0, 38), (0, 37)], "exactly the last three, not brought back");
+        assert!(s.ram_layers.is_empty());
+        assert_eq!(s.kv_stage_bytes, cfg.kv_stage_bytes(8192));
+
+        let gpu_only = PlacementRequest { ctx: 8192, kv_ram_min: 3, alloc: AllocMode::Gpu, ..Default::default() };
+        assert!(plan(&cfg, &sz, &devs, &gpu_only).unwrap().shards[0].kv_ram_cells.is_empty());
     }
 
     /// --disk-offload: of the layers in RAM, the first that fit the RAM budget
