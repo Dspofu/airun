@@ -666,7 +666,8 @@ impl Runtime {
     /// 27B: 50 us for 4 tokens, 86 for 8, ~175 for 16), so k shrinks as rows
     /// grow. AIRUN_ROWS_DRAFT="k2,k3,k4,..." sets it for 2, 3, 4... rows.
     pub fn rows_draft(&self, rows: usize) -> usize {
-        if !self.speculates() || rows < 2 || rows > self.slots.len() || std::env::var("AIRUN_NO_ROWS_SPEC").is_ok() {
+        if !self.speculates() || !self.batches_rows() || rows < 2 || rows > self.slots.len()
+            || std::env::var("AIRUN_NO_ROWS_SPEC").is_ok() {
             return 0;
         }
         static TABLE: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();

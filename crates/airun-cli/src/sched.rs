@@ -23,6 +23,11 @@
 //! tokens, with fewer drafts the more requests there are (Runtime::rows_draft).
 //! 27B NVFP4, 5070 Ti + 5060, --draft 3: 2 requests 59 -> 81 tok/s summed,
 //! 4 requests 106 -> 117.
+//!
+//! A model whose layers decode one sequence at a time (qwen4exp:
+//! hyper-connections, PLE, QSA; Runtime::batches_rows) still keeps a cache
+//! per slot, but its requests take turns instead: each runs alone for
+//! [`TURN_TOKENS`] tokens (or until a new request arrives), then the next.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -69,6 +74,11 @@ struct Running {
     drafts: Vec<u32>,
 }
 
+/// Tokens a request generates per turn when the model cannot batch rows. A
+/// switch drops the decode graphs and copies the turn snapshot, so a turn
+/// has to be long enough to pay for that.
+const TURN_TOKENS: usize = 64;
+
 /// Starts the scheduler thread; the returned sender takes jobs.
 pub fn spawn(runtime: Arc<Mutex<Runtime>>) -> Sender<Job> {
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
@@ -80,7 +90,10 @@ pub fn spawn(runtime: Arc<Mutex<Runtime>>) -> Sender<Job> {
 }
 
 fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
-    let slots = runtime.blocking_lock().n_slots();
+    let (slots, batched) = {
+        let rt = runtime.blocking_lock();
+        (rt.n_slots(), rt.batches_rows())
+    };
     let mut active: Vec<Running> = Vec::new();
     let mut waiting: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     // When each slot last took a request (0: never), for admit's tie-break.
@@ -108,6 +121,11 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
             }
         }
 
+        if !batched {
+            take_turn(&runtime, &rx, &mut active, &mut waiting, &mut used, slots);
+            continue;
+        }
+
         // A short job (a title, a yes/no, a classification) arriving while one
         // generates runs alone ahead of it, then that one resumes, instead of
         // both decoding in batched steps without drafts. 27B, an ~880-token
@@ -122,7 +140,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
                 let mut rt = runtime.blocking_lock();
                 let slot = pick_slot(&rt, &job.tokens, &active, &mut used);
                 let r = fresh(&rt, slot, job, 0, 0.0);
-                if let Some(r) = solo(&mut rt, r, &rx, &mut waiting) {
+                if let Some(r) = solo(&mut rt, r, &rx, &mut waiting, None) {
                     active.push(r);
                 }
                 continue;
@@ -144,7 +162,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
                 None => active.pop().expect("one is running"),
             };
             let mut rt = runtime.blocking_lock();
-            if let Some(r) = solo(&mut rt, r, &rx, &mut waiting) {
+            if let Some(r) = solo(&mut rt, r, &rx, &mut waiting, None) {
                 active.push(r);
             }
             continue;
@@ -487,12 +505,41 @@ fn fresh(rt: &Runtime, slot: usize, job: Job, cached: usize, prefill_ms: f64) ->
     }
 }
 
+/// One turn of a model that cannot batch rows: takes waiting jobs into free
+/// slots, then runs the next request alone for up to [`TURN_TOKENS`] tokens
+/// (a short job not yet started goes first) and puts it back at the end.
+fn take_turn(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, active: &mut Vec<Running>,
+             waiting: &mut std::collections::VecDeque<Job>, used: &mut [u64], slots: usize) {
+    let mut rt = runtime.blocking_lock();
+    while active.len() < slots {
+        let Some(job) = waiting.pop_front() else { break };
+        if job.cancel.load(Ordering::Relaxed) {
+            let _ = job.events.send(Event::Done(Err("cancelled".into())));
+            continue;
+        }
+        let slot = pick_slot(&rt, &job.tokens, active, used);
+        let r = fresh(&rt, slot, job, 0, 0.0);
+        active.push(r);
+    }
+    let Some(i) = active.iter().position(|r| r.generated == 0 && is_short(&r.job)).or((!active.is_empty()).then_some(0))
+    else { return };
+    let r = active.remove(i);
+    if r.job.cancel.load(Ordering::Relaxed) {
+        finish(&rt, r, StopReason::Cancelled);
+        return;
+    }
+    let turn = (!active.is_empty() || !waiting.is_empty()).then_some(TURN_TOKENS);
+    if let Some(r) = solo(&mut rt, r, rx, waiting, turn) {
+        active.push(r);
+    }
+}
+
 /// Runs `r` alone through Runtime::generate on its slot: from its prompt if
 /// it has no token yet, else from the slot's history and the token it handed
-/// out last. Returns it, paused, when another job arrives (now in `waiting`);
-/// None once it has finished.
+/// out last. Returns it, paused, when another job arrives (now in `waiting`)
+/// or after `turn` tokens; None once it has finished.
 fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
-        waiting: &mut std::collections::VecDeque<Job>) -> Option<Running> {
+        waiting: &mut std::collections::VecDeque<Job>, turn: Option<usize>) -> Option<Running> {
     let begun = r.generated == 0;
     if let Err(e) = rt.switch_slot(r.slot) {
         let _ = r.job.events.send(Event::Done(Err(e.to_string())));
@@ -518,6 +565,7 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
     }
     let left = r.job.max_tokens.saturating_sub(r.generated);
     let (mut paused, mut gone) = (false, false);
+    let mut this_turn = 0usize;
     let result = {
         let Running { job, history, generated, last, next, decoder, .. } = &mut r;
         let Job { sampler, events, cancel, max_tokens, .. } = job;
@@ -531,9 +579,13 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
                 gone = true;
                 return false;
             }
+            this_turn += 1;
             if *generated < max_tokens {
                 while let Ok(j) = rx.try_recv() {
                     waiting.push_back(j);
+                    paused = true;
+                }
+                if turn.is_some_and(|t| this_turn >= t) {
                     paused = true;
                 }
             }

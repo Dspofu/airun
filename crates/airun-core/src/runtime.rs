@@ -54,6 +54,9 @@ struct SlotStore {
     turn_snap: Option<TurnSnapshot>,
     /// Its own MTP head cache (the active slot's is in `Runtime::spec`).
     head: Option<spec::SlotHead>,
+    /// Its PLE convolution history, on the shard that runs the PLE layer
+    /// (the active slot's is in that shard's `PleScratch`).
+    ple_hist: Option<DeviceBuffer<f32>>,
 }
 
 /// A hybrid's recurrent state (delta-net matrices and convolutions, QSA keys,
@@ -207,6 +210,21 @@ struct QsaCache {
     /// One pooled key per complete block, [ctx / ratio][dim].
     pooled: DeviceBuffer<f32>,
     ratio: usize,
+}
+
+impl QsaCache {
+    /// Zeroed indexer keys for layer `l` at context `ctx` with batches of up
+    /// to `b` tokens, or None on a layer that attends densely.
+    fn zeroed(cfg: &Config, l: usize, ctx: usize, b: usize, dev: i32, stream: &Stream) -> Result<Option<Self>> {
+        let Some(ratio) = qsa_ratio(cfg, l, ctx) else { return Ok(None) };
+        let dim = cfg.indexer.as_ref().expect("qsa_ratio checked it").dim;
+        Ok(Some(QsaCache {
+            ring: DeviceBuffer::zeroed(dev, (QSA_RING + b) * dim, stream)?,
+            ring_len: QSA_RING + b,
+            pooled: DeviceBuffer::zeroed(dev, ctx / ratio * dim, stream)?,
+            ratio,
+        }))
+    }
 }
 
 /// Extra ring rows beyond the batch: a call reads up to ratio - 1 earlier keys.
@@ -1057,18 +1075,7 @@ impl Runtime {
                             placement.kv_in_ram(l, 0), &stream)?,
                         v: kv_cache(dev, cfg.n_head_kv * ctx * cfg.kv_type.row_bytes(cfg.head_dim),
                             placement.kv_in_ram(l, 0), &stream)?,
-                        qsa: match qsa_ratio(cfg, l, ctx) {
-                            Some(ratio) => {
-                                let dim = cfg.indexer.as_ref().expect("qsa_ratio checked it").dim;
-                                Some(QsaCache {
-                                    ring: DeviceBuffer::zeroed(dev, (QSA_RING + b) * dim, &stream)?,
-                                    ring_len: QSA_RING + b,
-                                    pooled: DeviceBuffer::zeroed(dev, ctx / ratio * dim, &stream)?,
-                                    ratio,
-                                })
-                            }
-                            None => None,
-                        },
+                        qsa: QsaCache::zeroed(cfg, l, ctx, b, dev, &stream)?,
                     },
                     LayerKind::LinearAttention => {
                         let ssm = cfg.ssm.as_ref().ok_or_else(|| {
@@ -2941,12 +2948,6 @@ impl Runtime {
     /// draft as well (spec::verify_rows).
     pub fn set_slots(&mut self, n: usize) -> Result<()> {
         let n = n.max(1);
-        let cfg = &self.model.config;
-        if n > 1 && (cfg.indexer.is_some() || cfg.hc.is_some() || cfg.ple.is_some()) {
-            return Err(CoreError::Other(format!(
-                "{} keeps state (sparse-attention index, hyper-connections or n-gram tables) that airun does not \
-                 hold per conversation yet; run it with --parallel 1", cfg.arch_name)));
-        }
         if n > self.max_batch {
             return Err(CoreError::Other(format!(
                 "--parallel {n} exceeds the prompt batch of {}; raise --batch-size", self.max_batch)));
@@ -2961,7 +2962,15 @@ impl Runtime {
             for si in 0..self.states.len() {
                 sets.push(self.fresh_states(si, slot)?);
             }
-            self.slots.push(SlotStore { states: sets, ..Default::default() });
+            let mut ple_hist = None;
+            for st in &self.states {
+                if let Some(p) = st.hc.as_ref().and_then(|h| h.ple.as_ref()) {
+                    device::set_device(st.device)?;
+                    ple_hist = Some(DeviceBuffer::zeroed(st.device, p.hist.len(), &st.stream)?);
+                    st.stream.synchronize()?;
+                }
+            }
+            self.slots.push(SlotStore { states: sets, ple_hist, ..Default::default() });
         }
         self.slots.truncate(n);
         // Their graphs held the dropped or new slots' buffers.
@@ -2983,6 +2992,14 @@ impl Runtime {
 
     pub fn n_slots(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Whether [`Self::decode_rows`] can advance several slots in one pass.
+    /// Not with hyper-connections, PLE or QSA (qwen4exp): their kernels run
+    /// one sequence at a time, so its slots take turns (sched.rs).
+    pub fn batches_rows(&self) -> bool {
+        let cfg = &self.model.config;
+        cfg.indexer.is_none() && cfg.hc.is_none() && cfg.ple.is_none()
     }
 
     pub fn active_slot(&self) -> usize {
@@ -3029,7 +3046,7 @@ impl Runtime {
                     LayerState::Kv {
                         k: kv_cache(st.device, bytes, in_ram, &st.stream)?,
                         v: kv_cache(st.device, bytes, in_ram, &st.stream)?,
-                        qsa: None,
+                        qsa: QsaCache::zeroed(cfg, l, self.ctx, self.max_batch, st.device, &st.stream)?,
                     }
                 }
                 LayerKind::LinearAttention => {
@@ -3065,6 +3082,10 @@ impl Runtime {
             self.slots[a].states.resize_with(self.states.len(), Vec::new);
             self.slots[a].states[si] = cur;
             self.states[si].states = std::mem::take(&mut self.slots[s].states[si]);
+            if let Some(p) = self.states[si].hc.as_mut().and_then(|h| h.ple.as_mut()) {
+                let incoming = self.slots[s].ple_hist.take().expect("set_slots gave every slot a PLE history");
+                self.slots[a].ple_hist = Some(std::mem::replace(&mut p.hist, incoming));
+            }
         }
         self.slots[a].n_past = self.n_past;
         self.slots[a].history = std::mem::take(&mut self.history);
@@ -3163,6 +3184,10 @@ impl Runtime {
             return self.forward_pinned(&[rows[0].1]);
         }
         let n = rows.len();
+        if !self.batches_rows() {
+            return Err(CoreError::Other(format!(
+                "{} cannot decode several slots in one pass; its slots take turns", self.model.config.arch_name)));
+        }
         if n > self.max_batch {
             return Err(CoreError::Other(format!("{n} rows exceed the batch of {}", self.max_batch)));
         }

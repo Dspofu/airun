@@ -30,7 +30,7 @@ airun is built for the **Qwen family**. Architectures (`general.architecture`):
 |---|---|---|
 | `qwen35` | Dense hybrid Qwen3.5 / Qwen3.8 (e.g. 27B) | main focus: MTP, vision, `--parallel`, NVFP4 |
 | `qwen35moe` | Qwen3.5 / Qwen3.8 MoE (e.g. 35B-A3B) | complete |
-| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete, no `--parallel`, no MTP head (`--draft` is ignored with a note) |
+| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete; `--parallel` slots take turns (no batched rows), no MTP head (`--draft` is ignored with a note) |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | same hybrid block |
 | `qwen3` | Dense Qwen3 | complete |
 | `qwen2`, `llama` | same block layout | works, lightly tested |
@@ -646,7 +646,11 @@ Every one of these has already produced a wrong conclusion here.
   (`MixedGraphs`). A lone request runs the normal path ("solo",
   `AIRUN_NO_PARALLEL_SOLO=1`), so `--parallel` costs nothing alone. MTP works
   in the batched steps (`spec_step`, head per slot). Models with QSA,
-  hyper-connections or PLE refuse `--parallel` > 1. Overlapping requests'
+  hyper-connections or PLE (qwen4exp) keep per-slot QSA keys and PLE history
+  (`SlotStore::ple_hist`, swapped by `switch_slot`) but cannot batch rows
+  (`Runtime::batches_rows`): their slots take turns of `TURN_TOKENS` solo
+  tokens (`take_turn`), greedy text identical to one at a time with every
+  expert in VRAM. Overlapping requests'
   greedy text may differ from one at a time (sum order). Every slot gets the
   whole `-c` (llama-server divides it); `pick_slot` scores each free slot
   (`slot_score`): reused prefix, less a KV-in-RAM penalty that grows with
