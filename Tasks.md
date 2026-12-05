@@ -19,7 +19,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `--parallel` on Qwen4 (qwen4exp) stopped streams for seconds: turns of 64 tokens held each of 4 streams ~3 s, and a long prompt joining was prefilled whole; turns are now 200 ms and long prompts go in ~500 ms parts (4 streams: max gap 3.15 -> 0.66 s at the same 64 tok/s summed)
+[X] - commit `6295ed2` | `Dspofu` - `Claude` | `--parallel` on Qwen4 (qwen4exp) stopped streams for seconds: turns of 64 tokens held each of 4 streams ~3 s, and a long prompt joining was prefilled whole; turns are now 200 ms and long prompts go in ~500 ms parts (4 streams: max gap 3.15 -> 0.66 s at the same 64 tok/s summed)
 
 [X] - commit `858f7c7` | `Dspofu` - `Claude` | Free RAM in a cgroup counted shmem as reclaimable page cache: CUDA's pinned experts (11 GiB on one RTX 3060, 16 GiB limit) are shmem, so the n-gram table copy started and the process was OOM-killed; shmem is now subtracted
 
