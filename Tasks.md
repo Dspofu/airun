@@ -14,14 +14,14 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## In progress
 
-[ ] - commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode on an RTX 5060 Ti (PCIe 4.0 x8): ~31-33 tok/s; a rebalance stops the GPU ~27 ms every 8 tokens
+[ ] - commit `5e1adea` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode on an RTX 5060 Ti (PCIe 4.0 x8): ~31-33 tok/s; a rebalance stops the GPU ~27 ms every 8 tokens
   - Swaps moved beside decode gave the same speed (the copies share the DDR5 the CPU experts read); discarded, AGENTS.md §12.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `--parallel` on a MoE with experts in RAM gave VRAM expert slots to every slot's full-context KV: slots 1.. now count as in RAM when sizing the experts (Qwen4-35B-A3B, --parallel 4 -c 248144: 168 -> 218 of 256 experts, a 17k-token prompt 495 -> 960 tok/s, one joining three streams 271 -> 626 tok/s)
+[X] - commit `5e1adea` | `Dspofu` - `Claude` | `--parallel` on a MoE with experts in RAM gave VRAM expert slots to every slot's full-context KV: slots 1.. now count as in RAM when sizing the experts (Qwen4-35B-A3B, --parallel 4 -c 248144: 168 -> 218 of 256 experts, a 17k-token prompt 495 -> 960 tok/s, one joining three streams 271 -> 626 tok/s)
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `serve --parallel 4 -c 248144` on Qwen4-35B-A3B failed to load out of VRAM at -b 1024 and above (the automatic batch picked 2048): the plan missed ~580 MiB on the first GPU; MoE layer matrices now share one allocation, the expert stage buffers and 2 MiB rounding of KV caches are counted, and a runtime buffer that does not fit takes the next rung
+[X] - commit `5e1adea` | `Dspofu` - `Claude` | `serve --parallel 4 -c 248144` on Qwen4-35B-A3B failed to load out of VRAM at -b 1024 and above (the automatic batch picked 2048): the plan missed ~580 MiB on the first GPU; MoE layer matrices now share one allocation, the expert stage buffers and 2 MiB rounding of KV caches are counted, and a runtime buffer that does not fit takes the next rung
 
 [X] - commit `6295ed2` | `Dspofu` - `Claude` | `--parallel` on Qwen4 (qwen4exp) stopped streams for seconds: turns of 64 tokens held each of 4 streams ~3 s, and a long prompt joining was prefilled whole; turns are now 200 ms and long prompts go in ~500 ms parts (4 streams: max gap 3.15 -> 0.66 s at the same 64 tok/s summed)
 
