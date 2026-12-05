@@ -824,8 +824,12 @@ pub struct MtpWeights {
     pub enorm: DeviceBuffer<f32>,
     pub hnorm: DeviceBuffer<f32>,
     /// The norm before the shared output head; its output is also the hidden
-    /// the next draft step starts from.
+    /// the next draft step starts from. Empty on a hyper-connection model.
     pub head_norm: DeviceBuffer<f32>,
+    /// Qwen4 (qwen4exp): the head's own final mix of the streams
+    /// (`nextn.hc_head_*`), in place of `head_norm`. The next draft step
+    /// starts from the block's streams, before this mix.
+    pub hc_head: Option<HcMix>,
 }
 
 /// The loaded model.
@@ -1373,10 +1377,13 @@ fn tensor_info<'a>(gguf: &'a GgufFile, name: &str, arch: &str) -> Result<&'a Ten
 /// The head is block `n_run_layers()`: `block_count` counts it, so it is the
 /// last block, not one past it.
 ///
-/// Qwen4's head (qwen4exp) mixes hyper-connection streams in and out
-/// (`nextn.hc_head_*`), which the head runtime does not do yet: never run.
+/// Qwen4's head (qwen4exp) reads the main model's streams (`nextn.hnorm`
+/// over all of them, `eh_proj` per stream) and mixes its own out through
+/// `nextn.hc_head_*` before the shared output head.
 pub fn mtp_supported(gguf: &GgufFile, config: &Config) -> bool {
-    config.nextn_predict_layers == 1 && config.is_hybrid() && config.hc.is_none() && mtp_head_present(gguf, config)
+    config.nextn_predict_layers == 1 && config.is_hybrid() && mtp_head_present(gguf, config)
+        && config.hc.is_none_or(|_| gguf.tensor(&format!("blk.{}.nextn.hc_head_norm.weight", config.n_run_layers()))
+            .is_some())
 }
 
 /// Bytes of the MTP head's own tensors (block `n_run_layers()`) in `src`; a
@@ -1398,8 +1405,10 @@ pub fn spec_scratch_bytes(config: &Config, batch: usize, draft: usize) -> u64 {
     let rows = draft as u64 + 1;
     let (d, vocab) = (config.n_embd as u64, config.vocab_size as u64);
     let f = std::mem::size_of::<f32>() as u64;
-    let head_rows = 4 * batch as u64 * d * f;
-    let logits = rows * vocab * f + slots * (vocab + d) * f;
+    // The hidden rows (h) are every stream on a hyper-connection model.
+    let hw = d * config.hc.as_ref().map_or(1, |h| h.count) as u64;
+    let head_rows = batch as u64 * (3 * d + hw) * f;
+    let logits = rows * vocab * f + slots * (vocab + hw) * f;
     let batched = if slots > 1 { slots * rows * vocab * f } else { 0 };
     // Sparse sampling's top-k: up to 64 chunks of 64 (value, index) pairs a
     // row, and the 64 that survive.
@@ -1426,9 +1435,13 @@ pub fn mtp_head_present(gguf: &GgufFile, config: &Config) -> bool {
 fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &Stream) -> Result<MtpWeights> {
     let l = config.n_run_layers();
     let name = |suffix: &str| format!("blk.{l}.{suffix}");
+    // Qwen4's head is a hyper-connection block like the others: its mixes
+    // take the place of the norms.
+    let hc_on = config.hc.is_some();
+    let empty = || DeviceBuffer::<f32>::new(dev, 0);
     let layer = LayerWeights {
         device: dev,
-        attn_norm: load_f32(gguf, &name("attn_norm.weight"), dev, stream)?,
+        attn_norm: if hc_on { empty()? } else { load_f32(gguf, &name("attn_norm.weight"), dev, stream)? },
         block: Block::Attention(AttentionWeights {
             q: load_packed(gguf, &name("attn_q.weight"), dev, stream, config)?,
             k: load_packed(gguf, &name("attn_k.weight"), dev, stream, config)?,
@@ -1438,7 +1451,11 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
             k_norm: load_f32_optional(gguf, &name("attn_k_norm.weight"), dev, stream)?,
             indexer: None,
         }),
-        ffn_norm: load_f32(gguf, &name(&format!("{}.weight", config.ffn_norm_name)), dev, stream)?,
+        ffn_norm: if hc_on {
+            empty()?
+        } else {
+            load_f32(gguf, &name(&format!("{}.weight", config.ffn_norm_name)), dev, stream)?
+        },
         // A MoE model's head is a MoE block too; its experts all stay on the
         // GPU (the planner counted the whole head with the output device).
         ffn: if config.moe.is_some() {
@@ -1466,12 +1483,24 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
                 down: load_packed(gguf, &name("ffn_down.weight"), dev, stream, config)?,
             }
         },
-        hc: None,
+        hc: if hc_on {
+            Some((load_hc_mix(gguf, &name("hc_attn"), dev, stream, config, true)?,
+                  load_hc_mix(gguf, &name("hc_ffn"), dev, stream, config, true)?))
+        } else {
+            None
+        },
         ple: None,
         ram_copies: Vec::new(),
         ffn_cpu: None,
     };
-    let head_norm = if gguf.tensor(&name("nextn.shared_head_norm.weight")).is_some() {
+    let hc_head = if hc_on {
+        Some(load_hc_mix(gguf, &name("nextn.hc_head"), dev, stream, config, false)?)
+    } else {
+        None
+    };
+    let head_norm = if hc_on {
+        empty()?
+    } else if gguf.tensor(&name("nextn.shared_head_norm.weight")).is_some() {
         load_f32(gguf, &name("nextn.shared_head_norm.weight"), dev, stream)?
     } else {
         load_f32(gguf, "output_norm.weight", dev, stream)?
@@ -1482,6 +1511,7 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
         enorm: load_f32(gguf, &name("nextn.enorm.weight"), dev, stream)?,
         hnorm: load_f32(gguf, &name("nextn.hnorm.weight"), dev, stream)?,
         head_norm,
+        hc_head,
     })
 }
 

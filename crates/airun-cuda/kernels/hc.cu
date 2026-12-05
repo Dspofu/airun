@@ -181,18 +181,32 @@ airun_status airun_ple_gate(void* gated, const void* key, const void* query, con
 }
 
 // `hist` is updated in place through `scratch` (H * ch floats).
+// advance == 0 leaves hist as it was (a speculative verify: the commit
+// advances it over the accepted rows alone, airun_ple_hist_advance).
 airun_status airun_ple_conv(void* x, const void* gated, const void* xn, void* hist, void* scratch, const void* w,
-                            int32_t n_tokens, int32_t ch, int32_t kernel, int32_t dil, cudaStream_t stream) {
+                            int32_t n_tokens, int32_t ch, int32_t kernel, int32_t dil, int32_t advance,
+                            cudaStream_t stream) {
     if (n_tokens <= 0) return AIRUN_OK;
     const int H = (kernel - 1) * dil;
     ple_conv_kernel<<<blocks_for((size_t)n_tokens * ch, 256), 256, 0, stream>>>(
         (float*)x, (const float*)gated, (const float*)xn, (const float*)hist, (const float*)w,
         n_tokens, ch, kernel, dil);
-    if (H > 0) {
+    if (H > 0 && advance) {
         ple_hist_kernel<<<blocks_for((size_t)H * ch, 256), 256, 0, stream>>>(
             (float*)scratch, (const float*)xn, (const float*)hist, n_tokens, ch, H);
         cudaMemcpyAsync(hist, scratch, (size_t)H * ch * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     }
+    AIRUN_CHECK_LAUNCH();
+}
+
+// hist = the last (kernel-1)*dil rows of [hist | xn[0..n_tokens)].
+airun_status airun_ple_hist_advance(const void* xn, void* hist, void* scratch, int32_t n_tokens, int32_t ch,
+                                    int32_t kernel, int32_t dil, cudaStream_t stream) {
+    const int H = (kernel - 1) * dil;
+    if (n_tokens <= 0 || H <= 0) return AIRUN_OK;
+    ple_hist_kernel<<<blocks_for((size_t)H * ch, 256), 256, 0, stream>>>(
+        (float*)scratch, (const float*)xn, (const float*)hist, n_tokens, ch, H);
+    cudaMemcpyAsync(hist, scratch, (size_t)H * ch * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     AIRUN_CHECK_LAUNCH();
 }
 

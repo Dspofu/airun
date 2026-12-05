@@ -30,7 +30,7 @@ airun is built for the **Qwen family**. Architectures (`general.architecture`):
 |---|---|---|
 | `qwen35` | Dense hybrid Qwen3.5 / Qwen3.8 (e.g. 27B) | main focus: MTP, vision, `--parallel`, NVFP4 |
 | `qwen35moe` | Qwen3.5 / Qwen3.8 MoE (e.g. 35B-A3B) | complete |
-| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete; `--parallel` batches rows, no MTP head (`--draft` is ignored with a note) |
+| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete; `--parallel` batches rows; MTP in single-stream decode |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | same hybrid block |
 | `qwen3` | Dense Qwen3 | complete |
 | `qwen2`, `llama` | same block layout | works, lightly tested |
@@ -625,6 +625,21 @@ Every one of these has already produced a wrong conclusion here.
   prints a `note:` with the drafts it would use (`DEFAULT_DRAFT` = 4 dense,
   `MOE_DEFAULT_DRAFT`, `DISK_DEFAULT_DRAFT`). When `--draft` is given but
   cannot speculate, a `note:` says why.
+- **Qwen4's head** (qwen4exp, `Runtime::mtp_hc_block`) is a full
+  hyper-connection block, as vLLM's qwen4_exp MTP (and Strata) run it: each
+  stream s is `eh_proj [enorm(e) | hnorm(R)_s]`, with `hnorm` one RMS over
+  all the streams of the main model's residual R (x before the final mix;
+  `AIRUN_MTP_HNORM_STREAM=1` norms per stream, as llama.cpp does: same
+  acceptance), then the block (dense attention, MoE) and `nextn.hc_head_*`
+  before the shared output. The next step reads the block's streams
+  (`hidden_rows`). The embedding half comes first in `eh_proj`; the other
+  order accepts nothing. The verify leaves the PLE convolution history alone
+  and the commit advances it over the accepted rows (`Spec::ple_stash`,
+  `hc::ple_hist_advance`); replayed verify graphs re-hash their PLE rows
+  first. With `AIRUN_MATVEC_F32=1 AIRUN_MOE_F32=1` the greedy text matches
+  plain decoding over 400 tokens. Qwen4-35B-A3B NVFP4, two GPUs: first-draft
+  acceptance 92% on code, 60% on a story; alone at `--draft 6` code 104 ->
+  136-165 tok/s, chat 106 -> 134, a story 106 -> 114.
 - The head is block `n_run_layers()` (`block_count` counts it), or a separate
   `mtp-*.gguf` (`--mtp`). The verify runs the delta-net without writing state
   (`DeltaStash`) and `commit` pushes only the accepted tokens
@@ -687,7 +702,8 @@ Every one of these has already produced a wrong conclusion here.
   (`SlotStore::ple_hist`), and `ple_fill` hashes each row's n-grams from its
   slot's tokens (refilled before every graph replay). Qwen4-35B-A3B, 4
   streams: 62 -> ~133 tok/s summed (with the slow-link plan below). A batched
-  verify cannot run QSA or PLE; qwen4exp has no MTP head anyway.
+  verify cannot run PLE, so on qwen4exp batched steps do not draft
+  (`rows_draft` is 0) and MTP runs when a request decodes alone.
   `AIRUN_NO_HC_ROWS=1` goes back to turns of `TURN_DECODE` (200 ms) solo
   (`take_turn`). Several rows compute their activations in int8 where one row
   stays f32, so a row's logits differ from one at a time (up to ~6 on Qwen4,

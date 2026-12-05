@@ -23,8 +23,10 @@ unsafe extern "C" {
     fn airun_ple_gate(gated: *mut c_void, key: *const c_void, query: *const c_void, value: *const c_void,
         n_tokens: i32, hc: i32, d: i32, stream: ffi::Stream) -> Status;
     fn airun_ple_conv(x: *mut c_void, gated: *const c_void, xn: *const c_void, hist: *mut c_void,
-        scratch: *mut c_void, w: *const c_void, n_tokens: i32, ch: i32, kernel: i32, dil: i32,
+        scratch: *mut c_void, w: *const c_void, n_tokens: i32, ch: i32, kernel: i32, dil: i32, advance: i32,
         stream: ffi::Stream) -> Status;
+    fn airun_ple_hist_advance(xn: *const c_void, hist: *mut c_void, scratch: *mut c_void, n_tokens: i32, ch: i32,
+        kernel: i32, dil: i32, stream: ffi::Stream) -> Status;
 }
 
 macro_rules! call {
@@ -84,11 +86,22 @@ pub fn ple_gate(gated: *mut c_void, key: *const c_void, query: *const c_void, va
 }
 
 /// `x += gated + silu(dilated causal conv of xn)`, all [n][ch]; `hist` holds
-/// the previous (kernel-1)*dil rows of xn and is advanced, through `scratch`
-/// of the same size.
+/// the previous (kernel-1)*dil rows of xn and, with `advance`, is advanced
+/// through `scratch` of the same size.
 #[allow(clippy::too_many_arguments)]
 pub fn ple_conv(x: *mut c_void, gated: *const c_void, xn: *const c_void, hist: *mut c_void, scratch: *mut c_void,
-    w: *const c_void, n_tokens: usize, ch: usize, kernel: usize, dil: usize, stream: &Stream) -> Result<()> {
+    w: *const c_void, n_tokens: usize, ch: usize, kernel: usize, dil: usize, advance: bool, stream: &Stream)
+    -> Result<()> {
     call!(airun_ple_conv(x, gated, xn, hist, scratch, w, n_tokens as i32, ch as i32, kernel as i32, dil as i32,
-        stream.raw()), x, gated, xn, hist, scratch, w, n_tokens, ch, kernel, dil, stream)
+        advance as i32, stream.raw()), x, gated, xn, hist, scratch, w, n_tokens, ch, kernel, dil, advance, stream)
+}
+
+/// `hist` (the previous (kernel-1)*dil rows of the conv input) advanced over
+/// `n_tokens` rows of xn [n][ch], through `scratch` of its size: what
+/// [`ple_conv`] with `advance` does to it, for a commit after a verify.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_hist_advance(xn: *const c_void, hist: *mut c_void, scratch: *mut c_void, n_tokens: usize, ch: usize,
+    kernel: usize, dil: usize, stream: &Stream) -> Result<()> {
+    call!(airun_ple_hist_advance(xn, hist, scratch, n_tokens as i32, ch as i32, kernel as i32, dil as i32,
+        stream.raw()), xn, hist, scratch, n_tokens, ch, kernel, dil, stream)
 }

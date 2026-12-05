@@ -3601,7 +3601,7 @@ impl Runtime {
     }
 
     fn pending_bytes(&self) -> usize {
-        self.model.config.n_embd * std::mem::size_of::<f32>()
+        self.model.config.head_width() * std::mem::size_of::<f32>()
     }
 
     /// Whether the snapshot can live in VRAM, allocating its buffers the
@@ -4109,11 +4109,21 @@ impl Runtime {
                     };
                     hc::ple_conv(st.x.offset_ptr(b * ch), ps.gated.offset_ptr(b * ch), h.gate.offset_ptr(b * ch),
                         hist, ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), 1, ch, pc.conv_kernel, pc.ngram,
-                        stream)?;
+                        true, stream)?;
                 }
             }
-            None => hc::ple_conv(st.x.as_mut_ptr(), ps.gated.as_ptr(), h.gate.as_ptr(), ps.hist.as_mut_ptr(),
-                ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), n, nh * d, pc.conv_kernel, pc.ngram, stream)?,
+            // A speculative verify leaves the history for the commit, which
+            // advances it over the accepted rows (spec::commit_device).
+            None => {
+                hc::ple_conv(st.x.as_mut_ptr(), ps.gated.as_ptr(), h.gate.as_ptr(), ps.hist.as_mut_ptr(),
+                    ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), n, nh * d, pc.conv_kernel, pc.ngram, !self.defer,
+                    stream)?;
+                if self.defer {
+                    let stash = self.spec.as_ref().and_then(|s| s.ple_stash.as_ref()).ok_or_else(|| CoreError::Other(
+                        "a speculative verify without the PLE stash; this is a bug".into()))?;
+                    copy_rows(stash, &h.gate, n * nh * d, stream)?;
+                }
+            }
         }
         Ok(())
     }

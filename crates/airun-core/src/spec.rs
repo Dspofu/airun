@@ -23,6 +23,10 @@ use super::*;
 pub(super) struct Spec {
     /// Drafts per step.
     k: usize,
+    /// The PLE convolution's input rows of the last verify (qwen4exp), on the
+    /// PLE layer's GPU: the verify leaves the conv history alone and the
+    /// commit advances it over the accepted rows from here.
+    pub(super) ple_stash: Option<DeviceBuffer<f32>>,
     /// The MTP head's KV cache, on the output device.
     kv: LayerState,
     /// Hidden rows the next MTP call reads, one per token.
@@ -438,6 +442,16 @@ impl Runtime {
             }).collect::<Result<Vec<_>>>()?;
         }
 
+        let ple_stash = match (&cfg.ple, &cfg.hc) {
+            (Some(pc), Some(h)) => match self.states.iter().find(|s| s.layers.contains(&pc.layer)) {
+                Some(st) => {
+                    device::set_device(st.device)?;
+                    Some(DeviceBuffer::new(st.device, rows * h.count * cfg.n_embd)?)
+                }
+                None => None,
+            },
+            _ => None,
+        };
         let st = self.states.last().expect("a runtime has at least one device");
         device::set_device(st.device)?;
         let dev = st.device;
@@ -445,15 +459,16 @@ impl Runtime {
         let kv_bytes = cfg.n_head_kv * self.ctx * cfg.kv_type.row_bytes(cfg.head_dim);
         self.spec = Some(Spec {
             k,
+            ple_stash,
             kv: LayerState::Kv {
                 k: DeviceBuffer::zeroed(dev, kv_bytes, &st.stream)?,
                 v: DeviceBuffer::zeroed(dev, kv_bytes, &st.stream)?,
                 qsa: None,
             },
-            h: DeviceBuffer::new(dev, b * cfg.n_embd)?,
+            h: DeviceBuffer::new(dev, b * cfg.head_width())?,
             e: DeviceBuffer::new(dev, b * cfg.n_embd)?,
             cat: DeviceBuffer::new(dev, b * 2 * cfg.n_embd)?,
-            pending: DeviceBuffer::zeroed(dev, cfg.n_embd, &st.stream)?,
+            pending: DeviceBuffer::zeroed(dev, cfg.head_width(), &st.stream)?,
             logits: DeviceBuffer::new(dev, rows * cfg.vocab_size)?,
             picks: DeviceBuffer::new(dev, rows)?,
             picks_host: airun_cuda::PinnedBuffer::new(rows)?,
@@ -473,7 +488,7 @@ impl Runtime {
             tuner: DraftTuner::new(k),
             cgraphs: Vec::new(),
             extra: None,
-            rows_hsel: DeviceBuffer::new(dev, self.slots.len().max(1) * cfg.n_embd)?,
+            rows_hsel: DeviceBuffer::new(dev, self.slots.len().max(1) * cfg.head_width())?,
             rows_logits: DeviceBuffer::new(dev, self.slots.len().max(1) * draft_vocab(cfg.vocab_size))?,
             rows_picks: DeviceBuffer::new(dev, self.slots.len().max(1) * rows)?,
             rows_picks_host: airun_cuda::PinnedBuffer::new(self.slots.len().max(1) * rows)?,
@@ -619,7 +634,7 @@ impl Runtime {
                     v: DeviceBuffer::zeroed(st.device, kv_bytes, &st.stream)?,
                     qsa: None,
                 },
-                pending: DeviceBuffer::zeroed(st.device, cfg.n_embd, &st.stream)?,
+                pending: DeviceBuffer::zeroed(st.device, cfg.head_width(), &st.stream)?,
                 synced: false,
             });
         }
@@ -666,8 +681,10 @@ impl Runtime {
     /// 27B: 50 us for 4 tokens, 86 for 8, ~175 for 16), so k shrinks as rows
     /// grow. AIRUN_ROWS_DRAFT="k2,k3,k4,..." sets it for 2, 3, 4... rows.
     pub fn rows_draft(&self, rows: usize) -> usize {
+        // A batched verify cannot run the PLE layer (qwen4exp): plain batched
+        // steps there, and MTP when a request runs alone.
         if !self.speculates() || !self.batches_rows() || rows < 2 || rows > self.slots.len()
-            || std::env::var("AIRUN_NO_ROWS_SPEC").is_ok() {
+            || self.model.config.ple.is_some() || std::env::var("AIRUN_NO_ROWS_SPEC").is_ok() {
             return 0;
         }
         static TABLE: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
@@ -781,8 +798,9 @@ impl Runtime {
         let (vocab, d) = (cfg.vocab_size, cfg.n_embd);
         let st = self.states.last().expect("a runtime has at least one device");
         device::set_device(st.device)?;
-        let row = d * std::mem::size_of::<f32>();
-        ops::copy_2d(self.sp().h.as_mut_ptr(), row, st.xb.as_ptr(), row, row, n, &st.stream)?;
+        let (src, hw) = self.hidden_rows(st);
+        let hrow = hw * std::mem::size_of::<f32>();
+        ops::copy_2d(self.sp().h.as_mut_ptr(), hrow, src.as_ptr(), hrow, hrow, n, &st.stream)?;
         let out_w = self.model.output_tensor();
         let need = n * vocab;
         if self.rows_logits.as_ref().is_none_or(|(_, h)| h.len() < need) {
@@ -849,7 +867,6 @@ impl Runtime {
         // spec.h) with the tokens after them: the accepted drafts and next,
         // then filler rows past the end, rewritten before anything attends to
         // them. Its pick after row m - 1 is the first draft.
-        let d = self.model.config.n_embd;
         let n = rows.len() * t;
         let (mut ids, mut pos, mut sel) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::new());
         for (b, ((_, toks), &(m, next))) in rows.iter().zip(accept).enumerate() {
@@ -862,10 +879,11 @@ impl Runtime {
         {
             let st = self.states.last().expect("a runtime has at least one device");
             device::set_device(st.device)?;
-            let row = d * std::mem::size_of::<f32>();
+            let hw = self.model.config.head_width();
+            let row = hw * std::mem::size_of::<f32>();
             for (b, ((slot, _), &(m, _))) in rows.iter().zip(accept).enumerate() {
                 if let Some(pend) = self.head_pending(*slot) {
-                    ops::copy_2d(pend.as_mut_ptr(), row, self.sp().h.offset_ptr((b * t + m - 1) * d), row, row, 1,
+                    ops::copy_2d(pend.as_mut_ptr(), row, self.sp().h.offset_ptr((b * t + m - 1) * hw), row, row, 1,
                         &st.stream)?;
                 }
             }
@@ -881,7 +899,7 @@ impl Runtime {
     pub fn draft_rows(&mut self, rows: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>> {
         self.spec_init()?;
         self.ensure_heads()?;
-        let d = self.model.config.n_embd;
+        let d = self.model.config.head_width();
         let mut pos = Vec::with_capacity(rows.len());
         {
             let st = self.states.last().expect("a runtime has at least one device");
@@ -907,7 +925,7 @@ impl Runtime {
     fn chain_rows(&mut self, slots: &[usize], first: &[usize], k: usize) -> Result<Vec<Vec<u32>>> {
         let k = k.clamp(1, self.draft.max(1));
         let r = slots.len();
-        let d = self.model.config.n_embd;
+        let d = self.model.config.head_width();
         for i in 1..k {
             {
                 let st = self.states.last().expect("a runtime has at least one device");
@@ -969,6 +987,10 @@ impl Runtime {
 
     fn head_rows_body(&self, n: usize, sel: &[usize], t: usize, step: usize) -> Result<()> {
         let cfg = &self.model.config;
+        if cfg.hc.is_some() {
+            return Err(CoreError::Other(
+                "batched MTP rows on a hyper-connection model (rows_draft keeps them off); this is a bug".into()));
+        }
         let mtp = self.model.mtp.as_ref().ok_or_else(|| CoreError::Other(
             "speculative decoding without an MTP head; this is a bug".into()))?;
         let sp = self.sp();
@@ -1046,24 +1068,33 @@ impl Runtime {
     fn stage_h(&self, from_pending: bool, count: usize) -> Result<()> {
         let st = self.states.last().expect("a runtime has at least one device");
         let sp = self.sp();
-        let d = self.model.config.n_embd;
+        let (src, d) = self.hidden_rows(st);
         let row = d * std::mem::size_of::<f32>();
         device::set_device(st.device)?;
         let at = from_pending as usize;
         if from_pending {
             ops::copy_2d(sp.h.as_mut_ptr(), row, sp.pending.as_ptr(), row, row, 1, &st.stream)?;
         }
-        ops::copy_2d(sp.h.offset_ptr(at * d), row, st.xb.as_ptr(), row, row, count, &st.stream)?;
+        ops::copy_2d(sp.h.offset_ptr(at * d), row, src.as_ptr(), row, row, count, &st.stream)?;
         Ok(())
+    }
+
+    /// Where the hidden rows the head reads next sit after a pass of the main
+    /// model or of the head, and their width: xb (the normed output) on most
+    /// models; on a hyper-connection model the streams in x, before the final
+    /// mix (vLLM's qwen4_exp MTP reads the residual).
+    fn hidden_rows<'s>(&self, st: &'s DeviceState) -> (&'s DeviceBuffer<f32>, usize) {
+        let cfg = &self.model.config;
+        if cfg.hc.is_some() { (&st.x, cfg.head_width()) } else { (&st.xb, cfg.n_embd) }
     }
 
     /// `pending` = row `i` of xb on the output device.
     fn save_pending(&self, i: usize) -> Result<()> {
         let st = self.states.last().expect("a runtime has at least one device");
-        let d = self.model.config.n_embd;
+        let (src, d) = self.hidden_rows(st);
         let row = d * std::mem::size_of::<f32>();
         device::set_device(st.device)?;
-        ops::copy_2d(self.sp().pending.as_mut_ptr(), row, st.xb.offset_ptr(i * d), row, row, 1, &st.stream)?;
+        ops::copy_2d(self.sp().pending.as_mut_ptr(), row, src.offset_ptr(i * d), row, row, 1, &st.stream)?;
         Ok(())
     }
 
@@ -1177,15 +1208,22 @@ impl Runtime {
             ops::embed(embd.kernel_type(), sp.e.as_mut_ptr(), self.model.embedding_ptr(st.device)?,
                 st.tokens.as_ptr(), n, d, embd.row_bytes, embd.rows, stream)?;
         }
+        if !self.head_embeds && embd.global_scale != 1.0 {
+            ops::scale(sp.e.as_mut_ptr(), embd.global_scale, n * d, stream)?;
+        }
         ops::rmsnorm(sp.e.as_mut_ptr(), sp.e.as_ptr(), mtp.enorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
-        ops::rmsnorm(st.xb2.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
-        let row = d * std::mem::size_of::<f32>();
-        ops::copy_2d(sp.cat.as_mut_ptr(), 2 * row, sp.e.as_ptr(), row, row, n, stream)?;
-        ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, st.xb2.as_ptr(), row, row, n, stream)?;
-        matvec(&mtp.eh_proj, &sp.cat, &st.x, n, &st.q8act, stream)?;
+        if cfg.hc.is_some() {
+            self.mtp_hc_block(si, n)?;
+        } else {
+            ops::rmsnorm(st.xb2.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
+            let row = d * std::mem::size_of::<f32>();
+            ops::copy_2d(sp.cat.as_mut_ptr(), 2 * row, sp.e.as_ptr(), row, row, n, stream)?;
+            ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, st.xb2.as_ptr(), row, row, n, stream)?;
+            matvec(&mtp.eh_proj, &sp.cat, &st.x, n, &st.q8act, stream)?;
 
-        self.run_block(si, &mtp.layer, &sp.kv, None, cfg.n_run_layers(), n, cfg, true, None)?;
-        ops::rmsnorm(st.xb.as_mut_ptr(), st.x.as_ptr(), mtp.head_norm.as_ptr(), d, n, cfg.rms_eps, stream)?;
+            self.run_block(si, &mtp.layer, &sp.kv, None, cfg.n_run_layers(), n, cfg, true, None)?;
+            ops::rmsnorm(st.xb.as_mut_ptr(), st.x.as_ptr(), mtp.head_norm.as_ptr(), d, n, cfg.rms_eps, stream)?;
+        }
 
         // The draft picks among the first rows of the output head only (see
         // draft_vocab) and the extra rows after them; the verify still scores
@@ -1205,6 +1243,43 @@ impl Runtime {
                 std::ptr::null_mut(), stream)?;
         }
         Ok(())
+    }
+
+    /// Qwen4's head block (qwen4exp): every stream s of the head's residual is
+    /// `eh_proj [enorm(e) | hnorm(h)_s]`, hnorm one RMS over all the streams
+    /// of h (vLLM's qwen4_exp MTP; `AIRUN_MTP_HNORM_STREAM=1` norms each
+    /// stream alone, as llama.cpp's graph does); then the block with its
+    /// mixes, then the head's own final mix into xb. The block's streams stay
+    /// in x: the next draft step's hidden.
+    fn mtp_hc_block(&self, si: usize, n: usize) -> Result<()> {
+        static PER_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let per_stream = *PER_STREAM.get_or_init(|| std::env::var("AIRUN_MTP_HNORM_STREAM").is_ok_and(|v| v.trim() == "1"));
+        let cfg = &self.model.config;
+        let mtp = self.model.mtp.as_ref().ok_or_else(|| CoreError::Other(
+            "speculative decoding without an MTP head; this is a bug".into()))?;
+        let head = mtp.hc_head.as_ref().ok_or_else(|| CoreError::Other(
+            "the Qwen4 MTP head was loaded without its final mix; this is a bug".into()))?;
+        let sp = self.sp();
+        let st = &self.states[si];
+        let stream = &st.stream;
+        let hs = st.hc.as_ref().ok_or_else(|| CoreError::Other("hyper-connection model without its scratch".into()))?;
+        let (d, hw) = (cfg.n_embd, cfg.head_width());
+        let count = hw / d;
+        if per_stream {
+            hc::rmsnorm_grouped(hs.xn.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), d, n * count, count,
+                cfg.rms_eps, stream)?;
+        } else {
+            ops::rmsnorm(hs.xn.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), hw, n, cfg.rms_eps, stream)?;
+        }
+        let (row, hrow) = (d * std::mem::size_of::<f32>(), hw * std::mem::size_of::<f32>());
+        ops::copy_2d(sp.cat.as_mut_ptr(), 2 * row, sp.e.as_ptr(), row, row, n, stream)?;
+        for s in 0..count {
+            ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, hs.xn.offset_ptr(s * d), hrow, row, n, stream)?;
+            matvec(&mtp.eh_proj, &sp.cat, &st.xb2, n, &st.q8act, stream)?;
+            ops::copy_2d(st.x.offset_ptr(s * d), hrow, st.xb2.as_ptr(), row, row, n, stream)?;
+        }
+        self.run_block_hc(si, &mtp.layer, &sp.kv, None, cfg.n_run_layers(), n, cfg)?;
+        self.hc_mix(si, head, n, cfg)
     }
 
     /// Everything between two verifies as one captured graph per accepted
@@ -1271,9 +1346,9 @@ impl Runtime {
     /// delta-net commit, which is only capturable when that is the one device.
     fn queue_advance(&mut self, m: usize, toks: &[i32], positions: &[i32], with_commit: bool) -> Result<()> {
         let k = self.draft_now();
-        let d = self.model.config.n_embd;
-        let row = d * std::mem::size_of::<f32>();
         let si = self.states.len() - 1;
+        let d = self.hidden_rows(&self.states[si]).1;
+        let row = d * std::mem::size_of::<f32>();
         if with_commit {
             self.commit(m)?;
         }
@@ -1289,7 +1364,8 @@ impl Runtime {
             let st = &self.states[si];
             let sp = self.sp();
             let last = if i == 1 { m - 1 } else { 0 };
-            ops::copy_2d(sp.h.as_mut_ptr(), row, st.xb.offset_ptr(last * d), row, row, 1, &st.stream)?;
+            ops::copy_2d(sp.h.as_mut_ptr(), row, self.hidden_rows(st).0.offset_ptr(last * d), row, row, 1,
+                &st.stream)?;
             ops::copy_2d(st.tokens.as_mut_ptr(), 4, sp.picks.offset_ptr(i - 1), 4, 4, 1, &st.stream)?;
             st.positions.copy_from_host_at(0, &positions[m - 1 + i..m + i], &st.stream)?;
             self.mtp_body(1, i)?;
@@ -1376,12 +1452,12 @@ impl Runtime {
     fn mtp_chain(&mut self, first: u32, pos: usize, rows: usize, count: usize) -> Result<Vec<u32>> {
         let mut drafts = vec![first];
         let mut last_row = rows - 1;
-        let d = self.model.config.n_embd;
         while drafts.len() < count {
             {
                 let st = self.states.last().expect("a runtime has at least one device");
+                let (src, d) = self.hidden_rows(st);
                 let row = d * std::mem::size_of::<f32>();
-                ops::copy_2d(self.sp().h.as_mut_ptr(), row, st.xb.offset_ptr(last_row * d), row, row, 1,
+                ops::copy_2d(self.sp().h.as_mut_ptr(), row, src.offset_ptr(last_row * d), row, row, 1,
                     &st.stream)?;
             }
             let prev = *drafts.last().expect("drafts start with one token");
@@ -1451,6 +1527,17 @@ impl Runtime {
         {
             let st = &self.states[si];
             device::set_device(st.device)?;
+            // The PLE convolution's history, over the accepted rows only.
+            if let (Some(pc), Some(hcfg)) = (&cfg.ple, &cfg.hc) {
+                if st.layers.contains(&pc.layer) {
+                    let ps = st.hc.as_ref().and_then(|h| h.ple.as_ref())
+                        .ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
+                    let stash = self.sp().ple_stash.as_ref().ok_or_else(|| CoreError::Other(
+                        "a speculative commit without the PLE stash; this is a bug".into()))?;
+                    hc::ple_hist_advance(stash.as_ptr(), ps.hist.as_mut_ptr(), ps.hist_scratch.as_mut_ptr(), m,
+                        hcfg.count * cfg.n_embd, pc.conv_kernel, pc.ngram, &st.stream)?;
+                }
+            }
             let h = st.hybrid.as_ref().expect("hybrid scratch on a hybrid model");
             for (local, sh) in st.stash.iter().enumerate() {
                 let Some(sh) = sh else { continue };
@@ -1502,6 +1589,13 @@ impl Runtime {
             vg.positions.as_mut_slice()[i] = (self.n_past + i) as i32;
         }
         device::set_device(self.states[0].device)?;
+        // The graph only uploads the PLE rows from the pinned staging (a
+        // capture fills them once): hash and read this verify's.
+        let filled = if vg.graph.is_some() { self.ple_fill(vg.tokens.as_slice()) } else { Ok(()) };
+        if let Err(e) = filled {
+            self.spec.as_mut().expect("set up by spec_init").vgraph = Some(vg);
+            return Err(e);
+        }
         let built = if vg.graph.is_none() {
             // SAFETY of the capture: everything queued lives in `self` or `vg`,
             // and `vg` goes back into `self.spec` below.
@@ -1545,8 +1639,10 @@ impl Runtime {
             vg.tokens.as_mut_slice()[i] = t as i32;
             vg.positions.as_mut_slice()[i] = (self.n_past + i) as i32;
         }
-        let mut result = Ok(());
+        // A replayed graph only uploads the PLE rows from the pinned staging.
+        let mut result = if vg.graphs.iter().any(|g| g.is_some()) { self.ple_fill(vg.tokens.as_slice()) } else { Ok(()) };
         for si in 0..shards {
+            if result.is_err() { break; }
             if si > 0 {
                 result = self.handoff(si, n);
                 if result.is_err() { break; }

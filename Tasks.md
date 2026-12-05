@@ -19,6 +19,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4 (qwen4exp) MTP head: `--draft` drafts with `blk.N.nextn` (streams in through `eh_proj`, out through `nextn.hc_head`); the verify defers the PLE conv history to the commit
+  - Qwen4-35B-A3B NVFP4, `serve --parallel 4 -c 248144 --draft 6`, one request: code 104 -> 136-165 tok/s, chat 106 -> 134, story 106 -> 114; batched steps still do not draft.
+
 [X] - commit `f0fc542` | `Dspofu` - `Claude` | NVFP4 files with per-tensor `.scale` sidecars on MoE expert stacks (qwen4-35b-a3b-nvfp4) were refused; gate/up scales now go into the expert kernels before the SwiGLU, down's into the routing weights
   - The same file wrote noise once loaded: fused tensors split by the reader (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) lost their `.scale`. Selftest case with non-unit gate/up scales on the f32, int8 and grouped kernels.
 

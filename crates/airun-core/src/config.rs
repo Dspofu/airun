@@ -630,6 +630,12 @@ impl Config {
     /// `block_count` includes the multi-token-prediction blocks appended at the
     /// end. Those are a speculative-decoding head, not part of the main
     /// computation, so running them would corrupt the output.
+    /// Floats of one hidden row the MTP head reads from the main model: the
+    /// residual, which on a hyper-connection model is every stream.
+    pub fn head_width(&self) -> usize {
+        self.n_embd * self.hc.as_ref().map_or(1, |h| h.count)
+    }
+
     pub fn n_run_layers(&self) -> usize {
         self.n_layers.saturating_sub(self.nextn_predict_layers)
     }

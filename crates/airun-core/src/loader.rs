@@ -349,9 +349,7 @@ pub fn load(
     let load_mtp = mtp_src.is_some();
     config.spec_rows = if load_mtp { draft + 1 } else { 0 };
     if draft > 0 && !load_mtp && opts.draft.is_some() {
-        let reason = if config.hc.is_some() {
-            "the Qwen4 (qwen4exp) MTP head is not supported yet, so the model decodes one token per step"
-        } else if config.nextn_predict_layers == 0 {
+        let reason = if config.nextn_predict_layers == 0 {
             "the file has no MTP head, and no mtp-*.gguf for it sits next to it (--mtp names one)"
         } else if config.nextn_predict_layers != 1 {
             "the file declares more than one MTP head"
@@ -867,11 +865,13 @@ fn place_on_disk(placement: &mut Placement, sizes: &WeightSizes, gguf: &GgufFile
 /// vocabulary and trunk depth.
 fn mtp_source(path: &Path, gguf: &std::sync::Arc<GgufFile>, config: &Config, explicit: Option<&Path>)
               -> Result<Option<std::sync::Arc<GgufFile>>> {
+    // Qwen4 (qwen4exp) drafts with the head its own file carries.
     if config.hc.is_some() {
         if let Some(file) = explicit {
-            eprintln!("note: --mtp {} is ignored: the Qwen4 (qwen4exp) MTP head is not supported yet.", file.display());
+            eprintln!("note: --mtp {} is ignored: a Qwen4 (qwen4exp) model drafts with the MTP head in its own \
+                       file, not a separate one.", file.display());
         }
-        return Ok(None);
+        return Ok(crate::model::mtp_supported(gguf.as_ref(), config).then(|| std::sync::Arc::clone(gguf)));
     }
     if let Some(file) = explicit {
         let side = GgufFile::open(file).map_err(|e| CoreError::Other(format!(
