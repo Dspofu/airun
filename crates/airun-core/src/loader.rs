@@ -474,6 +474,17 @@ pub fn load(
         }
     }
 
+    // Each GPU with experts in RAM stages them through VRAM buffers of its own.
+    let expert_stage = match (&expert_slots, config.moe.as_ref()) {
+        (Some(slots), Some(moe)) if slots.iter().any(|&s| s < moe.n_experts) => {
+            let stride = (0..config.n_run_layers()).flat_map(|l| ["gate", "up", "down"].map(|k| (l, k)))
+                .filter_map(|(l, k)| gguf.tensor(&format!("blk.{l}.ffn_{k}_exps.weight")))
+                .map(|t| t.nbytes / moe.n_experts as u64).max().unwrap_or(0);
+            crate::runtime::expert_stage_bytes(stride)
+        }
+        _ => 0,
+    };
+
     // The RAM that may be pinned: what is free now, less the reserve.
     let ram_budget = crate::disk::available_ram().map(|a| a.saturating_sub(
         opts.ram_reserve.unwrap_or_else(crate::disk::default_ram_reserve)));
@@ -567,7 +578,7 @@ pub fn load(
             batch,
             split: split.clone(),
             gpu_layers: opts.gpu_layers,
-            reserve_bytes: reserve,
+            reserve_bytes: reserve + expert_stage,
             allow_ctx_shrink: opts.allow_fallback,
             alloc: opts.alloc,
             main_gpu: opts.main_gpu,
@@ -706,25 +717,29 @@ pub fn load(
                 placement_out.notes.push(note);
             }
         }
-        let mut runtime = Runtime::new(model, tokenizer, streams, batch)?;
-        runtime.set_draft(run_draft);
-        runtime.set_slots(config_slots)?;
         // Every buffer a request needs, now: one that fails here takes the
         // next rung, where on the first request it was an error to the user.
-        match runtime.reserve_buffers() {
-            Ok(()) => {}
+        // The scratch and KV caches too: Qwen4-35B-A3B at --parallel 4 -c
+        // 248144 -b 1024 ran out on its last KV cache and the load failed.
+        let built = Runtime::new(model, tokenizer, streams, batch).and_then(|mut r| {
+            r.set_draft(run_draft);
+            r.set_slots(config_slots)?;
+            r.reserve_buffers()?;
+            Ok(r)
+        });
+        let mut runtime = match built {
+            Ok(r) => r,
             Err(e) if opts.allow_fallback && e.is_capacity_error() => {
-                drop(runtime);
                 match next_rung(&mut ctx, &mut batch, &mut reserve) {
                     Some(note) => {
-                        fallbacks.push(format!("{note} (the decode buffers did not fit)"));
+                        fallbacks.push(format!("{note} (the runtime buffers did not fit)"));
                         continue;
                     }
                     None => return Err(e),
                 }
             }
             Err(e) => return Err(e),
-        }
+        };
         // Streamed experts: the ones earlier runs routed most, read now
         // instead of one miss at a time under the first request. A failure
         // here only leaves them to be read as they are routed.
@@ -1350,6 +1365,27 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
     }
     if slots_fast < moe.n_experts_used {
         return ExpertFit::TooFew;
+    }
+    // With --parallel, the other slots' KV caches go to RAM before experts
+    // do: a pass reads a cache only as far as it is filled, an expert missing
+    // from VRAM every pass. The slots are sized as if slots 1.. had theirs in
+    // RAM, and the planner spills what it must (kv_spill_order, slot 0 last).
+    // Qwen4-35B-A3B at --parallel 4 -c 248144 --kv-type q4_0: 168 -> 218 of
+    // 256 experts in VRAM, a 17k-token prompt 495 -> 960 tok/s (1592 at
+    // --parallel 1). Passing the count as kv_ram_min instead left GPU 0 with
+    // 1.2 GiB unused and two of slot 0's caches in RAM.
+    if config.slots > 1 && slots_fast < moe.n_experts && crate::plan::kv_spills(config, opts.alloc)
+        && std::env::var_os("AIRUN_KV_VRAM_SLOTS").is_none() {
+        let one = config.kv_stage_bytes(ctx);
+        let per_slot = (0..end).filter(|&l| config.layer_kind(l) == crate::config::LayerKind::Attention).count();
+        let m = per_slot * (config.slots - 1);
+        if m > kv_moved {
+            let freed = (m as u64 * crate::config::vram_alloc_bytes(one)).saturating_sub(fast.len() as u64 * one);
+            let s = fit(base.saturating_sub(freed));
+            if s > slots_fast {
+                slots_fast = s;
+            }
+        }
     }
     // Split the fast layers in proportion to the fast GPUs' budgets.
     let mut left = end;

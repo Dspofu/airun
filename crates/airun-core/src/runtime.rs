@@ -5784,6 +5784,13 @@ const PROFILE_SAVE_EVERY: usize = 64;
 /// Experts a mapped MoE layer stages into VRAM per pass (see run_moe).
 const STAGE_CAP: usize = 64;
 
+/// VRAM a GPU with mapped MoE layers takes for staging their experts, the
+/// widest of them `stride` bytes: one staging copy and three stage buffers
+/// (Runtime::new). The plan counts it (loader::load).
+pub fn expert_stage_bytes(stride: u64) -> u64 {
+    crate::config::vram_alloc_bytes(stride) + 3 * crate::config::vram_alloc_bytes(STAGE_CAP as u64 * stride)
+}
+
 /// Concurrent reads when streaming experts. An NVMe drive only reaches its
 /// bandwidth with several requests in flight.
 const EXPERT_READERS: usize = 8;

@@ -450,18 +450,22 @@ Every one of these has already produced a wrong conclusion here.
 - **Buffers allocated after the plan must be in the plan.** MTP scratch, the
   delta-net stash (on every GPU), batch logits and per-slot heads are counted
   (`Config::spec_rows`, `spec_stash_bytes`, `spec_scratch_bytes`) and
-  allocated at maximum size in `Runtime::reserve_buffers`, so a failure goes
-  to the next rung. Pushing a GPU past its budget made WDDM page VRAM (steps
+  allocated at maximum size in `Runtime::reserve_buffers`; so are the MoE
+  expert stage buffers of a GPU with experts in RAM
+  (`runtime::expert_stage_bytes`, added to the reserve). A failure in
+  `Runtime::new`, `set_slots` or `reserve_buffers` goes to the next rung. Pushing a GPU past its budget made WDDM page VRAM (steps
   3–6x slower, suddenly). If it reappears, try `--vram-reserve 900`: if that
   fixes it, something is allocated outside the plan.
-- **KV in RAM** needs an `alloc` that allows RAM, no MoE, and cache rows that
+- **KV in RAM** needs an `alloc` that allows RAM and cache rows that
   are multiples of 4 bytes. A "device" buffer can then be mapped RAM
   (`DeviceBuffer::in_ram`), which is why memory copies use
   `cudaMemcpyDefault`.
 - Not counted by the plan: the CUDA context (~140 MiB), the prompt kernels'
   lazy scratch. `split_ffn` leaves `SPLIT_SLACK` on top of
-  `--vram-reserve`. cudaMalloc rounds large allocations to 2 MiB, so a layer
-  is one allocation (`LayerArena`).
+  `--vram-reserve`. cudaMalloc rounds allocations of 1 MiB or more up to
+  2 MiB, so a layer's matrices are one allocation (`LayerArena`, MoE expert
+  stacks apart) and the plan rounds each slot's K, V and QSA cache
+  (`config::vram_alloc_bytes`).
 - `AIRUN_SHOW_PLAN=1` prints the plan from any command.
 
 ### Weights in RAM
@@ -532,7 +536,14 @@ Every one of these has already produced a wrong conclusion here.
   the rest would fit without its margin (eating the margin pushed WDDM into
   shared memory: 35B-A3B at 262k q8_0 on 8 GB, 25 instead of 55 tok/s).
   A context too large even so is halved until the active experts fit, and
-  the planner shrinks to the same size.
+  the planner shrinks to the same size. With `--parallel`, slots are sized
+  as if slots 1.. had their caches in RAM, and the planner spills them
+  (`kv_spill_order`) to fit: a pass reads a cache only as far as it is
+  filled, a missing expert every pass (35B-A3B at `--parallel 4 -c 248144`
+  q4_0: 168 -> 218 of 256 experts, a 17k-token prompt 495 -> 960 tok/s, slot
+  0 whole). Forcing them out through `kv_ram_min` instead left GPU 0 with
+  1.2 GiB unused and slot 0 half in RAM. `AIRUN_KV_VRAM_SLOTS=1` sizes with
+  every slot's cache in VRAM.
   Decode copies the routed RAM experts into a VRAM staging area on a side
   stream (few blocks: `AIRUN_STAGE_BLOCKS`/`AIRUN_STAGE_STREAMS`; many blocks
   stuck on PCIe take the GPU from the resident kernels).
@@ -837,6 +848,10 @@ Measured; do not repeat without a new reason.
   each chunk read twice to make it active): its pages went before the cache
   of the weights already in VRAM and the table stalled at ~35% cached. The
   copy in process memory (`PleTable::warm`) replaced it.
+- `--parallel` prefill parts sized from a least-squares fixed + per-token
+  cost, at least 3x the fixed cost (Qwen4-35B-A3B, 17k-token prompt joining
+  three streams): 512-token parts at ~500 tok/s against 420-600 with the
+  500 ms rule, and longer gaps for the other streams.
 
 **Open levers:** a 3-bit weight format and a block drafter (the two big
 jumps); per-expert NVFP4 scales and mixed gate/up types in the MoE kernels

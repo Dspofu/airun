@@ -729,8 +729,9 @@ impl Config {
             let r = ix.ratios.iter().copied().filter(|&r| r > 0).min()?;
             (ctx > ix.width(r)).then(|| (ctx / r * ix.dim * 4 + 4096 * ix.dim * 2) as u64)
         });
-        (2 * (self.n_head_kv * ctx) as u64 * self.kv_type.row_bytes(self.head_dim) as u64 + qsa.unwrap_or(0))
-            * self.slots.max(1) as u64
+        // K, V and the QSA cache are separate allocations per slot (runtime::kv_cache).
+        let cell = (self.n_head_kv * ctx) as u64 * self.kv_type.row_bytes(self.head_dim) as u64;
+        (2 * vram_alloc_bytes(cell) + qsa.map_or(0, vram_alloc_bytes)) * self.slots.max(1) as u64
     }
 
     /// One attention layer's K and V cells for every slot, without the QSA
@@ -837,6 +838,13 @@ impl Config {
         }
         s
     }
+}
+
+/// What a VRAM allocation of `bytes` takes: cudaMalloc rounds one of a
+/// megabyte or more up to 2 MiB. Qwen4-35B-A3B at -c 248144 --parallel 4: 48
+/// KV caches of 68.15 MiB on one GPU, 89 MiB the plan did not count.
+pub fn vram_alloc_bytes(bytes: u64) -> u64 {
+    if bytes >= 1 << 20 { bytes.div_ceil(2 << 20) * (2 << 20) } else { bytes }
 }
 
 #[cfg(test)]

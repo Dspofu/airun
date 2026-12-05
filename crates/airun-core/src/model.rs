@@ -1033,12 +1033,15 @@ impl Model {
             let staging = placement.layer_in_ram(l).then(|| {
                 ram_staging.iter().find(|b| b.device() == dev).map(|b| (b.as_ptr() as u64, b.len()))
             }).flatten();
-            // A layer in VRAM takes one allocation for its matrices (dense
-            // models; expert stacks manage their own).
-            let arena = if staging.is_none() && config.moe.is_none() {
+            // A layer in VRAM takes one allocation for its matrices. Expert
+            // stacks manage their own and are left out: a MoE layer's other
+            // matrices, one allocation each, wasted 364 MiB of a 16 GB GPU on
+            // Qwen4-35B-A3B (289 of them, most 1-2 MiB rounded up to 2-4).
+            let arena = if staging.is_none() {
                 let prefix = name("");
                 let keep = placement.ffn_cpu_cols(dev).map_or(config.ffn_len, |c| config.ffn_len.saturating_sub(c));
-                let need: usize = gguf.tensors().iter().filter(|t| t.name.starts_with(&prefix)).map(|t| {
+                let need: usize = gguf.tensors().iter()
+                    .filter(|t| t.name.starts_with(&prefix) && !t.name.contains("_exps.")).map(|t| {
                     let ffn = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"].iter().any(|s| t.name.ends_with(s));
                     let bytes = t.nbytes as usize;
                     // A fused tensor loads as two parts, each 256-aligned.
