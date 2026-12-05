@@ -432,9 +432,11 @@ Every one of these has already produced a wrong conclusion here.
   `SLOW_SHARE` are measured constants, the table is in the code). It prefers a
   context up to 1/4 smaller that keeps the head on the fastest GPU, with a
   `note:`.
-- **Automatic batch** (`auto_batch`): 256 or 128 instead of 512 when the
-  smaller scratch moves enough weight off the CPU. An explicit `-b` is
-  respected.
+- **Automatic batch** (`auto_batch`): 2048 or 1024 instead of 512 when the
+  larger scratch costs nothing (`larger_batch`: every weight that fit at 512
+  still fits at the same context, or, with MoE experts in RAM, at most 5% of
+  the VRAM expert slots go); otherwise 256 or 128 when the smaller scratch
+  moves enough weight off the CPU (dense only). An explicit `-b` is respected.
 - **Fallback ladder:** with an explicit `-c` that does not fit: everything in
   VRAM → the KV of the last attention layers in RAM → all KV in RAM plus
   weights (`spill_to_ram`). The KV goes first because weights are read whole

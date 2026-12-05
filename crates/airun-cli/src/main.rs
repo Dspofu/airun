@@ -35,7 +35,7 @@ use clap::{Parser, Subcommand};
       -c, --ctx-size <N>          context length in tokens (run/serve default: the most
                                   the GPUs hold with every weight in VRAM, at least 4096)
           --kv-type <f16|q8_0|q4_0>  KV cache format; q4_0 fits ~3.6x more context
-      -b, --batch-size <N>        prompt tokens per forward pass (default 512)
+      -b, --batch-size <N>        prompt tokens per forward pass (default: 512 to 2048, from free VRAM)
           --gpus <0,1>            CUDA ordinals to use
           --alloc <auto|gpu|memory>  where the weights live
           --main-gpu <N>          GPU filled first (and running the RAM layers)

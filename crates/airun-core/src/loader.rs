@@ -423,8 +423,10 @@ pub fn load(
         sizes.output += head_bytes + config.kv_bytes_per_layer(opts.ctx);
     }
     let auto_b;
-    let opts = match auto_batch(&gguf, &config, &sizes, &devices, opts) {
+    let opts = match auto_batch(&gguf, &config, &sizes, &devices, opts, load_mtp) {
         Some(batch) => {
+            sizes.output = (sizes.output + mtp_rows_bytes(&config, load_mtp, batch))
+                .saturating_sub(mtp_rows_bytes(&config, load_mtp, opts.batch));
             auto_b = LoadOptions { batch, ..opts.clone() };
             &auto_b
         }
@@ -1089,9 +1091,15 @@ const AUTO_BATCH_GAIN: f64 = 0.05;
 /// leaves 1792, 16.8 -> 18.3 tok/s, for 5% slower long prompts (881 -> 832
 /// tok/s at 3.8k tokens); 128 moves no more. Dense models only: a MoE's
 /// experts in RAM are planned apart.
-fn auto_batch(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: &[Device], opts: &LoadOptions)
-    -> Option<usize> {
-    if !opts.batch_auto || opts.alloc == AllocMode::Gpu || config.moe.is_some() || opts.gpu_layers.is_some() {
+fn auto_batch(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: &[Device], opts: &LoadOptions,
+    mtp: bool) -> Option<usize> {
+    if !opts.batch_auto || opts.gpu_layers.is_some() {
+        return None;
+    }
+    if let Some(b) = larger_batch(gguf, config, sizes, devices, opts, mtp) {
+        return Some(b);
+    }
+    if opts.alloc == AllocMode::Gpu || config.moe.is_some() {
         return None;
     }
     // The embedding is only gathered from, a row per token.
@@ -1129,6 +1137,70 @@ fn auto_batch(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: &[
     }
     eprintln!("note: prompt batch {batch} instead of {}: its smaller scratch keeps more weights in VRAM, about {:.0}% \
                faster decoding (-b {} ingests long prompts faster)", opts.batch, gain * 100.0, opts.batch);
+    Some(batch)
+}
+
+/// The part of model::spec_scratch_bytes that grows with the prompt batch.
+fn mtp_rows_bytes(config: &Config, mtp: bool, batch: usize) -> u64 {
+    if mtp { crate::model::spec_scratch_bytes(config, batch, 0) - crate::model::spec_scratch_bytes(config, 0, 0) } else { 0 }
+}
+
+/// Larger prompt batches tried, largest first, when none was asked for.
+const AUTO_BATCH_UP: [usize; 2] = [2048, 1024];
+
+/// Share of a MoE's VRAM expert slots a larger prompt batch may take.
+const AUTO_BATCH_SLOT_LOSS: f64 = 0.05;
+
+/// A prompt batch above the default when its larger scratch costs the run
+/// next to nothing: the weights that fit the GPUs at the default batch still
+/// do, at the same context, or (MoE experts in RAM) it takes at most
+/// AUTO_BATCH_SLOT_LOSS of the expert slots. Each forward pass reads every
+/// weight once whatever its token count, so long prompts ingest faster.
+/// Qwen4-35B-A3B Q4_K_M on two GPUs, n-gram table in RAM: 2865-2952 tok/s at
+/// 4k tokens with 512, 2967-3136 with 2048 (32k: 2312 against 2750), decode
+/// unchanged.
+fn larger_batch(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: &[Device], opts: &LoadOptions,
+    mtp: bool) -> Option<usize> {
+    let at = |batch: usize| LoadOptions { batch, ..opts.clone() };
+    // The MTP head's rows grow with the batch too (sizes.output holds them).
+    let sized = |batch: usize| {
+        let mut s = sizes.clone();
+        s.output = (s.output + mtp_rows_bytes(config, mtp, batch)).saturating_sub(mtp_rows_bytes(config, mtp, opts.batch));
+        s
+    };
+    let fits_whole = |batch: usize| {
+        let req = PlacementRequest {
+            ctx: opts.ctx,
+            batch,
+            split: opts.split.clone(),
+            gpu_layers: None,
+            reserve_bytes: opts.reserve_bytes,
+            allow_ctx_shrink: false,
+            alloc: opts.alloc,
+            main_gpu: opts.main_gpu,
+            device_order: Vec::new(),
+            kv_ram_min: 0,
+        };
+        plan(config, &sized(batch), devices, &req).ok().is_some_and(|mut p| {
+            split_ffn_plan(&mut p, gguf, config, batch);
+            p.ctx == opts.ctx && p.batch == batch && crate::plan::ram_weight_bytes(&p) == 0
+        })
+    };
+    let slots = |batch: usize| match plan_experts_at(gguf, config, &sized(batch), devices, &at(batch), opts.ctx) {
+        ExpertFit::Plan(p) => p.slots.iter().copied().min(),
+        _ => None,
+    };
+    let base_slots = if config.moe.is_some() && opts.alloc != AllocMode::Gpu && !fits_whole(opts.batch) {
+        Some(slots(opts.batch)?)
+    } else {
+        None
+    };
+    let batch = AUTO_BATCH_UP.into_iter().filter(|&b| b > opts.batch).find(|&b| match base_slots {
+        None => fits_whole(b),
+        Some(s) => slots(b).is_some_and(|t| t as f64 >= s as f64 * (1.0 - AUTO_BATCH_SLOT_LOSS)),
+    })?;
+    eprintln!("note: prompt batch {batch}: the GPUs have room for its scratch, so long prompts ingest faster \
+               (-b {} uses less VRAM)", opts.batch);
     Some(batch)
 }
 

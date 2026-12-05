@@ -96,7 +96,7 @@ fn memory_status() -> Option<(u64, u64)> {
 }
 
 /// The tightest cgroup v2 memory limit over this process and its ancestors:
-/// (limit, limit less what is in use and not reclaimable file cache). None
+/// (limit, limit less what is in use and not reclaimable page cache). None
 /// without cgroup v2 or without a limit.
 #[cfg(not(windows))]
 fn cgroup_memory() -> Option<(u64, u64)> {
@@ -109,9 +109,15 @@ fn cgroup_memory() -> Option<(u64, u64)> {
         let limit = read(&dir, "memory.max").and_then(|v| v.trim().parse::<u64>().ok());
         let current = read(&dir, "memory.current").and_then(|v| v.trim().parse::<u64>().ok());
         if let (Some(limit), Some(current)) = (limit, current) {
-            let file = read(&dir, "memory.stat").and_then(|t| t.lines()
-                .find_map(|l| l.strip_prefix("file ").and_then(|v| v.trim().parse::<u64>().ok()))).unwrap_or(0);
-            let headroom = limit.saturating_sub(current.saturating_sub(file));
+            // Page cache can be dropped, but `file` also counts shmem, and
+            // that cannot: CUDA's pinned host memory (experts kept in RAM)
+            // is shmem, and counting it as free let the n-gram table copy
+            // run the cgroup out of memory.
+            let stat = read(&dir, "memory.stat").unwrap_or_default();
+            let field = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)
+                .and_then(|v| v.strip_prefix(' ')).and_then(|v| v.trim().parse::<u64>().ok())).unwrap_or(0);
+            let reclaimable = field("file").saturating_sub(field("shmem"));
+            let headroom = limit.saturating_sub(current.saturating_sub(reclaimable));
             if best.is_none_or(|(_, h)| headroom < h) {
                 best = Some((limit, headroom));
             }

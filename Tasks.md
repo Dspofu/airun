@@ -19,6 +19,12 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Free RAM in a cgroup counted shmem as reclaimable page cache: CUDA's pinned experts (11 GiB on one RTX 3060, 16 GiB limit) are shmem, so the n-gram table copy started and the process was OOM-killed; shmem is now subtracted
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Without -b the prompt batch grows to 2048 or 1024 when the GPUs hold its scratch at no cost (same weights in VRAM and context, or at most 5% of the MoE expert slots); was always 512
+
+[X] - commit `pending` | `Dspofu` - `Claude` | The background n-gram table copy says when it finishes, or why it stopped (RAM below --ram-reserve, read error)
+
 [X] - commit `25bd6e2` | `Dspofu` - `Claude` | Qwen4 prefill on Linux read the PLE n-gram table at ~100-250 tok/s: each fault on the mapping read 128 KiB around an ~88-byte row; the table is now MADV_RANDOM and gathers MADV_WILLNEED their pages (cold table 84 -> ~750 tok/s on a SATA SSD)
 
 [X] - commit `25bd6e2` | `Dspofu` - `Claude` | The PLE table is copied into RAM in the background when free RAM holds it besides --ram-reserve; Qwen4-35B-A3B on two GPUs: 4k-token prompts ~2900 tok/s, 32k ~2300 (llama.cpp b12994 on the same GPUs: ~570-740)

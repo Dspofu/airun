@@ -674,24 +674,32 @@ impl PleTable {
         let gathering = Arc::clone(&self.gathering);
         std::thread::Builder::new().name("airun-ple-warm".into()).spawn(move || {
             const CHUNK: usize = 8 << 20;
+            let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+            let started = std::time::Instant::now();
             let mut done = 0usize;
             while done < len {
                 if gathering.load(Ordering::Relaxed) > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 if done % (256 << 20) == 0 && crate::disk::available_ram().is_some_and(|a| a < reserve) {
+                    eprintln!("note: stopped copying the n-gram table into RAM at {:.1} of {:.1} GiB: free RAM fell \
+                               below --ram-reserve; prompts read the rest from disk", gib(done), gib(len));
                     return;
                 }
                 let n = CHUNK.min(len - done);
                 // SAFETY: bytes done..done+n lie inside the allocation and past
                 // `loaded`, so no reader sees them until the store below.
                 let dst = unsafe { std::slice::from_raw_parts_mut(copy.ptr.add(done), n) };
-                if f.read_exact(dst).is_err() {
+                if let Err(e) = f.read_exact(dst) {
+                    eprintln!("note: stopped copying the n-gram table into RAM at {:.1} of {:.1} GiB ({e}); \
+                               prompts read the rest from disk", gib(done), gib(len));
                     return;
                 }
                 done += n;
                 copy.loaded.store(done, Ordering::Release);
             }
+            eprintln!("note: the n-gram table is in RAM ({:.0} s); prompts no longer read it from disk",
+                started.elapsed().as_secs_f64());
         }).is_ok()
     }
 
