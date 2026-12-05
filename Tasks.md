@@ -19,12 +19,12 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `serve --parallel` on Qwen4 (qwen4exp) now advances the requests together in one pass: QSA keys, PLE history and n-gram hashes stay per slot (4 streams 62 -> ~113 tok/s summed; the rows' logits were the 248k-row head read once per row, now one product)
+[X] - commit `a278cc5` | `Dspofu` - `Claude` | `serve --parallel` on Qwen4 (qwen4exp) now advances the requests together in one pass: QSA keys, PLE history and n-gram hashes stay per slot (4 streams 62 -> ~113 tok/s summed; the rows' logits were the 248k-row head read once per row, now one product)
   - The f32 and batched rows match to 1e-3 with exact kernels (tests/rows.rs); a long prompt joining batched streams is prefilled in ~500 ms parts (any model).
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `--parallel`: a request in a slot with KV caches in RAM stayed there after a better slot freed (17k-token Qwen4 chat alone at 13 tok/s); slots now swap conversations (`Runtime::swap_slots`, cells through the KV stage), so it moves up (53 tok/s), and a new chat takes the best free slot while the cached chat there moves instead of being evicted
+[X] - commit `a278cc5` | `Dspofu` - `Claude` | `--parallel`: a request in a slot with KV caches in RAM stayed there after a better slot freed (17k-token Qwen4 chat alone at 13 tok/s); slots now swap conversations (`Runtime::swap_slots`, cells through the KV stage), so it moves up (53 tok/s), and a new chat takes the best free slot while the cached chat there moves instead of being evicted
 
-[X] - commit `pending` | `Dspofu` - `Claude` | MoE experts in RAM on two GPUs both under 8 GB/s of host link (5060 Ti on PCIe 3.0 x8, 3060 on x1) were spread over both, and the x1 card read its missing experts every prompt pass; a link under half the best now gets whole layers (Qwen4-35B-A3B --parallel 4 -c 248144: 17k-token prompt 965 -> 1633 tok/s, decode 1 stream 62 -> 71, 4 streams ~113 -> ~133)
+[X] - commit `a278cc5` | `Dspofu` - `Claude` | MoE experts in RAM on two GPUs both under 8 GB/s of host link (5060 Ti on PCIe 3.0 x8, 3060 on x1) were spread over both, and the x1 card read its missing experts every prompt pass; a link under half the best now gets whole layers (Qwen4-35B-A3B --parallel 4 -c 248144: 17k-token prompt 965 -> 1633 tok/s, decode 1 stream 62 -> 71, 4 streams ~113 -> ~133)
 
 [X] - commit `5e1adea` | `Dspofu` - `Claude` | `--parallel` on a MoE with experts in RAM gave VRAM expert slots to every slot's full-context KV: slots 1.. now count as in RAM when sizing the experts (Qwen4-35B-A3B, --parallel 4 -c 248144: 168 -> 218 of 256 experts, a 17k-token prompt 495 -> 960 tok/s, one joining three streams 271 -> 626 tok/s)
 
