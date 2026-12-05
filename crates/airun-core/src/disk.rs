@@ -85,7 +85,42 @@ fn memory_status() -> Option<(u64, u64)> {
         let kb: u64 = line[name.len()..].trim().trim_end_matches("kB").trim().parse().ok()?;
         Some(kb * 1024)
     };
-    Some((field("MemTotal:")?, field("MemAvailable:")?))
+    let (total, avail) = (field("MemTotal:")?, field("MemAvailable:")?);
+    // Inside a memory-limited cgroup (a container, a systemd unit with
+    // MemoryMax) the machine's free RAM is not ours to take: the limit kills
+    // the process first. Count the tightest limit on the way up instead.
+    Some(match cgroup_memory() {
+        Some((limit, headroom)) => (total.min(limit), avail.min(headroom)),
+        None => (total, avail),
+    })
+}
+
+/// The tightest cgroup v2 memory limit over this process and its ancestors:
+/// (limit, limit less what is in use and not reclaimable file cache). None
+/// without cgroup v2 or without a limit.
+#[cfg(not(windows))]
+fn cgroup_memory() -> Option<(u64, u64)> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+    let read = |dir: &std::path::Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let mut best: Option<(u64, u64)> = None;
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    loop {
+        let limit = read(&dir, "memory.max").and_then(|v| v.trim().parse::<u64>().ok());
+        let current = read(&dir, "memory.current").and_then(|v| v.trim().parse::<u64>().ok());
+        if let (Some(limit), Some(current)) = (limit, current) {
+            let file = read(&dir, "memory.stat").and_then(|t| t.lines()
+                .find_map(|l| l.strip_prefix("file ").and_then(|v| v.trim().parse::<u64>().ok()))).unwrap_or(0);
+            let headroom = limit.saturating_sub(current.saturating_sub(file));
+            if best.is_none_or(|(_, h)| headroom < h) {
+                best = Some((limit, headroom));
+            }
+        }
+        if !dir.pop() || !dir.starts_with("/sys/fs/cgroup") || dir == std::path::Path::new("/sys/fs/cgroup") {
+            break;
+        }
+    }
+    best
 }
 
 /// This process's memory: (resident in RAM, committed). Committed counts

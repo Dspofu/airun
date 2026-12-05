@@ -497,7 +497,23 @@ Every one of these has already produced a wrong conclusion here.
   (`airun_cuda::prepin`). On two 5060 Ti the second card's PCIe x1 link is
   now the whole load. `AIRUN_SERIAL_UPLOAD=1` uploads from the loading thread.
 - On Windows, `GgufFile::release` takes uploaded pages out of the working set
-  during load; without it RAM rose to the model's size. Every VRAM allocation
+  during load; without it RAM rose to the model's size. On Unix
+  `GgufFile::release_mapped_pages` drops the mapping's pages once the load is
+  done (`AIRUN_KEEP_MAPPED=1` keeps them): mapped, the weights already in VRAM
+  stayed resident (~23 GB for Qwen4-35B-A3B on two GPUs) and Linux evicted
+  everything read later first. They stay in the file cache, unmapped.
+- **The PLE n-gram table** (qwen4exp, `PleTable` in `model.rs`, ~13 GB at
+  Q4_K_M) stays in the file; a token reads 16 random rows of ~88 bytes. On
+  Linux the table is `MADV_RANDOM` and a gather `MADV_WILLNEED`s its pages in
+  runs: by default each fault read 128 KiB around its row, ~1 GiB of drive
+  reads per 512-token chunk (`AIRUN_NO_PLE_ADVICE=1` restores that). Cold,
+  prefill then follows the drive's random reads (a SATA SSD tops out at ~10k
+  a second, ~750 tok/s). When free RAM holds the table besides
+  `--ram-reserve`, `PleTable::warm` copies it into the process's memory in
+  the background after load and gathers read the copied prefix
+  (`AIRUN_NO_PLE_WARM=1` skips it). Free RAM (`disk::available_ram`) is the
+  tightest cgroup v2 `memory.max` headroom on the way up, not just
+  MemAvailable, so a container's limit is respected. Every VRAM allocation
   still counts against the commit limit on WDDM: a small page file can fail a
   load with free RAM.
 
@@ -813,6 +829,10 @@ Measured; do not repeat without a new reason.
   copies contend for the DDR5 the CPU experts read; no gain on Flash-Next.
 - Layer-by-layer prefill with layers only in pinned RAM (loses the GPU
   overlap; kept only with layers on disk or a single GPU).
+- Warming the PLE table through the OS file cache (sequential reads, even
+  each chunk read twice to make it active): its pages went before the cache
+  of the weights already in VRAM and the table stalled at ~35% cached. The
+  copy in process memory (`PleTable::warm`) replaced it.
 
 **Open levers:** a 3-bit weight format and a block drafter (the two big
 jumps); per-expert NVFP4 scales and mixed gate/up types in the MoE kernels

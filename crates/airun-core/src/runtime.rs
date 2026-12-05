@@ -3972,12 +3972,15 @@ impl Runtime {
         hc::rmsnorm_grouped(h.xn.as_mut_ptr(), st.x.as_ptr(), mix.norm.as_ptr(), d, n * hcfg.count, hcfg.count,
             cfg.rms_eps, stream)?;
         matvec(&mix.down, &h.xn, &h.lo, n, &st.q8act, stream)?;
+        // inject reads the same xn: before `up` overwrites the quantized
+        // activations, so a prompt quantizes the widest input once, not twice
+        // (it was ~a fifth of a Qwen4 prefill's quantize launches).
+        if let Some(inject) = &mix.inject {
+            matvec_reuse(inject, &h.xn, &h.inject, n, &st.q8act, stream)?;
+        }
         hc::silu_scale(h.lo.as_mut_ptr(), n * hcfg.low_rank, 1.0 / hcfg.count as f32, stream)?;
         matvec(&mix.up, &h.lo, &h.gate, n, &st.q8act, stream)?;
         hc::hc_pre(st.xb.as_mut_ptr(), h.xn.as_ptr(), h.gate.as_ptr(), n, hcfg.count, d, stream)?;
-        if let Some(inject) = &mix.inject {
-            matvec(inject, &h.xn, &h.inject, n, &st.q8act, stream)?;
-        }
         Ok(())
     }
 

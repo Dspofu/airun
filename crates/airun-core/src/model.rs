@@ -505,6 +505,34 @@ pub struct PleTable {
     /// token on Windows while the GPU waited. None if the file cannot be
     /// reopened (the mapping is used then).
     reader: Option<crate::expert_reader::ExpertReader>,
+    /// Gathers running now; the background copy (`warm`) yields to them.
+    gathering: Arc<std::sync::atomic::AtomicUsize>,
+    /// The table copied into RAM by `warm`, filled from the start: rows
+    /// below its `loaded` mark are read from it, the rest from the file.
+    ram: std::sync::OnceLock<Arc<PleRamCopy>>,
+}
+
+/// A copy of the PLE table in the process's memory, written in order by one
+/// thread while gathers read the part already published.
+struct PleRamCopy {
+    ptr: *mut u8,
+    /// Owns the allocation `ptr` points into (capacity = the table's bytes).
+    _buf: Vec<u8>,
+    /// Bytes from the start that are written and may be read.
+    loaded: std::sync::atomic::AtomicUsize,
+}
+// SAFETY: the writer only touches bytes past `loaded` and publishes them with
+// a Release store; readers only touch bytes below an Acquire load of it.
+unsafe impl Send for PleRamCopy {}
+unsafe impl Sync for PleRamCopy {}
+
+impl PleRamCopy {
+    /// The published prefix.
+    fn loaded(&self) -> &[u8] {
+        let n = self.loaded.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: the first n bytes are written and no longer change.
+        unsafe { std::slice::from_raw_parts(self.ptr, n) }
+    }
 }
 
 /// Rows a gather reads with `PleTable::reader`; more go through the mapping
@@ -515,10 +543,11 @@ const PLE_READ_ROWS: usize = 64;
 /// working-set lock their page faults take (128 measured slower than 32).
 const PLE_READERS: usize = 32;
 
-/// Asks Windows to read the pages under `ranges` ((address, length) pairs)
-/// in one call: the memory manager queues the reads together, where faulting
-/// them in from many threads contends on the process's working-set lock.
-/// Elsewhere, and on failure, the gather simply faults them in.
+/// Asks the OS to read the pages under `ranges` ((address, length) pairs,
+/// sorted) together: on Windows one PrefetchVirtualMemory call, where faulting
+/// them in from many threads contends on the process's working-set lock; on
+/// Linux madvise(WILLNEED) per run of pages. On failure the gather simply
+/// faults them in.
 fn prefetch_pages(ranges: &[(usize, usize)]) {
     #[cfg(windows)]
     {
@@ -537,8 +566,58 @@ fn prefetch_pages(ranges: &[(usize, usize)]) {
         // model file; the call only schedules reads of it.
         unsafe { PrefetchVirtualMemory(GetCurrentProcess(), list.len(), list.as_ptr(), 0) };
     }
-    #[cfg(not(windows))]
+    // Linux: one madvise per run of adjacent pages starts their reads at
+    // once (the SSD serves them together) instead of one fault at a time.
+    #[cfg(unix)]
+    if !ple_advice_off() {
+        unsafe extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_WILLNEED: i32 = 3;
+        let mut i = 0;
+        while i < ranges.len() {
+            let (start, mut end) = (ranges[i].0, ranges[i].0 + ranges[i].1);
+            i += 1;
+            while i < ranges.len() && ranges[i].0 <= end {
+                end = end.max(ranges[i].0 + ranges[i].1);
+                i += 1;
+            }
+            // SAFETY: page-aligned, inside the live read-only mapping of the
+            // model file; the call only schedules reads of it.
+            unsafe { madvise(start as *mut _, end - start, MADV_WILLNEED) };
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     let _ = ranges;
+}
+
+/// AIRUN_NO_PLE_ADVICE=1 leaves the PLE table's pages to the kernel's
+/// default read-around (to measure what the hints are worth).
+fn ple_advice_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("AIRUN_NO_PLE_ADVICE").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// Marks the PLE table's pages as randomly accessed. Its rows are a few
+/// hundred bytes at random offsets, and by default Linux answers each fault
+/// on a file mapping by reading up to 128 KiB around it: a 512-token prompt
+/// chunk's ~8k rows then pulled ~1 GiB from the drive.
+fn advise_random(bytes: &[u8]) {
+    #[cfg(unix)]
+    if !ple_advice_off() {
+        unsafe extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_RANDOM: i32 = 1;
+        const PAGE: usize = 4096;
+        let addr = bytes.as_ptr() as usize;
+        let start = addr / PAGE * PAGE;
+        // SAFETY: page-aligned, over the live read-only mapping that holds
+        // `bytes`; only the kernel's read-ahead policy changes.
+        unsafe { madvise(start as *mut _, bytes.len() + (addr - start), MADV_RANDOM) };
+    }
+    #[cfg(not(unix))]
+    let _ = bytes;
 }
 
 /// A pointer the gather threads write disjoint rows through.
@@ -555,8 +634,77 @@ impl RowsOut {
 }
 
 impl PleTable {
+    /// The table's size in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.info.nbytes
+    }
+
+    /// Copies the whole table into the process's memory on a thread of its
+    /// own, in order, so prompts stop reading its rows from the drive one by
+    /// one (a cold table holds a prompt to the drive's random reads: ~750
+    /// tok/s on a SATA SSD against ~2900 from RAM, Qwen4-35B-A3B on two
+    /// GPUs). Gathers use the part already copied. Only when the free RAM
+    /// holds it besides `reserve`; it yields a little while a gather runs and
+    /// stops, keeping what it has, if the free RAM falls below `reserve`.
+    ///
+    /// Its own memory rather than the OS file cache: there the table's pages
+    /// went before the cache of the weights already in VRAM (Linux keeps
+    /// those on its active list), and a warm-up through the cache stalled at
+    /// ~35% of the table on a 30 GB machine. Returns whether it started.
+    pub fn warm(&self, reserve: u64) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::atomic::Ordering;
+        let len = self.info.nbytes as usize;
+        if !crate::disk::available_ram().is_some_and(|a| a >= self.info.nbytes + reserve) {
+            return false;
+        }
+        let Some(path) = self.file.shard_paths().get(self.info.shard).map(|p| p.to_path_buf()) else { return false };
+        let Ok(mut f) = std::fs::File::open(&path) else { return false };
+        if f.seek(SeekFrom::Start(self.info.file_offset)).is_err() {
+            return false;
+        }
+        let mut buf = Vec::<u8>::new();
+        if buf.try_reserve_exact(len).is_err() {
+            return false;
+        }
+        let copy = Arc::new(PleRamCopy { ptr: buf.as_mut_ptr(), _buf: buf, loaded: Default::default() });
+        if self.ram.set(Arc::clone(&copy)).is_err() {
+            return false;
+        }
+        let gathering = Arc::clone(&self.gathering);
+        std::thread::Builder::new().name("airun-ple-warm".into()).spawn(move || {
+            const CHUNK: usize = 8 << 20;
+            let mut done = 0usize;
+            while done < len {
+                if gathering.load(Ordering::Relaxed) > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if done % (256 << 20) == 0 && crate::disk::available_ram().is_some_and(|a| a < reserve) {
+                    return;
+                }
+                let n = CHUNK.min(len - done);
+                // SAFETY: bytes done..done+n lie inside the allocation and past
+                // `loaded`, so no reader sees them until the store below.
+                let dst = unsafe { std::slice::from_raw_parts_mut(copy.ptr.add(done), n) };
+                if f.read_exact(dst).is_err() {
+                    return;
+                }
+                done += n;
+                copy.loaded.store(done, Ordering::Release);
+            }
+        }).is_ok()
+    }
+
     /// Decodes `rows` into `out`, `head_dim` floats each, in order.
     pub fn gather(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
+        struct Busy<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.gathering.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _busy = Busy(&self.gathering);
         let bytes = self.file.tensor_bytes(&self.info)?;
         let n_rows = self.info.n_rows();
         if let Some(r) = rows.iter().find(|&&r| r >= n_rows) {
@@ -567,6 +715,23 @@ impl PleTable {
             return Err(CoreError::Other("PLE gather given too small an output; this is a bug".into()));
         }
         let (hd, rb, ty) = (self.head_dim, self.row_bytes, self.info.ty);
+        // Rows the RAM copy already holds are read there, the rest from the file.
+        let ram: &[u8] = self.ram.get().map_or(&[], |c| c.loaded());
+        let in_ram = |r: u64| (r as usize + 1) * rb <= ram.len();
+        let src = |r: u64| -> &[u8] {
+            let at = r as usize * rb;
+            if in_ram(r) { &ram[at..at + rb] } else { &bytes[at..at + rb] }
+        };
+        let all_in_ram = rows.iter().all(|&r| in_ram(r));
+        if all_in_ram && rows.len() <= PLE_READ_ROWS {
+            for (i, &r) in rows.iter().enumerate() {
+                if airun_gguf::dequant::dequantize(ty, src(r), hd, &mut out[i * hd..(i + 1) * hd]).is_err() {
+                    return Err(CoreError::Other(format!(
+                        "cannot decode the PLE table's {ty} rows; check the model file with airun inspect")));
+                }
+            }
+            return Ok(());
+        }
         if let Some(reader) = self.reader.as_ref().filter(|_| rows.len() <= PLE_READ_ROWS) {
             let mut raw = vec![0u8; rows.len() * rb];
             let reads = raw.chunks_exact_mut(rb).zip(rows)
@@ -582,10 +747,10 @@ impl PleTable {
             }
             // A failed read falls back to the mapping, which reports its own errors.
         }
-        if rows.len() > 64 {
+        if rows.len() > 64 && !all_in_ram {
             const PAGE: usize = 4096;
             let base = bytes.as_ptr() as usize;
-            let mut ranges: Vec<(usize, usize)> = rows.iter().map(|&r| {
+            let mut ranges: Vec<(usize, usize)> = rows.iter().filter(|&&r| !in_ram(r)).map(|&r| {
                 let a = base + r as usize * rb;
                 let start = a / PAGE * PAGE;
                 (start, (a + rb).div_ceil(PAGE) * PAGE - start)
@@ -596,10 +761,9 @@ impl PleTable {
         }
         let dst = RowsOut(out.as_mut_ptr());
         let ok = self.pool.run(rows.len(), &|i| {
-            let at = rows[i] as usize * rb;
             // SAFETY: row i owns out[i * hd..(i + 1) * hd], checked in bounds above.
             let row = unsafe { dst.row(i, hd) };
-            airun_gguf::dequant::dequantize(ty, &bytes[at..at + rb], hd, row).is_ok()
+            airun_gguf::dequant::dequantize(ty, src(rows[i]), hd, row).is_ok()
         });
         if !ok {
             return Err(CoreError::Other(format!(
@@ -769,8 +933,10 @@ impl Model {
                 // AIRUN_PLE_MAP=1 reads every gather through the mapping.
                 let reader = (!std::env::var("AIRUN_PLE_MAP").is_ok_and(|v| v.trim() == "1"))
                     .then(|| crate::expert_reader::ExpertReader::new(&gguf.shard_paths(), 16).ok()).flatten();
+                advise_random(gguf.tensor_bytes(&info)?);
                 Some(PleTable { file: Arc::clone(gguf), info, row_bytes, head_dim: p.head_dim,
-                    pool: crate::gather_pool::GatherPool::new(PLE_READERS), reader })
+                    pool: crate::gather_pool::GatherPool::new(PLE_READERS), reader,
+                    gathering: Default::default(), ram: Default::default() })
             }
             None => None,
         };

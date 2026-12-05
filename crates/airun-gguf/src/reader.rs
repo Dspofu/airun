@@ -414,6 +414,23 @@ impl GgufFile {
         &self.shards[0].path
     }
 
+    /// Drops this process's page mappings of the model files, keeping the
+    /// pages in the OS file cache. Once the weights are in VRAM their mapped
+    /// pages are dead weight that Linux reclaims last (a 21 GB model on two
+    /// GPUs kept ~23 GB resident, leaving ~4 GB of cache for anything read
+    /// later); unmapped they are ordinary cache, dropped first under
+    /// pressure. A later read through the mapping faults the same bytes back
+    /// in, so this changes no result. Nothing outside Unix.
+    pub fn release_mapped_pages(&self) {
+        #[cfg(unix)]
+        for s in &self.shards {
+            // SAFETY: a read-only shared file mapping: DontNeed only clears
+            // this process's page-table entries, and the next access reads
+            // the file's unchanged bytes again. Nothing pins these pages.
+            let _ = unsafe { s.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+
     /// Every file of the model, in shard order.
     pub fn shard_paths(&self) -> Vec<&Path> {
         self.shards.iter().map(|s| s.path.as_path()).collect()

@@ -19,6 +19,16 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4 prefill on Linux read the PLE n-gram table at ~100-250 tok/s: each fault on the mapping read 128 KiB around an ~88-byte row; the table is now MADV_RANDOM and gathers MADV_WILLNEED their pages (cold table 84 -> ~750 tok/s on a SATA SSD)
+
+[X] - commit `pending` | `Dspofu` - `Claude` | The PLE table is copied into RAM in the background when free RAM holds it besides --ram-reserve; Qwen4-35B-A3B on two GPUs: 4k-token prompts ~2900 tok/s, 32k ~2300 (llama.cpp b12994 on the same GPUs: ~570-740)
+
+[X] - commit `pending` | `Dspofu` - `Claude` | After load, the weights' file mapping is released on Unix: mapped, the weights already in VRAM stayed resident (~23 GB) and Linux evicted anything read later first; RSS of the mapping ~23 GB -> ~0.2 GB
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Free RAM respects cgroup v2 limits (containers, systemd units): MemAvailable alone let a 13 GB copy start inside a 12 GB limit
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Hyper-connection mixes quantized their widest input twice (down, then inject after up overwrote it); inject now runs right after down, same bits, ~1% prefill
+
 [X] - commit `3ce68eb` | `Dspofu` - `Claude` | `serve --parallel N` on Qwen4 (qwen4exp) failed to load ("run it with --parallel 1"); each slot now keeps its own QSA keys and PLE history and the slots take turns of 64 tokens
   - Qwen4-35B-A3B, 4 slots, temp 0: 4 concurrent requests give the same text as each alone (with every expert in VRAM; experts in RAM vary run to run, AGENTS.md §9).
 

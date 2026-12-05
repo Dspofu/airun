@@ -734,6 +734,22 @@ pub fn load(
                 airun_cuda::human_bytes(bytes), warm.elapsed().as_secs_f64()),
             Err(e) => eprintln!("note: the experts were not read ahead ({e}); they are read as they are routed"),
         }
+        // The weights now in VRAM need no mapping; their pages stay cached.
+        if std::env::var("AIRUN_KEEP_MAPPED").map_or(true, |v| v.trim() == "0") {
+            gguf.release_mapped_pages();
+        }
+        let ple_warm_off = std::env::var("AIRUN_NO_PLE_WARM").is_ok_and(|v| v.trim() != "0");
+        if let Some(t) = runtime.model.ple_table.as_ref().filter(|_| !ple_warm_off) {
+            let reserve = opts.ram_reserve.unwrap_or_else(crate::disk::default_ram_reserve);
+            let size = airun_cuda::human_bytes(t.bytes());
+            if t.warm(reserve) {
+                eprintln!("note: copying the {size} n-gram table into RAM in the background; until it is done, \
+                           prompts read part of its rows from disk (AIRUN_NO_PLE_WARM=1 skips this)");
+            } else {
+                eprintln!("note: the {size} n-gram table stays on disk, read as prompts need it (free RAM does not \
+                           hold it besides --ram-reserve), so prompt speed follows the drive's random reads");
+            }
+        }
 
         return Ok((
             runtime,
