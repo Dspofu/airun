@@ -14,7 +14,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## In progress
 
-[ ] - commit `5e1adea` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode on an RTX 5060 Ti (PCIe 4.0 x8): ~31-33 tok/s; a rebalance stops the GPU ~27 ms every 8 tokens
+[ ] - commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode on an RTX 5060 Ti (PCIe 4.0 x8): ~31-33 tok/s; a rebalance stops the GPU ~27 ms every 8 tokens
   - Swaps moved beside decode gave the same speed (the copies share the DDR5 the CPU experts read); discarded, AGENTS.md §12.
 
 ## Fixed
