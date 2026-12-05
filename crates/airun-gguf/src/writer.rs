@@ -402,6 +402,8 @@ mod tests {
         w.add_tensor("blk.0.attn_qkv_gate.weight", vec![32, 6], GgmlType::F32).unwrap();
         w.add_tensor("blk.0.ssm_beta_alpha.weight", vec![32, 4], GgmlType::F32).unwrap();
         w.add_tensor("blk.0.hc_ffn_down_inject.weight", vec![32, 3], GgmlType::F32).unwrap();
+        // An NVFP4 global scale sidecar, which both parts take.
+        w.add_tensor("blk.0.attn_qkv_gate.scale", vec![1], GgmlType::F32).unwrap();
         w.write_header().unwrap();
         let rows = |n: usize| -> Vec<u8> {
             (0..n * 32).flat_map(|i| ((i / 32) as f32).to_le_bytes()).collect()
@@ -409,10 +411,11 @@ mod tests {
         w.write_tensor_data("blk.0.attn_qkv_gate.weight", &rows(6)).unwrap();
         w.write_tensor_data("blk.0.ssm_beta_alpha.weight", &rows(4)).unwrap();
         w.write_tensor_data("blk.0.hc_ffn_down_inject.weight", &rows(3)).unwrap();
+        w.write_tensor_data("blk.0.attn_qkv_gate.scale", &0.5f32.to_le_bytes()).unwrap();
         w.finish().unwrap();
 
         let f = GgufFile::open(&path).unwrap();
-        assert_eq!(f.tensors().len(), 3, "views are not listed");
+        assert_eq!(f.tensors().len(), 4, "views are not listed");
         let first_row = |name: &str| -> (Vec<u64>, f32) {
             let t = f.tensor(name).unwrap();
             let b = f.tensor_bytes(t).unwrap();
@@ -425,6 +428,10 @@ mod tests {
         assert_eq!(first_row("blk.0.hc_ffn_down.weight"), (vec![32, 2], 0.0));
         assert_eq!(first_row("blk.0.hc_ffn_inject.weight"), (vec![32, 1], 2.0));
         assert_eq!(f.tensor_bytes_by_name("blk.0.attn_gate.weight").unwrap().len(), 2 * 32 * 4);
+        for part in ["blk.0.attn_qkv.scale", "blk.0.attn_gate.scale"] {
+            assert_eq!(f.tensor_bytes_by_name(part).unwrap(), 0.5f32.to_le_bytes(), "{part}");
+        }
+        assert!(f.tensor("blk.0.ssm_beta.scale").is_none(), "a part without a sidecar took one");
 
         let _ = std::fs::remove_file(&path);
     }

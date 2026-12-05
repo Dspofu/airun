@@ -1355,9 +1355,12 @@ impl Runtime {
                     host_y: std::cell::RefCell::new(None),
                     host_valid: std::cell::Cell::new(false),
                     host_mid: std::cell::RefCell::new((Vec::new(), Vec::new())),
+                    // The hyper-connection down mix reads all streams
+                    // (hc_width); without it a 512-token NVFP4 Qwen4 prefill
+                    // wrote past the end.
                     fp4: if model_has_nvfp4 && ops::fp4_supported() {
                         Some(DeviceBuffer::new(dev, ops::nvfp4_act_bytes(b,
-                            cfg.n_embd.max(ffn_width).max(attn_width).next_multiple_of(64)))?)
+                            cfg.n_embd.max(ffn_width).max(attn_width).max(hc_width).next_multiple_of(64)))?)
                     } else {
                         None
                     },
@@ -5005,6 +5008,12 @@ impl Runtime {
             moe.norm_topk,
             stream,
         )?;
+        // An NVFP4 down stack's global scale is linear in the output: it rides
+        // on the routing weights, which every path below combines with. The
+        // gate's and up's go into the expert kernels, before the SwiGLU.
+        if down_exps.global_scale != 1.0 {
+            ops::scale(m.weights.as_mut_ptr(), down_exps.global_scale, n * moe.n_experts_used, stream)?;
+        }
 
         // A decode token whose host-side experts the CPU multiplies
         // (moe_cpu.rs): they are handed over here, before the shared expert,
@@ -5060,6 +5069,7 @@ impl Runtime {
             stride: t.expert_stride,
             row_bytes: t.row_bytes,
             resident: t.mapped.as_ref().map_or(std::ptr::null(), |mp| mp.resident.as_ptr()),
+            scale: t.global_scale,
         };
         // Experts in VRAM of a type the integer kernels take go expert-major
         // from MOE_MMQ_MIN tokens (hybrid::moe_mmq); the others from
@@ -5130,7 +5140,7 @@ impl Runtime {
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
                         st.xb.as_ptr(), m.ids.as_ptr(), m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, 1, k,
                         gate_exps.row_bytes, Some((pass(gate_exps), areas[0].as_ptr(), areas[1].as_ptr())),
-                        m.q8.as_mut_ptr().cast(), stream)?;
+                        m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale), stream)?;
                     hybrid::moe_down_tab(down_exps.kernel_type(), dm.table.as_ptr(), m.h.as_ptr(), m.ids.as_ptr(),
                         m.weights.as_ptr(), st.xb2.as_mut_ptr(), moe.expert_ff, cfg.n_embd, 1, k, down_exps.row_bytes,
                         Some((pass(down_exps), areas[2].as_ptr())), m.q8.as_mut_ptr().cast(), stream)?;
@@ -5183,7 +5193,7 @@ impl Runtime {
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
                         st.xb.offset_ptr(t0 * cfg.n_embd), ids, m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, cnt, k,
                         gate_exps.row_bytes, Some((staged(gate_exps, only), areas[0].as_ptr(), areas[1].as_ptr())),
-                        m.q8.as_mut_ptr().cast(), stream)?;
+                        m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale), stream)?;
                     hybrid::moe_down_tab(down_exps.kernel_type(), dm.table.as_ptr(), m.h.as_ptr(), ids,
                         m.weights.offset_ptr(t0 * k), st.xb2.offset_ptr(t0 * cfg.n_embd), moe.expert_ff, cfg.n_embd,
                         cnt, k, down_exps.row_bytes, Some((staged(down_exps, only), areas[2].as_ptr())),
@@ -5261,6 +5271,7 @@ impl Runtime {
                     stride: t.expert_stride,
                     row_bytes: t.row_bytes,
                     resident: ones.as_ptr(),
+                    scale: t.global_scale,
                 };
                 let grouped = |phase: i32| hybrid::moe_grouped_phase(ew(gate_exps, &tabs[0]), ew(up_exps, &tabs[1]),
                     ew(down_exps, &tabs[2]), st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(),
@@ -5351,7 +5362,7 @@ impl Runtime {
                     gate_exps.kernel_type(), gate_exps.ptr(), up_exps.ptr(),
                     st.xb.offset_ptr(t * cfg.n_embd), m.cached_ids.as_ptr(), m.h.as_mut_ptr(),
                     cfg.n_embd, moe.expert_ff, count, moe.n_experts_used,
-                    gate_exps.row_bytes, gate_exps.expert_stride, m.q8.as_mut_ptr().cast(), stream,
+                    gate_exps.row_bytes, gate_exps.expert_stride, m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale), stream,
                 )?;
                 hybrid::moe_down(
                     down_exps.kernel_type(), down_exps.ptr(), m.h.as_ptr(),
@@ -5380,6 +5391,7 @@ impl Runtime {
             gate_exps.row_bytes,
             gate_exps.expert_stride,
             m.q8.as_mut_ptr().cast(),
+            (gate_exps.global_scale, up_exps.global_scale),
             stream,
         )?;
 

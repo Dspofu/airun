@@ -821,7 +821,9 @@ built for it work unchanged:
 14. **NVFP4 exists in two conventions.** airun's blocks are self-contained;
     vllm/NVIDIA files add a `<base>.scale` F32[1] sidecar (≈1e-4) that the
     loader applies in `GpuTensor::global_scale` (it turns the GLU fusions off:
-    SiLU is not scale-linear). Without it the model gives NaN while the
+    SiLU is not scale-linear). MoE expert stacks take gate's and up's inside
+    the expert kernels and down's on the routing weights; the reader's fused
+    views (`attn_qkv_gate` and the like) give each part the fused sidecar. Without it the model gives NaN while the
     selftest passes. Diagnose by dequantizing real bytes with and without the
     scale and checking the weight magnitude.
 15. **An A/B decision taken with another bug present is not reliable.** The
@@ -877,9 +879,8 @@ Measured; do not repeat without a new reason.
   500 ms rule, and longer gaps for the other streams.
 
 **Open levers:** a 3-bit weight format and a block drafter (the two big
-jumps); per-expert NVFP4 scales and mixed gate/up types in the MoE kernels
-(the up and down scales fold into the routing weights, the gate's sits inside
-the SiLU); the PCIe wait for experts in RAM; wide-load q8_0 KV dequant in
+jumps); per-expert NVFP4 scales (F32[n_experts]) and mixed gate/up types in the MoE
+kernels (per-tensor ones are applied, see pitfall 14); the PCIe wait for experts in RAM; wide-load q8_0 KV dequant in
 attention; Q6_K's split k16 MMAs; automatic `-b` for streamed experts;
 admission of several prefills at once in `--parallel`; a learned draft
 vocabulary; the CPU-vs-copy choice for RAM layers ignores the weight type and

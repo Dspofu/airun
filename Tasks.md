@@ -19,6 +19,11 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | NVFP4 files with per-tensor `.scale` sidecars on MoE expert stacks (qwen4-35b-a3b-nvfp4) were refused; gate/up scales now go into the expert kernels before the SwiGLU, down's into the routing weights
+  - The same file wrote noise once loaded: fused tensors split by the reader (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) lost their `.scale`. Selftest case with non-unit gate/up scales on the f32, int8 and grouped kernels.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | NVFP4 Qwen4 prefill of 512+ tokens hit an illegal address: the FP4 activation buffer was sized without the hyper-connection width (4 x n_embd)
+
 [X] - commit `a278cc5` | `Dspofu` - `Claude` | `serve --parallel` on Qwen4 (qwen4exp) now advances the requests together in one pass: QSA keys, PLE history and n-gram hashes stay per slot (4 streams 62 -> ~113 tok/s summed; the rows' logits were the 248k-row head read once per row, now one product)
   - The f32 and batched rows match to 1e-3 with exact kernels (tests/rows.rs); a long prompt joining batched streams is prefilled in ~500 ms parts (any model).
 
@@ -140,6 +145,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 - commit `-` | `Dspofu` - `Claude` | A slot with 2 of 16 KV caches in RAM decoded at 20 tok/s at 128k, slower than one with 8 (37.8); not explained
   - 27B q4_0 `--draft 4`, 5070 Ti: ~280 ms a verify pass, where copying 2 x 151 MB should cost ~15 ms. The current plan avoids it for slot 0.
+  - Two 5060 Ti (second on PCIe x1), `serve -c 248144 --draft 6`, 16k chats: `--parallel 4` (26 of 64 slot caches in RAM) 10-14 tok/s off slot 0, `--parallel 2` (all in VRAM) 54-67. Measured before `a278cc5` (slots swap conversations); not rerun since.
 
 - commit `-` | `Dspofu` - `Claude` | At long context `fill_fastest_first` leaves the prefill pipeline unbalanced
   - 27B q4_0, `-c 131328`: 55 of 64 layers on the 5070 Ti, 128k prefill 1790 t/s; `--tensor-split 40,24` gives 2434 (its decode cost not measured).

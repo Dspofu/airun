@@ -147,6 +147,16 @@ fn fused_views(metadata: &Metadata, tensors: &[TensorInfo], index: &BTreeMap<Str
             shard: t.shard,
         };
         let first_rows = rows - second_rows;
+        // An NVFP4 fused tensor's per-tensor global scale (`<name>.scale`)
+        // covers both parts; without a view of it each part loaded at ~1e3x
+        // its true size and Qwen4 NVFP4 wrote noise.
+        if let Some(&s) = index.get(&format!("{name}.scale")) {
+            for part_name in [&first, &second] {
+                let base = part_name.strip_suffix(".weight").expect("views are named <base>.weight");
+                let scale = TensorInfo { name: format!("{base}.scale"), ..tensors[s].clone() };
+                views.insert(scale.name.clone(), scale);
+            }
+        }
         views.insert(first.clone(), part(first, 0, first_rows));
         views.insert(second.clone(), part(second, first_rows, second_rows));
     }

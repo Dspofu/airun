@@ -1871,13 +1871,9 @@ fn load_cached(
         (upload_mapped(gguf, device, gguf.tensor_bytes(info)?, sanitize, stream)?, None)
     };
 
+    // Expert stacks too: run_moe applies gate's and up's in the expert
+    // kernels and folds down's into the routing weights.
     let global_scale = global_scale_of(gguf, name);
-    if n_experts > 1 && global_scale != 1.0 {
-        return Err(CoreError::Other(format!(
-            "{name} is an NVFP4 expert stack with a per-tensor global scale (a `.scale` sidecar), which the \
-             MoE kernels do not apply yet; convert the file without the sidecar (airun's own NVFP4 encoder \
-             writes self-contained blocks) or use another quantization of the model")));
-    }
 
     Ok(GpuTensor {
         data,

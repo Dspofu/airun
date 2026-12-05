@@ -171,7 +171,8 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_gate_up_kernel(
     const int32_t* __restrict__ sidx,
     const uint8_t* __restrict__ gate_stage,
     const uint8_t* __restrict__ up_stage,
-    const int only) {                     // 0 every slot, 1 the resident ones, 2 the staged ones
+    const int only,                       // 0 every slot, 1 the resident ones, 2 the staged ones
+    const float sg, const float su) {     // the stacks' NVFP4 global scales (1 without)
 
     const int row = (blockIdx.x * MOE_ROWS_PER_BLOCK + threadIdx.y) * 2 + (threadIdx.x >> 4);
     const int sub = threadIdx.x & 15;
@@ -225,8 +226,9 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_gate_up_kernel(
     }
 
     if (live && sub == 0) {
+        acc_g *= sg;
         const float silu = acc_g / (1.0f + __expf(-acc_g));
-        h[((size_t)token * top_k + slot) * ff + row] = silu * acc_u;
+        h[((size_t)token * top_k + slot) * ff + row] = silu * (acc_u * su);
     }
 }
 
@@ -499,7 +501,8 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_gate_up_q8_kernel
     const int32_t* __restrict__ sidx,
     const uint8_t* __restrict__ gate_stage,
     const uint8_t* __restrict__ up_stage,
-    const int only) {                     // as moe_gate_up_kernel
+    const int only,                       // as moe_gate_up_kernel
+    const float sg, const float su) {
 
     const int slot  = blockIdx.y;
     const int token = blockIdx.z;
@@ -532,8 +535,8 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_gate_up_q8_kernel
     }
 #pragma unroll
     for (int r = 0; r < MOE_Q8_ROWS; ++r) {
-        const float gs = warp_reduce_sum(acc_g[r]);
-        const float us = warp_reduce_sum(acc_u[r]);
+        const float gs = warp_reduce_sum(acc_g[r]) * sg;
+        const float us = warp_reduce_sum(acc_u[r]) * su;
         if (threadIdx.x == 0 && row0 + r < ff) {
             const float silu = gs / (1.0f + __expf(-gs));
             h[((size_t)token * top_k + slot) * ff + row0 + r] = silu * us;
@@ -746,7 +749,8 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_grouped_gate_up_k
     const unsigned long long* __restrict__ gate_tab, const unsigned long long* __restrict__ up_tab,
     const uint8_t* __restrict__ gate_w, const uint8_t* __restrict__ up_w, const size_t expert_stride,
     const float* __restrict__ x, const int32_t* __restrict__ perm, const int32_t* __restrict__ offsets,
-    float* __restrict__ h, const int K, const int ff, const int top_k, const size_t row_bytes) {
+    float* __restrict__ h, const int K, const int ff, const int top_k, const size_t row_bytes,
+    const float sg, const float su) {
     extern __shared__ __align__(16) uint8_t wsmem[];
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
@@ -799,8 +803,8 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_grouped_gate_up_k
 #pragma unroll
         for (int t = 0; t < MOE_GROUP_T; ++t) {
             if (t < nt) {
-                const float g = warp_reduce_sum(acc_g[t]);
-                const float u = warp_reduce_sum(acc_u[t]);
+                const float g = warp_reduce_sum(acc_g[t]) * sg;
+                const float u = warp_reduce_sum(acc_u[t]) * su;
                 if (threadIdx.x == 0) h[(size_t)perm[c0 + t] * ff + row] = g / (1.0f + __expf(-g)) * u;
             }
         }
@@ -991,7 +995,7 @@ __global__ __launch_bounds__(128) void moe_mma_gate_up_kernel(
     const uint8_t* __restrict__ gate_w, const uint8_t* __restrict__ up_w, const size_t expert_stride,
     const half* __restrict__ xh, const int32_t* __restrict__ perm, const int32_t* __restrict__ offsets,
     half* __restrict__ hh, const int K, const int ff, const int top_k, const size_t row_bytes,
-    const uint8_t* __restrict__ resident, const int direct) {
+    const uint8_t* __restrict__ resident, const int direct, const float sg, const float su) {
     extern __shared__ __align__(16) uint8_t msmem[];
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
@@ -1047,7 +1051,7 @@ __global__ __launch_bounds__(128) void moe_mma_gate_up_kernel(
         for (int i = tid; i < MMA_GU_ROWS * MMA_TT; i += 128) {
             const int r = i / MMA_TT, t = i % MMA_TT;
             if (t < nt && r < rows) {
-                const float g = out[r * MMA_TT + t], u = out[MMA_GU_ROWS * MMA_TT + r * MMA_TT + t];
+                const float g = out[r * MMA_TT + t] * sg, u = out[MMA_GU_ROWS * MMA_TT + r * MMA_TT + t] * su;
                 hh[(size_t)perm[c0 + t] * ff + row0 + r] = moe_to_half(g / (1.0f + __expf(-g)) * u);
             }
         }
@@ -1374,7 +1378,7 @@ airun_status airun_moe_gate_up_tab(
     int32_t k, int32_t ff, int32_t n_tokens, int32_t top_k,
     uint64_t row_bytes, uint64_t expert_stride, const void* gate_tab, const void* up_tab,
     const void* sidx, const void* gate_stage, const void* up_stage,
-    int32_t only, void* q8, cudaStream_t stream) {
+    int32_t only, void* q8, float sg, float su, cudaStream_t stream) {
 
     if (n_tokens <= 0) return AIRUN_OK;
     if (k % 32 != 0) return AIRUN_ERR_BAD_ARG;
@@ -1390,7 +1394,7 @@ airun_status airun_moe_gate_up_tab(
         (const int32_t*)ids, (float*)h, k, ff, top_k,                         \
         (size_t)row_bytes, (size_t)expert_stride,                             \
         (const unsigned long long*)gate_tab, (const unsigned long long*)up_tab,  \
-        (const int32_t*)sidx, (const uint8_t*)gate_stage, (const uint8_t*)up_stage, only);
+        (const int32_t*)sidx, (const uint8_t*)gate_stage, (const uint8_t*)up_stage, only, sg, su);
         switch (type_id) {
             AIRUN_FOR_EACH_MOE_Q8_TYPE(AIRUN_CASE)
             default: return AIRUN_ERR_BAD_ARG;
@@ -1406,7 +1410,7 @@ airun_status airun_moe_gate_up_tab(
         (const int32_t*)ids, (float*)h, k, ff, top_k,                         \
         (size_t)row_bytes, (size_t)expert_stride,                             \
         (const unsigned long long*)gate_tab, (const unsigned long long*)up_tab,  \
-        (const int32_t*)sidx, (const uint8_t*)gate_stage, (const uint8_t*)up_stage, only);
+        (const int32_t*)sidx, (const uint8_t*)gate_stage, (const uint8_t*)up_stage, only, sg, su);
 
     switch (type_id) {
         AIRUN_FOR_EACH_TYPE(AIRUN_CASE)
@@ -1465,9 +1469,9 @@ airun_status airun_moe_gate_up(
     const void* gate_w, const void* up_w, const void* x, const void* ids, void* h,
     int32_t k, int32_t ff, int32_t n_tokens, int32_t top_k,
     uint64_t row_bytes, uint64_t expert_stride,
-    void* q8, cudaStream_t stream) {
+    void* q8, float sg, float su, cudaStream_t stream) {
     return airun_moe_gate_up_tab(type_id, gate_w, up_w, x, ids, h, k, ff, n_tokens, top_k, row_bytes,
-                                 expert_stride, nullptr, nullptr, nullptr, nullptr, nullptr, 0, q8, stream);
+                                 expert_stride, nullptr, nullptr, nullptr, nullptr, nullptr, 0, q8, sg, su, stream);
 }
 
 airun_status airun_moe_down(
@@ -1568,7 +1572,7 @@ airun_status airun_moe_grouped(
     const void* x, const void* perm, const void* offsets, const void* weights, void* h, void* ypair, void* y,
     int32_t k, int32_t ff, int32_t n_tokens, int32_t top_k, int32_t n_experts,
     uint64_t gate_row_bytes, uint64_t down_row_bytes, const void* gate_res, const void* down_res,
-    void* xh, void* side, void* ev_fork, void* ev_join, int32_t phase, cudaStream_t stream) {
+    void* xh, void* side, void* ev_fork, void* ev_join, float sg, float su, int32_t phase, cudaStream_t stream) {
     if (n_tokens <= 0) return AIRUN_OK;
     if (k % 32 != 0 || ff % 32 != 0) return AIRUN_ERR_BAD_ARG;
     // phase splits the work for a caller that runs the experts in several
@@ -1606,7 +1610,7 @@ airun_status airun_moe_grouped(
                 const uint8_t* res = gu_pass[pi].res;
                 const size_t gu_smem = direct ? gu_tile : gu_stage;
                 const dim3 grid((ff + MMA_GU_ROWS - 1) / MMA_GU_ROWS, n_experts);
-#define LAUNCH(TYPE)                                                                                                   cudaFuncSetAttribute(moe_mma_gate_up_kernel<TYPE>,                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gu_smem);                                        moe_mma_gate_up_kernel<TYPE><<<grid, 128, gu_smem, st>>>(                                                  (const unsigned long long*)gate_tab, (const unsigned long long*)up_tab,                                (const uint8_t*)gate_w, (const uint8_t*)up_w, (size_t)gate_stride, (const half*)xh,                     (const int32_t*)perm, (const int32_t*)offsets, (half*)h, k, ff, top_k, (size_t)gate_row_bytes,                      res, direct);
+#define LAUNCH(TYPE)                                                                                                   cudaFuncSetAttribute(moe_mma_gate_up_kernel<TYPE>,                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gu_smem);                                        moe_mma_gate_up_kernel<TYPE><<<grid, 128, gu_smem, st>>>(                                                  (const unsigned long long*)gate_tab, (const unsigned long long*)up_tab,                                (const uint8_t*)gate_w, (const uint8_t*)up_w, (size_t)gate_stride, (const half*)xh,                     (const int32_t*)perm, (const int32_t*)offsets, (half*)h, k, ff, top_k, (size_t)gate_row_bytes,                      res, direct, sg, su);
                 switch (gate_type) {
                     AIRUN_FOR_EACH_TYPE(AIRUN_CASE)
                     default: return AIRUN_ERR_BAD_ARG;
@@ -1677,7 +1681,7 @@ airun_status airun_moe_grouped(
         moe_grouped_gate_up_kernel<TYPE><<<grid, block, 2 * MOE_ROWS_PER_BLOCK * gate_row_bytes, stream>>>( \
             (const unsigned long long*)gate_tab, (const unsigned long long*)up_tab,                    \
             (const uint8_t*)gate_w, (const uint8_t*)up_w, (size_t)gate_stride, (const float*)x,        \
-            (const int32_t*)perm, (const int32_t*)offsets, (float*)h, k, ff, top_k, (size_t)gate_row_bytes);
+            (const int32_t*)perm, (const int32_t*)offsets, (float*)h, k, ff, top_k, (size_t)gate_row_bytes, sg, su);
         switch (gate_type) {
             AIRUN_FOR_EACH_TYPE(AIRUN_CASE)
             default: return AIRUN_ERR_BAD_ARG;
