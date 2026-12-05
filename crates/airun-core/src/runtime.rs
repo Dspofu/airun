@@ -1429,6 +1429,11 @@ impl Runtime {
         self.prefill_hook = hook;
     }
 
+    /// Takes the prefill hook back out, to install again for a later call.
+    pub fn take_prefill_hook(&mut self) -> Option<PrefillHook> {
+        self.prefill_hook.take()
+    }
+
     /// Reports `processed` of `total` prompt tokens (`cached` of them from
     /// the cache) to the prefill hook, if any.
     pub(crate) fn prefill_report(&mut self, processed: usize, total: usize, cached: usize, start: std::time::Instant) {

@@ -666,9 +666,11 @@ Every one of these has already produced a wrong conclusion here.
   in the batched steps (`spec_step`, head per slot). Models with QSA,
   hyper-connections or PLE (qwen4exp) keep per-slot QSA keys and PLE history
   (`SlotStore::ple_hist`, swapped by `switch_slot`) but cannot batch rows
-  (`Runtime::batches_rows`): their slots take turns of `TURN_TOKENS` solo
-  tokens (`take_turn`), greedy text identical to one at a time with every
-  expert in VRAM. Overlapping requests'
+  (`Runtime::batches_rows`): their slots take turns of `TURN_DECODE` (200 ms)
+  solo (`take_turn`), and a long prompt joining running streams is
+  prefilled in parts of ~`TURN_PREFILL` (500 ms, sized from the last part's
+  speed; `prefill_part`), so no stream stops for a whole prefill; greedy text
+  identical to one at a time with every expert in VRAM. Overlapping requests'
   greedy text may differ from one at a time (sum order). Every slot gets the
   whole `-c` (llama-server divides it); `pick_slot` scores each free slot
   (`slot_score`): reused prefix, less a KV-in-RAM penalty that grows with

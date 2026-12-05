@@ -27,7 +27,8 @@
 //! A model whose layers decode one sequence at a time (qwen4exp:
 //! hyper-connections, PLE, QSA; Runtime::batches_rows) still keeps a cache
 //! per slot, but its requests take turns instead: each runs alone for
-//! [`TURN_TOKENS`] tokens (or until a new request arrives), then the next.
+//! [`TURN_DECODE`] (or until a new request arrives), then the next; a long
+//! prompt is prefilled a part of about [`TURN_PREFILL`] per turn.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -64,6 +65,10 @@ struct Running {
     next: u32,
     last: u32,
     generated: usize,
+    /// Prompt tokens already in the slot, while its prefill runs in turns.
+    prefilled: usize,
+    /// Tokens a second the last part prefilled.
+    prefill_rate: Option<f64>,
     cached: usize,
     prefill_ms: f64,
     decode_start: Instant,
@@ -74,10 +79,11 @@ struct Running {
     drafts: Vec<u32>,
 }
 
-/// Tokens a request generates per turn when the model cannot batch rows. A
-/// switch drops the decode graphs and copies the turn snapshot, so a turn
-/// has to be long enough to pay for that.
-const TURN_TOKENS: usize = 64;
+/// How long a request generates per turn when the model cannot batch rows.
+/// Every other stream waits that long times the requests running: turns of
+/// 64 tokens held each of 4 streams ~3 s. Switching slots is cheap
+/// (Qwen4-35B-A3B, 4 streams: 4-token turns summed 62 tok/s, one stream 66).
+const TURN_DECODE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Starts the scheduler thread; the returned sender takes jobs.
 pub fn spawn(runtime: Arc<Mutex<Runtime>>) -> Sender<Job> {
@@ -500,13 +506,13 @@ mod slot_tests {
 fn fresh(rt: &Runtime, slot: usize, job: Job, cached: usize, prefill_ms: f64) -> Running {
     let history: Vec<u32> = job.tokens.iter().copied().filter(|&t| !airun_core::runtime::is_image_token(t)).collect();
     Running {
-        slot, history, decoder: rt.tokenizer.stream_decoder(), next: 0, last: 0, generated: 0, cached,
+        slot, history, decoder: rt.tokenizer.stream_decoder(), next: 0, last: 0, generated: 0, prefilled: 0, prefill_rate: None, cached,
         prefill_ms, decode_start: Instant::now(), drafted: 0, accepted: 0, drafts: Vec::new(), job,
     }
 }
 
 /// One turn of a model that cannot batch rows: takes waiting jobs into free
-/// slots, then runs the next request alone for up to [`TURN_TOKENS`] tokens
+/// slots, then runs the next request alone for up to [`TURN_DECODE`]
 /// (a short job not yet started goes first) and puts it back at the end.
 fn take_turn(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, active: &mut Vec<Running>,
              waiting: &mut std::collections::VecDeque<Job>, used: &mut [u64], slots: usize) {
@@ -528,9 +534,87 @@ fn take_turn(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, active: &mut Vec<Runn
         finish(&rt, r, StopReason::Cancelled);
         return;
     }
-    let turn = (!active.is_empty() || !waiting.is_empty()).then_some(TURN_TOKENS);
+    let turn = (!active.is_empty() || !waiting.is_empty()).then_some(TURN_DECODE);
+    let r = if turn.is_some() && r.generated == 0 {
+        match prefill_part(&mut rt, r) {
+            Some((r, true)) => {
+                active.push(r);
+                return;
+            }
+            Some((r, false)) => r,
+            None => return,
+        }
+    } else {
+        r
+    };
     if let Some(r) = solo(&mut rt, r, rx, waiting, turn) {
         active.push(r);
+    }
+}
+
+/// About how long a turn prefills a request's prompt while others wait on
+/// it: a long prompt prefilled whole held every other stream for as long as
+/// it took (minutes, with the n-gram table read from disk). The part's size
+/// follows the speed of the one before; a bigger part ingests faster.
+const TURN_PREFILL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Prompt tokens in a request's first part, before its speed is known.
+const FIRST_PART: usize = 512;
+
+/// Prefills the next part of a waiting request's prompt when the rest would
+/// hold the others up, keeping its last part for solo's generate. Returns
+/// whether it prefilled a part (false: the rest fits one turn, or the prompt
+/// has images), None when that failed (the requester is told).
+fn prefill_part(rt: &mut Runtime, mut r: Running) -> Option<(Running, bool)> {
+    let n = r.job.tokens.len();
+    let most = rt.max_batch().max(256);
+    let step = match r.prefill_rate {
+        Some(rate) => ((rate * TURN_PREFILL.as_secs_f64()) as usize / 256 * 256).clamp(256, most),
+        None => FIRST_PART.min(most),
+    };
+    if r.job.tokens.iter().any(|&t| airun_core::runtime::is_image_token(t)) {
+        return Some((r, false));
+    }
+    let from = if r.prefilled > 0 {
+        r.prefilled
+    } else {
+        // What the slot already holds is not prefilled again.
+        if rt.switch_slot(r.slot).is_err() {
+            return Some((r, false));
+        }
+        rt.reusable_prefix(&r.job.tokens)
+    };
+    if n <= from + step + 1 {
+        return Some((r, false));
+    }
+    let end = from + step;
+    if r.prefilled == 0 {
+        let total = n;
+        if let Some(mut inner) = r.job.progress.take() {
+            r.job.progress = Some(Box::new(move |mut p: airun_core::runtime::PrefillProgress| {
+                p.total = total;
+                inner(p)
+            }));
+        }
+    }
+    let start = Instant::now();
+    rt.set_prefill_hook(r.job.progress.take());
+    let begun = rt.slot_begin(r.slot, &r.job.tokens[..end]);
+    r.job.progress = rt.take_prefill_hook();
+    match begun {
+        Ok((_, cached)) => {
+            if r.prefilled == 0 {
+                r.cached = cached;
+            }
+            r.prefilled = end;
+            r.prefill_rate = Some((end - from) as f64 / start.elapsed().as_secs_f64().max(1e-3));
+            r.prefill_ms += start.elapsed().as_secs_f64() * 1000.0;
+            Some((r, true))
+        }
+        Err(e) => {
+            let _ = r.job.events.send(Event::Done(Err(e.to_string())));
+            None
+        }
     }
 }
 
@@ -539,7 +623,7 @@ fn take_turn(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, active: &mut Vec<Runn
 /// out last. Returns it, paused, when another job arrives (now in `waiting`)
 /// or after `turn` tokens; None once it has finished.
 fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
-        waiting: &mut std::collections::VecDeque<Job>, turn: Option<usize>) -> Option<Running> {
+        waiting: &mut std::collections::VecDeque<Job>, turn: Option<std::time::Duration>) -> Option<Running> {
     let begun = r.generated == 0;
     if let Err(e) = rt.switch_slot(r.slot) {
         let _ = r.job.events.send(Event::Done(Err(e.to_string())));
@@ -565,7 +649,7 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
     }
     let left = r.job.max_tokens.saturating_sub(r.generated);
     let (mut paused, mut gone) = (false, false);
-    let mut this_turn = 0usize;
+    let turn_start = Instant::now();
     let result = {
         let Running { job, history, generated, last, next, decoder, .. } = &mut r;
         let Job { sampler, events, cancel, max_tokens, .. } = job;
@@ -579,13 +663,12 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
                 gone = true;
                 return false;
             }
-            this_turn += 1;
             if *generated < max_tokens {
                 while let Ok(j) = rx.try_recv() {
                     waiting.push_back(j);
                     paused = true;
                 }
-                if turn.is_some_and(|t| this_turn >= t) {
+                if turn.is_some_and(|t| turn_start.elapsed() >= t) {
                     paused = true;
                 }
             }
@@ -603,8 +686,10 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
         }
     };
     if begun {
-        r.cached = stats.cached_tokens;
-        r.prefill_ms = stats.prefill_ms;
+        if r.prefilled == 0 {
+            r.cached = stats.cached_tokens;
+        }
+        r.prefill_ms += stats.prefill_ms;
         r.decode_start = Instant::now() - std::time::Duration::from_secs_f64(stats.decode_ms / 1000.0);
     }
     r.drafted += stats.drafted;
