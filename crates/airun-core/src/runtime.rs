@@ -3004,7 +3004,8 @@ impl Runtime {
     /// one sequence at a time, so its slots take turns (sched.rs).
     pub fn batches_rows(&self) -> bool {
         let cfg = &self.model.config;
-        cfg.indexer.is_none() && cfg.hc.is_none() && cfg.ple.is_none()
+        let per_sequence = cfg.indexer.is_some() || cfg.hc.is_some() || cfg.ple.is_some();
+        !per_sequence || std::env::var_os("AIRUN_NO_HC_ROWS").is_none()
     }
 
     pub fn active_slot(&self) -> usize {
@@ -3119,6 +3120,89 @@ impl Runtime {
             sp.forget_head_graph();
         }
         self.set_rope_shift(shift)
+    }
+
+    /// Swaps the conversations of slots `a` and `b`: what one held, the other
+    /// holds afterwards, with everything that goes with it (history, KV cells,
+    /// recurrent and QSA state, PLE history, turn snapshot, MTP head). The
+    /// slots keep where their KV caches live, so this moves a conversation
+    /// from a slot whose cache is partly in RAM into one all in VRAM: the
+    /// layers placed alike swap buffers, the others swap their filled cells
+    /// through the shard's KV stage (~6 KB a token on Qwen4-35B-A3B).
+    pub fn swap_slots(&mut self, a: usize, b: usize) -> Result<()> {
+        if a == b {
+            return Ok(());
+        }
+        if a.max(b) >= self.slots.len() {
+            return Err(CoreError::Other(format!("slot {} does not exist ({} slots)", a.max(b), self.slots.len())));
+        }
+        // b's state in the shards, a's in its store; b's snapshot to RAM, as a's is.
+        self.switch_slot(b)?;
+        self.snapshot_to_host();
+        let cells = self.n_past.max(self.slots[a].n_past).min(self.ctx);
+        let row = self.model.config.kv_type.row_bytes(self.model.config.head_dim);
+        let (heads, pitch) = (self.model.config.n_head_kv, self.ctx * row);
+        for si in 0..self.states.len() {
+            let st = &mut self.states[si];
+            device::set_device(st.device)?;
+            let stage = st.kv_stage.as_ref().map(|(k, v)| (k.as_mut_ptr(), v.as_mut_ptr()));
+            let stored = self.slots[a].states.get_mut(si).ok_or_else(|| CoreError::Other(
+                format!("slot {a} has no states for GPU {si}; this is a bug")))?;
+            for (mine, theirs) in st.states.iter_mut().zip(stored.iter_mut()) {
+                match (mine, theirs) {
+                    (LayerState::Kv { k: kb, v: vb, qsa: qb }, LayerState::Kv { k: ka, v: va, qsa: qa }) => {
+                        std::mem::swap(qa, qb);
+                        if ka.is_in_ram() == kb.is_in_ram() {
+                            std::mem::swap(ka, kb);
+                            std::mem::swap(va, vb);
+                            continue;
+                        }
+                        let (sk, sv) = stage.ok_or_else(|| CoreError::Other(
+                            "a KV cache in RAM on a GPU without a stage; restart with --alloc gpu and report this".into()))?;
+                        for (x, y, tmp) in [(&*ka, &*kb, sk), (&*va, &*vb, sv)] {
+                            ops::copy_2d(tmp, pitch, x.as_ptr(), pitch, cells * row, heads, &st.stream)?;
+                            ops::copy_2d(x.as_mut_ptr(), pitch, y.as_ptr(), pitch, cells * row, heads, &st.stream)?;
+                            ops::copy_2d(y.as_mut_ptr(), pitch, tmp, pitch, cells * row, heads, &st.stream)?;
+                        }
+                    }
+                    (x, y) => std::mem::swap(x, y),
+                }
+            }
+            if let Some(p) = st.hc.as_mut().and_then(|h| h.ple.as_mut()) {
+                let theirs = self.slots[a].ple_hist.as_mut().ok_or_else(|| CoreError::Other(
+                    format!("slot {a} has no PLE history; this is a bug")))?;
+                std::mem::swap(&mut p.hist, theirs);
+            }
+            st.stream.synchronize()?;
+        }
+        let other = &mut self.slots[a];
+        std::mem::swap(&mut self.n_past, &mut other.n_past);
+        std::mem::swap(&mut self.history, &mut other.history);
+        std::mem::swap(&mut self.image_spans, &mut other.image_spans);
+        std::mem::swap(&mut self.turn_snap, &mut other.turn_snap);
+        let shift = std::mem::replace(&mut other.rope_shift, self.rope_shift);
+        if let Some(sp) = self.spec.as_mut() {
+            let incoming = self.slots[a].head.take();
+            self.slots[a].head = sp.swap_head(incoming);
+        }
+        // Every captured graph held the swapped buffers.
+        self.forget_slot_graphs();
+        self.set_rope_shift(shift)
+    }
+
+    /// Drops the graphs that captured the active slot's or the rows' buffers.
+    fn forget_slot_graphs(&mut self) {
+        self.decode_graph = None;
+        self.chain = None;
+        self.mixed_graphs = None;
+        if let Some(sp) = self.spec.as_mut() {
+            sp.vgraph = None;
+            sp.vsgraph = None;
+            sp.agraphs.clear();
+            sp.parked.clear();
+            sp.cgraphs.clear();
+            sp.forget_head_graph();
+        }
     }
 
     /// Prefills slot `s` with `prompt`, reusing what it already holds, and
@@ -3259,7 +3343,6 @@ impl Runtime {
 
         let cfg = &self.model.config;
         let vocab = cfg.vocab_size;
-        let n_embd = cfg.n_embd;
         let st = self.states.last().expect("a runtime has at least one device");
         device::set_device(st.device)?;
         let out_w = self.model.output_tensor();
@@ -3269,17 +3352,11 @@ impl Runtime {
             self.rows_logits = Some((DeviceBuffer::<f32>::new(st.device, need)?, airun_cuda::PinnedBuffer::new(need)?));
         }
         let (dev, host) = self.rows_logits.as_mut().expect("allocated above");
-        // The matvec takes up to 8 rows at once (each weight read once for them).
-        const ROWS: usize = 8;
-        for r0 in (0..n).step_by(ROWS) {
-            let m = ROWS.min(n - r0);
-            let out = dev.offset_ptr(r0 * vocab);
-            ops::matvec(out_w.kernel_type(), out_w.ptr(), st.xb.offset_ptr(r0 * n_embd), out,
-                n_embd, vocab, m, out_w.row_bytes, &st.stream)?;
-            if out_w.global_scale != 1.0 {
-                ops::scale(out, out_w.global_scale, m * vocab, &st.stream)?;
-            }
-        }
+        // All the rows in one product, through the kernel the batch size picks
+        // (each weight read once for them). The f32 matvec split a few rows into
+        // one pass each: a Q8_0 248k-row head read 4 times took ~6 of a 4-row
+        // step's ~35 ms on Qwen4-35B-A3B.
+        matvec(out_w, &st.xb, dev, n, &st.q8act, &st.stream)?;
         dev.copy_to_host(&mut host.as_mut_slice()[..need], &st.stream)?;
         st.stream.synchronize()?;
         Ok(&mut host.as_mut_slice()[..need])
@@ -3355,6 +3432,13 @@ impl Runtime {
                 mg.entries.len() - 1
             }
         };
+        // The graphs only copy the PLE rows from the pinned staging: hash and
+        // read them for these rows on every step (the previous replay that
+        // copied them out is done, as above).
+        if let Err(e) = self.ple_fill(ids) {
+            self.mixed_graphs = Some(mg);
+            return Err(e);
+        }
         let mut result = Ok(());
         for si in 0..self.states.len() {
             if si > 0 {
@@ -3366,7 +3450,7 @@ impl Runtime {
                 // Everything queue_shard touches lives in `self` or `mg`.
                 airun_cuda::Graph::begin_capture(&self.states[si].stream)?;
                 let queued = self.queue_shard(si, &mg.tokens.as_slice()[..n], &mg.positions.as_slice()[..n],
-                    true, true, false);
+                    true, false, false);
                 let ended = airun_cuda::Graph::end_capture(&self.states[si].stream);
                 match queued.and_then(|_| Ok(ended?)) {
                     Ok(g) => mg.entries[at].1[si] = Some(g),
@@ -4007,8 +4091,27 @@ impl Runtime {
         hc::rmsnorm_grouped(h.xn.as_mut_ptr(), st.x.as_ptr(), p.norm_query.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
         hc::ple_gate(ps.gated.as_mut_ptr(), ps.key.as_ptr(), h.xn.as_ptr(), ps.value.as_ptr(), n, nh, d, stream)?;
         hc::rmsnorm_grouped(h.gate.as_mut_ptr(), ps.gated.as_ptr(), p.norm_conv.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
-        hc::ple_conv(st.x.as_mut_ptr(), ps.gated.as_ptr(), h.gate.as_ptr(), ps.hist.as_mut_ptr(),
-            ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), n, nh * d, pc.conv_kernel, pc.ngram, stream)?;
+        match self.mixed.as_deref() {
+            // Rows of different slots: each convolves over its own slot's history.
+            Some(rows) => {
+                if self.mixed_t > 1 || self.mixed_head {
+                    return Err(CoreError::Other(
+                        "a batched verify cannot run the PLE layer; restart without --draft".into()));
+                }
+                let ch = nh * d;
+                for (b, &slot) in rows.iter().enumerate() {
+                    let hist = if slot == self.active_slot { ps.hist.as_mut_ptr() } else {
+                        self.slots[slot].ple_hist.as_ref()
+                            .ok_or_else(|| CoreError::Other(format!("slot {slot} has no PLE history")))?.as_mut_ptr()
+                    };
+                    hc::ple_conv(st.x.offset_ptr(b * ch), ps.gated.offset_ptr(b * ch), h.gate.offset_ptr(b * ch),
+                        hist, ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), 1, ch, pc.conv_kernel, pc.ngram,
+                        stream)?;
+                }
+            }
+            None => hc::ple_conv(st.x.as_mut_ptr(), ps.gated.as_ptr(), h.gate.as_ptr(), ps.hist.as_mut_ptr(),
+                ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), n, nh * d, pc.conv_kernel, pc.ngram, stream)?,
+        }
         Ok(())
     }
 
@@ -4021,12 +4124,21 @@ impl Runtime {
         let ps = st.hc.as_ref().and_then(|h| h.ple.as_ref())
             .ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
         let keep = pc.ngram - 1;
-        let mut seq: Vec<u32> = self.history[self.history.len().saturating_sub(keep)..].to_vec();
-        let prefix = seq.len();
-        seq.extend(token_ids.iter().map(|&t| t as u32));
         let mut rows = Vec::with_capacity(token_ids.len() * pc.n_heads());
-        for i in 0..token_ids.len() {
-            pc.rows(&seq[..prefix + i + 1], &mut rows);
+        // decode_rows: row b continues slot rows[b]'s history, not the active one's.
+        let owners: Vec<usize> = match self.mixed.as_deref() {
+            Some(slots) if !self.mixed_head => slots.to_vec(),
+            _ => vec![self.active_slot],
+        };
+        let per = token_ids.len() / owners.len();
+        for (b, &slot) in owners.iter().enumerate() {
+            let history = self.slot_history(slot);
+            let mut seq: Vec<u32> = history[history.len().saturating_sub(keep)..].to_vec();
+            let prefix = seq.len();
+            seq.extend(token_ids[b * per..(b + 1) * per].iter().map(|&t| t as u32));
+            for i in 0..per {
+                pc.rows(&seq[..prefix + i + 1], &mut rows);
+            }
         }
         let mut host = ps.emb_host.borrow_mut();
         let t = std::time::Instant::now();
@@ -4255,9 +4367,32 @@ impl Runtime {
             let (qw, kw) = (cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim);
             let window = std::env::var("AIRUN_ATTN_WINDOW").ok()
                 .and_then(|v| v.parse().ok()).unwrap_or(cfg.sliding_window);
+            // QSA (qwen4exp): each row's indexer keys go to its own slot's
+            // cache and select that row's cells, so the attention runs row by
+            // row from the cell list. The projections are batched here, while
+            // the activations quantized for q, k and v are still in q8act.
+            let indexer = match (&a.indexer, &st.qsa, &cfg.indexer) {
+                (Some(iw), Some(qs), Some(ix)) if rows.iter().any(|&s| matches!(self.slot_state(s, si, local),
+                    LayerState::Kv { qsa: Some(_), .. })) => Some((iw, qs, ix)),
+                _ => None,
+            };
+            if let Some((iw, qs, ix)) = indexer {
+                if t > 1 || self.mixed_head {
+                    return Err(CoreError::Other(
+                        "a batched verify cannot run sparse (QSA) attention; restart without --draft".into()));
+                }
+                let n = rows.len();
+                matvec_reuse(&iw.q, &st.xb, &qs.q, n, &st.q8act, stream)?;
+                matvec_reuse(&iw.k, &st.xb, &qs.k, n, &st.q8act, stream)?;
+                ops::rmsnorm(qs.q.as_mut_ptr(), qs.q.as_ptr(), iw.q_norm.as_ptr(), ix.dim, n * ix.heads,
+                    cfg.rms_eps, stream)?;
+                ops::rope(qs.q.as_mut_ptr(), st.positions.as_ptr(), n, ix.heads, ix.dim, cfg.rope_dim, cfg.rope,
+                    false, stream)?;
+            }
             // Every row's attention in one launch when the kernel takes the shape
             // (and the caches are in VRAM: one in RAM goes through the stage).
             let batched = self.rows_tab_at(si, local)
+                .filter(|_| indexer.is_none())
                 .filter(|_| t == 1 && !self.mixed_head)
                 .filter(|_| ops::attention_split_rows_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim))
                 .filter(|_| rows.iter().all(|&slot| !matches!(self.slot_state(slot, si, local),
@@ -4265,7 +4400,7 @@ impl Runtime {
                 .zip(st.rows_partial.as_ref());
             for (b, &slot) in rows.iter().enumerate() {
                 let state = if self.mixed_head { self.head_kv(slot)? } else { self.slot_state(slot, si, local) };
-                let LayerState::Kv { k: kc, v: vc, .. } = state else {
+                let LayerState::Kv { k: kc, v: vc, qsa: row_qsa } = state else {
                     return Err(CoreError::Other("an attention layer was given a recurrent state".into()));
                 };
                 let at = b * t;
@@ -4284,7 +4419,29 @@ impl Runtime {
                     cfg.kv_type, stream,
                 )?;
                 self.kv_stage_out(st, kc, vc, pos, t)?;
-                if let Some(partial) = split_verify(st, t, cfg, self.ctx, window) {
+                // This row's QSA cells (t == 1, checked above), as in qsa_select.
+                let list = match (indexer, row_qsa) {
+                    (Some((iw, qs, ix)), Some(qc)) => {
+                        let width = ix.width(qc.ratio);
+                        qsa::store(qc.ring.as_mut_ptr(), qs.k.offset_ptr(b * ix.dim), pos, 1, ix.dim, qc.ring_len,
+                            stream)?;
+                        qsa::pool(qc.pooled.as_mut_ptr(), qc.ring.as_ptr(), iw.k_norm.as_ptr(), pos, 1, ix.dim,
+                            qc.ratio, qc.ring_len, self.ctx / qc.ratio, cfg.rms_eps, cfg.rope_dim, cfg.rope, stream)?;
+                        qsa::score(qs.scores.as_mut_ptr(), qs.max_blocks, qs.q.as_ptr(), qc.pooled.as_ptr(),
+                            st.positions.as_ptr(), b, 1, ix.heads, ix.dim, qc.ratio, width, self.ctx / qc.ratio,
+                            stream)?;
+                        qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), b, 1, qc.ratio, width,
+                            qs.list.as_mut_ptr(), std::ptr::null_mut(), qs.words, stream)?;
+                        qs.list.as_ptr()
+                    }
+                    _ => std::ptr::null(),
+                };
+                if !list.is_null() {
+                    ops::attention_split_sel(st.attn.offset_ptr(at * qw), &st.attn_partial,
+                        st.q.offset_ptr(at * qw), kp, vp, pos,
+                        cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(),
+                        window, ops::attention_splits(self.ctx), cfg.kv_type, list, stream)?;
+                } else if let Some(partial) = split_verify(st, t, cfg, self.ctx, window) {
                     ops::attention_split_multi(st.attn.offset_ptr(at * qw), partial, st.q.offset_ptr(at * qw), kp, vp,
                         pos, cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(), window,
                         ops::attention_splits(self.ctx), cfg.kv_type, t, stream)?;

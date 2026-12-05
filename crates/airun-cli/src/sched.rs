@@ -24,11 +24,16 @@
 //! 27B NVFP4, 5070 Ti + 5060, --draft 3: 2 requests 59 -> 81 tok/s summed,
 //! 4 requests 106 -> 117.
 //!
-//! A model whose layers decode one sequence at a time (qwen4exp:
-//! hyper-connections, PLE, QSA; Runtime::batches_rows) still keeps a cache
-//! per slot, but its requests take turns instead: each runs alone for
-//! [`TURN_DECODE`] (or until a new request arrives), then the next; a long
-//! prompt is prefilled a part of about [`TURN_PREFILL`] per turn.
+//! A long prompt arriving while others decode is prefilled a part of about
+//! [`TURN_PREFILL`] at a time, between [`TURN_DECODE`] of batched steps.
+//! With AIRUN_NO_HC_ROWS=1 a qwen4exp model (Runtime::batches_rows) takes
+//! turns instead: each request runs alone for TURN_DECODE (or until a new one
+//! arrives), then the next, and a long prompt gets a part per turn.
+//!
+//! A request goes to the slot that holds most of its prompt, then into the
+//! free slot with the fewest KV caches in RAM (that slot's conversation moves
+//! the other way, cache and all); a running one moves up when such a slot
+//! frees (Runtime::swap_slots).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -79,7 +84,8 @@ struct Running {
     drafts: Vec<u32>,
 }
 
-/// How long a request generates per turn when the model cannot batch rows.
+/// How long a request generates per turn when the model does not batch rows,
+/// and how long batched steps run between a joining prompt's parts.
 /// Every other stream waits that long times the requests running: turns of
 /// 64 tokens held each of 4 streams ~3 s. Switching slots is cheap
 /// (Qwen4-35B-A3B, 4 streams: 4-token turns summed 62 tok/s, one stream 66).
@@ -106,6 +112,10 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
     let mut used = vec![0u64; slots];
     let mut last_step = Instant::now();
     let started = Instant::now();
+    // Requests whose long prompt is prefilled a part at a time between
+    // batched steps (batched models), and when the last part ran.
+    let mut joining: Vec<Running> = Vec::new();
+    let mut last_part = Instant::now();
     loop {
         // Take what has arrived; with nothing running, wait for a job.
         loop {
@@ -120,7 +130,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
                 }
             }
         }
-        if active.is_empty() && waiting.is_empty() {
+        if active.is_empty() && waiting.is_empty() && joining.is_empty() {
             match rx.recv() {
                 Ok(j) => waiting.push_back(j),
                 Err(_) => return,
@@ -136,7 +146,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
         // generates runs alone ahead of it, then that one resumes, instead of
         // both decoding in batched steps without drafts. 27B, an ~880-token
         // title prompt every 2.5 s during a 1500-token reply: 44.0 to 47.1 tok/s.
-        if active.len() == 1 && !solo_disabled() {
+        if active.len() == 1 && joining.is_empty() && !solo_disabled() {
             if let Some(i) = waiting.iter().position(is_short) {
                 let job = waiting.remove(i).expect("found above");
                 if job.cancel.load(Ordering::Relaxed) {
@@ -144,7 +154,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
                     continue;
                 }
                 let mut rt = runtime.blocking_lock();
-                let slot = pick_slot(&rt, &job.tokens, &active, &mut used);
+                let slot = place(&mut rt, &job.tokens, &slots_of(&active), &mut used);
                 let r = fresh(&rt, slot, job, 0, 0.0);
                 if let Some(r) = solo(&mut rt, r, &rx, &mut waiting, None) {
                     active.push(r);
@@ -154,44 +164,101 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
         }
 
         // Alone: run it as without --parallel until someone else arrives.
-        if active.len() + waiting.len() == 1 && !solo_disabled() {
+        if active.len() + waiting.len() == 1 && joining.is_empty() && !solo_disabled() {
             let r = match waiting.pop_front() {
                 Some(job) if job.cancel.load(Ordering::Relaxed) => {
                     let _ = job.events.send(Event::Done(Err("cancelled".into())));
                     continue;
                 }
                 Some(job) => {
-                    let rt = runtime.blocking_lock();
-                    let slot = pick_slot(&rt, &job.tokens, &active, &mut used);
+                    let mut rt = runtime.blocking_lock();
+                    let slot = place(&mut rt, &job.tokens, &slots_of(&active), &mut used);
                     fresh(&rt, slot, job, 0, 0.0)
                 }
                 None => active.pop().expect("one is running"),
             };
             let mut rt = runtime.blocking_lock();
+            let mut r = r;
+            if r.generated > 0 {
+                promote(&mut rt, std::slice::from_mut(&mut r), &[], &mut used);
+            }
             if let Some(r) = solo(&mut rt, r, &rx, &mut waiting, None) {
                 active.push(r);
             }
             continue;
         }
 
-        // Admit one waiting job per step, so a long prompt delays the others'
-        // tokens by one prefill at a time.
-        if active.len() < slots {
+        // Admit one waiting job per step. While others are decoding, a long
+        // prompt is prefilled a part of about TURN_PREFILL at a time between
+        // TURN_DECODE of batched steps (as the turns of take_turn do): whole,
+        // a 17k-token prompt held three Qwen4 streams for ~18 s.
+        if active.len() + joining.len() < slots {
             if let Some(job) = waiting.pop_front() {
                 if job.cancel.load(Ordering::Relaxed) {
                     let _ = job.events.send(Event::Done(Err("cancelled".into())));
                 } else {
                     let mut rt = runtime.blocking_lock();
-                    match admit(&mut rt, job, &active, &mut used) {
-                        Ok(Some(r)) => active.push(r),
-                        Ok(None) => {}
-                        Err((job, e)) => {
-                            let _ = job.events.send(Event::Done(Err(e)));
+                    let mut busy = slots_of(&active);
+                    busy.extend(slots_of(&joining));
+                    let slot = place(&mut rt, &job.tokens, &busy, &mut used);
+                    let r = fresh(&rt, slot, job, 0, 0.0);
+                    let r = if active.is_empty() {
+                        Some(r)
+                    } else {
+                        match prefill_part(&mut rt, r) {
+                            Some((r, true)) => {
+                                joining.push(r);
+                                last_part = Instant::now();
+                                None
+                            }
+                            Some((r, false)) => Some(r),
+                            None => None,
+                        }
+                    };
+                    if let Some(r) = r {
+                        match begin(&mut rt, r) {
+                            Ok(Some(r)) => active.push(r),
+                            Ok(None) => {}
+                            Err((job, e)) => {
+                                let _ = job.events.send(Event::Done(Err(e)));
+                            }
                         }
                     }
                 }
                 continue;
             }
+        }
+        // The next part of a joining prompt, after a turn of batched steps
+        // (right away, and to its end, when nobody else is decoding).
+        if !joining.is_empty() && (active.is_empty() || last_part.elapsed() >= TURN_DECODE) {
+            let r = joining.remove(0);
+            let mut rt = runtime.blocking_lock();
+            let r = if r.job.cancel.load(Ordering::Relaxed) {
+                finish(&rt, r, StopReason::Cancelled);
+                None
+            } else if active.is_empty() {
+                Some(r)
+            } else {
+                match prefill_part(&mut rt, r) {
+                    Some((r, true)) => {
+                        joining.push(r);
+                        None
+                    }
+                    Some((r, false)) => Some(r),
+                    None => None,
+                }
+            };
+            if let Some(r) = r {
+                match begin(&mut rt, r) {
+                    Ok(Some(r)) => active.push(r),
+                    Ok(None) => {}
+                    Err((job, e)) => {
+                        let _ = job.events.send(Event::Done(Err(e)));
+                    }
+                }
+            }
+            last_part = Instant::now();
+            continue;
         }
 
         if active.is_empty() {
@@ -201,6 +268,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
         // pass: each gets 1 + accepted tokens a step instead of 1.
         {
             let mut rt = runtime.blocking_lock();
+            promote(&mut rt, &mut active, &slots_of(&joining), &mut used);
             let k = rt.rows_draft(active.len());
             let room = active.iter().all(|r| rt.slot_history(r.slot).len() + 2 * (rt.draft() + 1) <= rt.ctx());
             if room && k > 0 {
@@ -460,8 +528,7 @@ fn slot_score(reuse: usize, held: usize, turn: usize, in_ram: usize, attn_layers
 /// The free slot a job goes to: the best [`slot_score`]; on a tie (often
 /// idle slots) the one with the fewest KV caches in RAM, then the least
 /// recently used.
-fn pick_slot(rt: &Runtime, tokens: &[u32], active: &[Running], used: &mut [u64]) -> usize {
-    let busy: Vec<usize> = active.iter().map(|r| r.slot).collect();
+fn pick_slot(rt: &Runtime, tokens: &[u32], busy: &[usize], used: &mut [u64]) -> usize {
     let free = (0..used.len()).filter(|s| !busy.contains(s));
     let cfg = &rt.model.config;
     let attn_layers = (0..cfg.n_run_layers())
@@ -523,7 +590,8 @@ fn take_turn(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, active: &mut Vec<Runn
             let _ = job.events.send(Event::Done(Err("cancelled".into())));
             continue;
         }
-        let slot = pick_slot(&rt, &job.tokens, active, used);
+        let busy = slots_of(active);
+        let slot = place(&mut rt, &job.tokens, &busy, used);
         let r = fresh(&rt, slot, job, 0, 0.0);
         active.push(r);
     }
@@ -709,21 +777,69 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
     None
 }
 
-/// Prefills a job into the best free slot and emits its first token.
-fn admit(rt: &mut Runtime, job: Job, active: &[Running], used: &mut [u64])
-    -> Result<Option<Running>, (Job, String)> {
-    let slot = pick_slot(rt, &job.tokens, active, used);
+/// Moves each running request whose slot keeps KV caches in RAM into a free
+/// slot with fewer of them (Runtime::swap_slots; the free slot's cached
+/// conversation goes the other way). A request lands in such a slot when the
+/// better ones are busy, and kept reading its cache over PCIe after they
+/// freed up: a 17k-token Qwen4 conversation went on at 13 tok/s, alone.
+/// `busy` are slots held by requests not in `running`.
+fn promote(rt: &mut Runtime, running: &mut [Running], busy: &[usize], used: &mut [u64]) {
+    for i in 0..running.len() {
+        let taken: Vec<usize> = running.iter().map(|r| r.slot).chain(busy.iter().copied()).collect();
+        running[i].slot = move_up(rt, running[i].slot, &taken, used);
+    }
+}
+
+/// Slot `from`'s conversation moved into the free slot (not in `taken`) with
+/// the fewest KV caches in RAM, if it has fewer than `from`; returns where it
+/// is now. The free slot's own conversation goes to `from`, cache and all.
+fn move_up(rt: &mut Runtime, from: usize, taken: &[usize], used: &mut [u64]) -> usize {
+    let in_ram = |rt: &Runtime, s: usize| rt.model.placement.kv_ram_layers_of_slot(s);
+    let mine = in_ram(rt, from);
+    if mine == 0 {
+        return from;
+    }
+    let Some(to) = (0..used.len()).filter(|&s| s != from && !taken.contains(&s) && in_ram(rt, s) < mine)
+        .min_by_key(|&s| (in_ram(rt, s), used[s])) else { return from };
+    if let Err(e) = rt.swap_slots(to, from) {
+        eprintln!("warning: could not move a conversation from slot {from} to slot {to} ({e}); it stays");
+        return from;
+    }
+    used.swap(to, from);
+    to
+}
+
+/// [`pick_slot`]'s choice, moved into a better free slot: the prompt keeps
+/// what that slot held for it, and a new chat no longer takes a slot with
+/// KV in RAM (one of 10 caches there: 62 -> 54 tok/s on Qwen4-35B-A3B) to
+/// spare another conversation's cache in slot 0 -- that cache moves instead.
+fn place(rt: &mut Runtime, tokens: &[u32], busy: &[usize], used: &mut [u64]) -> usize {
+    let slot = pick_slot(rt, tokens, busy, used);
+    move_up(rt, slot, busy, used)
+}
+
+/// The slots these requests hold.
+fn slots_of(running: &[Running]) -> Vec<usize> {
+    running.iter().map(|r| r.slot).collect()
+}
+
+/// Prefills the rest of a request's prompt into its slot (what prefill_part
+/// already put there is reused) and emits its first token.
+fn begin(rt: &mut Runtime, mut r: Running) -> Result<Option<Running>, (Job, String)> {
     let start = Instant::now();
-    let mut job = job;
-    rt.set_prefill_hook(job.progress.take());
-    let begun = rt.slot_begin(slot, &job.tokens);
+    rt.set_prefill_hook(r.job.progress.take());
+    let begun = rt.slot_begin(r.slot, &r.job.tokens);
     rt.set_prefill_hook(None);
     let (mut logits, cached) = match begun {
         Ok(v) => v,
-        Err(e) => return Err((job, e.to_string())),
+        Err(e) => return Err((r.job, e.to_string())),
     };
-    let prefill_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let mut r = fresh(rt, slot, job, cached, prefill_ms);
+    if r.prefilled == 0 {
+        r.cached = cached;
+    }
+    r.prefill_ms += start.elapsed().as_secs_f64() * 1000.0;
+    r.decode_start = Instant::now();
+    let slot = r.slot;
     let tok = r.job.sampler.sample(&mut logits, &r.history);
     let full = rt.slot_history(slot).len() >= rt.ctx();
     Ok(match emit(rt, &mut r, tok, full) {

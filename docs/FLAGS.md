@@ -401,7 +401,8 @@ llama-server's slots:
   drafts for 2, 3, 4... requests.
 - Each slot keeps its own turn snapshot (hybrids), so two alternating
   conversations each reuse their own history.
-- `qwen4exp` models do not accept N greater than 1.
+- `qwen4exp` models advance their requests together too, without drafts
+  (they have no MTP head).
 
 ### Prompt cache
 

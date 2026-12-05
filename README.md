@@ -29,7 +29,7 @@ inspect model.gguf` shows it):
 |---|---|---|
 | **`qwen35`** | **Dense Qwen3.5 and Qwen3.8** (e.g. Qwen3.8-27B) | **Main focus.** Everything works: MTP, vision, `--parallel`, NVFP4 |
 | **`qwen35moe`** | **Qwen3.5 and Qwen3.8 MoE** (e.g. Qwen3.8-35B-A3B) | Complete. MTP exists but is off by default (it is slower on MoE) |
-| `qwen4exp` | Qwen4 Flash-Next and Qwen4-35B-A3B | Complete, except MTP (`--draft` is ignored); `--parallel` requests take turns instead of advancing together |
+| `qwen4exp` | Qwen4 Flash-Next and Qwen4-35B-A3B | Complete, except MTP (`--draft` is ignored) |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | Same block as `qwen35` |
 | `qwen3` | Dense Qwen3 (0.6B to 32B) | Complete (these models have no MTP or vision) |
 | `qwen2`, `llama` | Models with the same block layout | Work, but lightly tested |

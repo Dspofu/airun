@@ -30,7 +30,7 @@ airun is built for the **Qwen family**. Architectures (`general.architecture`):
 |---|---|---|
 | `qwen35` | Dense hybrid Qwen3.5 / Qwen3.8 (e.g. 27B) | main focus: MTP, vision, `--parallel`, NVFP4 |
 | `qwen35moe` | Qwen3.5 / Qwen3.8 MoE (e.g. 35B-A3B) | complete |
-| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete; `--parallel` slots take turns (no batched rows), no MTP head (`--draft` is ignored with a note) |
+| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete; `--parallel` batches rows, no MTP head (`--draft` is ignored with a note) |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | same hybrid block |
 | `qwen3` | Dense Qwen3 | complete |
 | `qwen2`, `llama` | same block layout | works, lightly tested |
@@ -466,7 +466,8 @@ Every one of these has already produced a wrong conclusion here.
   2 MiB, so a layer's matrices are one allocation (`LayerArena`, MoE expert
   stacks apart) and the plan rounds each slot's K, V and QSA cache
   (`config::vram_alloc_bytes`).
-- `AIRUN_SHOW_PLAN=1` prints the plan from any command.
+- `AIRUN_SHOW_PLAN=1` prints the plan from any command, and after the load
+  how much VRAM each GPU actually gave against the plan.
 
 ### Weights in RAM
 
@@ -575,8 +576,13 @@ Every one of these has already produced a wrong conclusion here.
 - **Adaptive residency:** `rebalance_experts` every 8 steps (also after every
   MTP verify), swaps batched (`SwapBatch`; it counts the shared stage area in
   **bytes**, because expert sizes differ by layer — counting in experts wrote
-  garbage). A GPU with a host link below 8 GB/s gets only whole layers with
-  every expert in VRAM. A routing profile (`expert_profile.rs`) seeds residency at load.
+  garbage). A GPU with a host link below 8 GB/s and under half the best
+  GPU's (`slow_links`) gets only whole layers with every expert in VRAM.
+  With only the absolute threshold, a 5060 Ti on PCIe 3.0 x8 (~6.5 GB/s)
+  beside a 3060 on x1 (~0.8) made neither slow, and the 3060's layers read
+  their missing experts at 0.8 GB/s every prompt pass (Qwen4-35B-A3B
+  `--parallel 4 -c 248144`: a 17k-token prompt 965 -> 1633 tok/s, 4 streams
+  ~113 -> ~133 tok/s). A routing profile (`expert_profile.rs`) seeds residency at load.
 - **KV lent to experts** (`kv_loan.rs`): KV rows a short conversation has not
   reached hold copies of hot experts, given back before any KV write reaches
   them (`kv_loan_guard`). Off with `--parallel` > 1, KV in RAM, QSA, or
@@ -674,20 +680,37 @@ Every one of these has already produced a wrong conclusion here.
   stateful kernels per row via a pointer table), captured as graphs
   (`MixedGraphs`). A lone request runs the normal path ("solo",
   `AIRUN_NO_PARALLEL_SOLO=1`), so `--parallel` costs nothing alone. MTP works
-  in the batched steps (`spec_step`, head per slot). Models with QSA,
-  hyper-connections or PLE (qwen4exp) keep per-slot QSA keys and PLE history
-  (`SlotStore::ple_hist`, swapped by `switch_slot`) but cannot batch rows
-  (`Runtime::batches_rows`): their slots take turns of `TURN_DECODE` (200 ms)
-  solo (`take_turn`), and a long prompt joining running streams is
-  prefilled in parts of ~`TURN_PREFILL` (500 ms, sized from the last part's
-  speed; `prefill_part`), so no stream stops for a whole prefill; greedy text
-  identical to one at a time with every expert in VRAM. Overlapping requests'
+  in the batched steps (`spec_step`, head per slot). On qwen4exp each row
+  keeps its slot's QSA keys and PLE history: the row's indexer keys go to its
+  slot's QSA cache and select its cells (attention then runs row by row from
+  that list), the PLE convolution runs per row on the slot's history
+  (`SlotStore::ple_hist`), and `ple_fill` hashes each row's n-grams from its
+  slot's tokens (refilled before every graph replay). Qwen4-35B-A3B, 4
+  streams: 62 -> ~133 tok/s summed (with the slow-link plan below). A batched
+  verify cannot run QSA or PLE; qwen4exp has no MTP head anyway.
+  `AIRUN_NO_HC_ROWS=1` goes back to turns of `TURN_DECODE` (200 ms) solo
+  (`take_turn`). Several rows compute their activations in int8 where one row
+  stays f32, so a row's logits differ from one at a time (up to ~6 on Qwen4,
+  a few greedy tokens); with `AIRUN_MATVEC_F32=1 AIRUN_MOE_F32=1` they match
+  to 1e-3 (`crates/airun-core/tests/rows.rs`, ignored,
+  `AIRUN_TEST_ROWS_GGUF`, `--test-threads=1`). The rows' logits are one
+  product: the f32 matvec ran the 248k-row head once per row (~6 of a
+  ~35 ms 4-row step). A long prompt joining running streams is prefilled in
+  parts of ~`TURN_PREFILL` (500 ms, sized from the last part's speed;
+  `prefill_part`) between `TURN_DECODE` of batched steps (or turns), so no
+  stream stops for a whole prefill (17k tokens joining three Qwen4 streams:
+  max gap 0.6-0.9 s). Overlapping requests'
   greedy text may differ from one at a time (sum order). Every slot gets the
   whole `-c` (llama-server divides it); `pick_slot` scores each free slot
   (`slot_score`): reused prefix, less a KV-in-RAM penalty that grows with
   the share of its caches in RAM and the prompt length (`RAM_SLOT_PENALTY`
   tokens at 16k+ with all in RAM), less the other conversation's tokens it
-  would evict. A batched step
+  would evict. The pick then moves into the free slot with the fewest
+  caches in RAM (`place`, `Runtime::swap_slots`: layers placed alike swap
+  buffers, the others swap their filled cells through the KV stage), and a
+  running request moves up the same way when a better slot frees
+  (`promote`): a 17k-token Qwen4 conversation left in a slot with 10 caches
+  in RAM decoded at 13 tok/s alone, 53 once moved. A batched step
   with any row's cache in RAM runs the attention row by row.
 - **Turn cache on hybrids** (`TurnSnapshot`): the template rewrites the last
   answer's `<think>`, so the prefill snapshots the recurrent state at the

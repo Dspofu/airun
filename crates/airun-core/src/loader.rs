@@ -740,6 +740,18 @@ pub fn load(
             }
             Err(e) => return Err(e),
         };
+        // AIRUN_SHOW_PLAN=1 also says how far the plan was from what the
+        // runtime allocated (VRAM taken since the GPUs were listed).
+        if std::env::var("AIRUN_SHOW_PLAN").is_ok_and(|v| v.trim() == "1") {
+            for s in &runtime.model.placement.shards {
+                let (Some(d), Ok((free, _))) = (devices.iter().find(|d| d.ordinal == s.device),
+                    device::mem_info(s.device)) else { continue };
+                let taken = d.free_mem.saturating_sub(free) as f64 / (1u64 << 20) as f64;
+                let planned = (s.total_bytes() + expert_stage) as f64 / (1u64 << 20) as f64;
+                eprintln!("  GPU {}: planned {planned:.0} MiB, allocated {taken:.0} MiB ({:+.0} MiB)", s.device,
+                    taken - planned);
+            }
+        }
         // Streamed experts: the ones earlier runs routed most, read now
         // instead of one miss at a time under the first request. A failure
         // here only leaves them to be read as they are routed.
@@ -1303,7 +1315,8 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
     }
 
     let mut slow: Vec<bool> = if used.len() > 1 {
-        used.iter().map(|d| measure_h2d_gbps(d.ordinal).is_some_and(|g| g < SLOW_LINK_GBPS)).collect()
+        let gbps: Vec<Option<f64>> = used.iter().map(|d| measure_h2d_gbps(d.ordinal)).collect();
+        slow_links(&gbps)
     } else {
         vec![false]
     };
@@ -1411,6 +1424,16 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
         note,
         kv_ram: kv_moved,
     })
+}
+
+/// Which GPUs, with these host-to-device bandwidths, count as having a slow
+/// link: below [`SLOW_LINK_GBPS`] and under half the best link. Every card
+/// below the threshold used to make none slow: a 5060 Ti on PCIe 3.0 x8
+/// (~6.5 GB/s) next to a 3060 on x1 (~0.8) spread the missing experts over
+/// both, and the 3060's layers read theirs at 0.8 GB/s every prompt pass.
+fn slow_links(gbps: &[Option<f64>]) -> Vec<bool> {
+    let best = gbps.iter().flatten().copied().fold(0.0f64, f64::max);
+    gbps.iter().map(|g| g.is_some_and(|g| g < SLOW_LINK_GBPS && 2.0 * g < best)).collect()
 }
 
 /// Pinned host-to-device bandwidth of `ordinal`, from a few 64 MiB copies.
@@ -1593,5 +1616,19 @@ mod tests {
 
         let no_sys = apply_chat_template(None, "Hi", None);
         assert!(no_sys.starts_with("<|im_start|>user\n"));
+    }
+}
+
+#[cfg(test)]
+mod slow_link_tests {
+    use super::slow_links;
+
+    #[test]
+    fn a_much_slower_link_is_slow_even_when_the_best_is_under_the_threshold() {
+        assert_eq!(slow_links(&[Some(6.5), Some(0.8)]), vec![false, true]);
+        assert_eq!(slow_links(&[Some(25.0), Some(1.6)]), vec![false, true]);
+        assert_eq!(slow_links(&[Some(25.0), Some(24.0)]), vec![false, false]);
+        assert_eq!(slow_links(&[Some(6.5), Some(6.0)]), vec![false, false]);
+        assert_eq!(slow_links(&[Some(6.5), None]), vec![false, false]);
     }
 }
