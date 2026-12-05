@@ -19,10 +19,10 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | NVFP4 files with per-tensor `.scale` sidecars on MoE expert stacks (qwen4-35b-a3b-nvfp4) were refused; gate/up scales now go into the expert kernels before the SwiGLU, down's into the routing weights
+[X] - commit `f0fc542` | `Dspofu` - `Claude` | NVFP4 files with per-tensor `.scale` sidecars on MoE expert stacks (qwen4-35b-a3b-nvfp4) were refused; gate/up scales now go into the expert kernels before the SwiGLU, down's into the routing weights
   - The same file wrote noise once loaded: fused tensors split by the reader (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) lost their `.scale`. Selftest case with non-unit gate/up scales on the f32, int8 and grouped kernels.
 
-[X] - commit `pending` | `Dspofu` - `Claude` | NVFP4 Qwen4 prefill of 512+ tokens hit an illegal address: the FP4 activation buffer was sized without the hyper-connection width (4 x n_embd)
+[X] - commit `f0fc542` | `Dspofu` - `Claude` | NVFP4 Qwen4 prefill of 512+ tokens hit an illegal address: the FP4 activation buffer was sized without the hyper-connection width (4 x n_embd)
 
 [X] - commit `a278cc5` | `Dspofu` - `Claude` | `serve --parallel` on Qwen4 (qwen4exp) now advances the requests together in one pass: QSA keys, PLE history and n-gram hashes stay per slot (4 streams 62 -> ~113 tok/s summed; the rows' logits were the 248k-row head read once per row, now one product)
   - The f32 and batched rows match to 1e-3 with exact kernels (tests/rows.rs); a long prompt joining batched streams is prefilled in ~500 ms parts (any model).
