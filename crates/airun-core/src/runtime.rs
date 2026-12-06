@@ -609,6 +609,38 @@ struct DeviceState {
     stash: Vec<Option<DeltaStash>>,
 }
 
+/// A layer-by-layer prompt pass's VRAM copies of host-side experts, on one
+/// device (see [`Runtime::step_layered`]). Each batch of a prompt read every
+/// host-side expert it routed to across PCIe, nearly all of a layer's for a
+/// batch of hundreds of tokens: on Qwen4-35B-A3B with 96 of 256 experts a
+/// layer in RAM, a 5060 Ti on PCIe 3.0 x8 spent 70% of a 4096-token prompt
+/// on those reads. Layer by layer, a layer's host-side experts are copied
+/// once into an area for all the span's batches, and its tables point there
+/// meanwhile. With two areas the next such layer's copies run on their own
+/// stream while this one computes.
+struct SpanExperts {
+    copy: Stream,
+    areas: Vec<SpanArea>,
+    /// Experts an area holds ...
+    cap: usize,
+    /// ... in three parts (gate, up, down) of `cap` times these bytes.
+    sub: [usize; 3],
+}
+
+struct SpanArea {
+    buf: DeviceBuffer<u8>,
+    /// Recorded on the copy stream once the area's copies have landed ...
+    ready: airun_cuda::Event,
+    /// ... and on the device's stream once its layer's batches are done.
+    free: airun_cuda::Event,
+    /// The layer whose experts the area holds (or is being filled with) ...
+    layer: Option<usize>,
+    /// ... the one whose tables point into it now ...
+    applied: Option<usize>,
+    /// ... and per gate, up and down the (expert, address) of each copy.
+    over: [Vec<(usize, u64)>; 3],
+}
+
 /// The captured decode step and the pinned staging its replays read.
 struct DecodeGraph {
     /// Per shard, the pieces of its step (see [`Runtime::decode_pieces`]) in
@@ -1181,11 +1213,14 @@ impl Runtime {
                         sc
                     }),
                     staging: if mapped_layers > 0 { Some(DeviceBuffer::new(dev, mapped_stride)?) } else { None },
+                    // The per-id indices and the list also serve a CPU
+                    // expert request, of up to moe_cpu::SLOTS routed ids.
                     stage: if mapped_layers > 0 {
+                        let ids = STAGE_CAP.max(crate::moe_cpu::SLOTS);
                         Some(([DeviceBuffer::new(dev, STAGE_CAP * mapped_stride)?,
                                DeviceBuffer::new(dev, STAGE_CAP * mapped_stride)?,
                                DeviceBuffer::new(dev, STAGE_CAP * mapped_stride)?],
-                              DeviceBuffer::new(dev, STAGE_CAP)?, DeviceBuffer::new(dev, STAGE_CAP)?,
+                              DeviceBuffer::new(dev, ids)?, DeviceBuffer::new(dev, ids)?,
                               DeviceBuffer::new(dev, 1)?))
                     } else {
                         None
@@ -1234,7 +1269,8 @@ impl Runtime {
                         FfnWeights::Moe { gate_exps, .. } if gate_exps.host_experts.is_some() =>
                             Some(gate_exps.cache_capacity() / moe.n_experts_used), _ => None,
                     }).min().unwrap_or(1).max(1),
-                    cpu: if mapped_layers > 0 && crate::moe_cpu::enabled() {
+                    // The mailbox kernels move rows as 16-byte units.
+                    cpu: if mapped_layers > 0 && crate::moe_cpu::enabled() && cfg.n_embd % 4 == 0 {
                         let mut refs: Vec<Option<crate::moe_cpu::LayerRef>> = vec![None; model.layers.len()];
                         for &l in &shard.layers {
                             refs[l] = cpu_expert_layer(&model.layers[l], moe.n_experts_used);
@@ -2171,13 +2207,7 @@ impl Runtime {
         if let Some(sp) = self.spec.as_mut() {
             sp.synced = false;
         }
-        if tokens.len() == 1 {
-            for st in &self.states {
-                if let Some(cx) = st.moe.as_ref().and_then(|m| m.cpu.as_ref()) {
-                    cx.kick();
-                }
-            }
-        }
+        self.kick_cpu_experts(tokens.len());
 
         // Decode goes through a captured CUDA graph where possible: a step is
         // hundreds of tiny launches, and issuing them one by one measured
@@ -2200,10 +2230,25 @@ impl Runtime {
         Ok(())
     }
 
+    /// Wakes the CPU expert threads (moe_cpu.rs) for a pass of `n` tokens
+    /// about to be queued, if they take it, so the first layer's request finds
+    /// them spinning.
+    pub(crate) fn kick_cpu_experts(&self, n: usize) {
+        let k = self.model.config.moe.as_ref().map_or(0, |m| m.n_experts_used);
+        if n >= GROUPED_MIN || !crate::moe_cpu::CpuExperts::takes(n, k) {
+            return;
+        }
+        for st in &self.states {
+            if let Some(cx) = st.moe.as_ref().and_then(|m| m.cpu.as_ref()) {
+                cx.kick();
+            }
+        }
+    }
+
     /// Prompt tokens one layer-by-layer pass takes at most (see
     /// [`Self::step_layered`]): AIRUN_LAYERED_TOKENS, default 8192. Its saved
     /// rows cost 8 bytes per token and model width on each GPU (27B: 168 MiB
-    /// for 4096 tokens).
+    /// for 4096 tokens), 4 per stream on a hyper-connection model.
     fn layered_span(&self) -> usize {
         static SPAN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let span = *SPAN.get_or_init(|| std::env::var("AIRUN_LAYERED_TOKENS").ok()
@@ -2216,13 +2261,14 @@ impl Runtime {
     /// [`Self::step_layered`] before the loop resumes batch by batch: the
     /// whole batches before the last one (whose logits the caller reads) or
     /// before the snapshot point. 0 when that is fewer than two batches, or
-    /// no layer is read from disk or (on one GPU) staged from RAM.
+    /// no layer is read from disk, (on one GPU) staged from RAM or has
+    /// experts in host memory with the VRAM free to copy them; with only
+    /// such experts, fewer than three batches.
     pub(crate) fn layered_take(&self, prompt: &[u32], done: usize, snap_at: Option<usize>) -> usize {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var("AIRUN_NO_LAYERED").is_ok_and(|v| v.trim() != "0")) {
             return 0;
         }
-        let cfg = &self.model.config;
         // With layers on disk, or in pinned RAM on one GPU: the staging VRAM
         // keeps the last layer copied (shard_layers), so a layer runs for
         // every batch of the span on one copy (27B Q4_K_M, 6 RAM layers on a
@@ -2232,7 +2278,15 @@ impl Runtime {
         // with RAM layers there it stays off.
         let ram = crate::cpu::in_use() && self.states.len() == 1
             && self.model.layers.iter().any(|l| !l.ram_copies.is_empty());
-        if cfg.hc.is_some() || cfg.ple.is_some() || self.embeds_ready || (self.model.disk.is_none() && !ram) {
+        // Host-side experts: a batch of a prompt reads nearly all of a layer's
+        // across PCIe, so layer by layer they are copied once for the span
+        // instead (SpanExperts). That pays a copy of each layer's and, on a
+        // split, the GPUs' overlap on batches: from three batches on.
+        // Qwen4-35B-A3B Q4_K_M with 96 of 256 experts a layer in RAM, 5060 Ti
+        // (PCIe 3.0 x8) + 3060, prompts of 3.7k-17k tokens: ~780-870 ->
+        // ~1340-1620 tok/s.
+        let only_experts = self.model.disk.is_none() && !ram;
+        if self.embeds_ready || (only_experts && !self.span_experts_fit()) {
             return 0;
         }
         let mb = self.max_batch;
@@ -2243,7 +2297,7 @@ impl Runtime {
             None => 0,
         };
         let take = if take > self.layered_span() { self.layered_span() } else { take };
-        if take <= mb || prompt[done..done + take].iter().any(|&t| is_image_token(t))
+        if take <= mb || (only_experts && take < 3 * mb) || prompt[done..done + take].iter().any(|&t| is_image_token(t))
             || self.n_past + take > self.ctx {
             return 0;
         }
@@ -2253,11 +2307,13 @@ impl Runtime {
     /// The same as [`Self::step`] over `tokens` in batches of `max_batch`,
     /// one after another, but run one layer at a time across the batches
     /// wherever a layer's weights are staged from RAM or read from disk
-    /// (--alloc, --disk-offload): each such layer is copied or read once for
-    /// the whole span, not once per batch. Layers in VRAM still run as a
-    /// block per batch. Between runs each batch's residual and the fused norm
-    /// the last layer left (x and xb) wait in a buffer, and every layer sees
-    /// the inputs, caches, recurrent states and positions the batch-by-batch
+    /// (--alloc, --disk-offload), or some of its experts live in host memory:
+    /// each such layer is copied or read once for the whole span, not once
+    /// per batch (the experts into [`SpanExperts`] areas). Layers in VRAM
+    /// still run as a block per batch. Between runs each batch's residual and
+    /// the fused norm the last layer left (x and xb; a hyper-connection model
+    /// only its streams, x) wait in a buffer, and every layer sees the
+    /// inputs, caches, recurrent states and positions the batch-by-batch
     /// order gives it, so the result is the same. `after` runs for each
     /// batch, in order, right after its output norm and logits on the output
     /// device, with the batch and its first position.
@@ -2272,16 +2328,31 @@ impl Runtime {
         let mb = self.max_batch;
         let chunks: Vec<(usize, usize)> = (0..tokens.len()).step_by(mb)
             .map(|o| (o, (tokens.len() - o).min(mb))).collect();
-        let width = cfg.n_embd;
+        // A hyper-connection model hands its streams from layer to layer and
+        // each mix computes its own norm: only x is saved, at its width.
+        let hc = cfg.hc.is_some();
+        let width = cfg.hc.map_or(1, |h| h.count) * cfg.n_embd;
         let row = width * std::mem::size_of::<f32>();
         let n_shards = self.states.len();
-        // Each shard's saved (x, xb) rows, for the shards that need them.
-        let mut saved: Vec<Option<(DeviceBuffer<f32>, DeviceBuffer<f32>)>> = Vec::new();
+        let ple_layer = cfg.ple.as_ref().map(|p| p.layer);
+        // Each shard's saved x (and xb) rows, for the shards that need them,
+        // and its copies of host-side experts.
+        let mut saved: Vec<Option<(DeviceBuffer<f32>, Option<DeviceBuffer<f32>>)>> = Vec::new();
+        let mut span: Vec<Option<SpanExperts>> = Vec::new();
         let result = (|| -> Result<()> {
             for si in 0..n_shards {
+                let dev = self.states[si].device;
+                device::set_device(dev)?;
+                let len = tokens.len() * width;
+                let saved_bytes = if hc { 1 } else { 2 } * len * std::mem::size_of::<f32>();
+                let (sx, saved_vram) = self.span_setup(si, saved_bytes)?;
+                span.push(sx);
                 // Runs of layers: the VRAM ones together, each staged one alone.
                 let n_local = self.states[si].layers.len();
-                let staged = |rt: &Self, j: usize| !rt.model.layers[rt.states[si].layers[j]].ram_copies.is_empty();
+                let staged = |rt: &Self, j: usize| {
+                    let l = rt.states[si].layers[j];
+                    !rt.model.layers[l].ram_copies.is_empty() || (span[si].is_some() && rt.host_experts_of(l).is_some())
+                };
                 let mut segs: Vec<std::ops::Range<usize>> = Vec::new();
                 let mut i = 0;
                 while i < n_local {
@@ -2298,28 +2369,46 @@ impl Runtime {
                     segs.push(0..0);
                 }
                 let last_shard = si + 1 == n_shards;
-                let dev = self.states[si].device;
-                device::set_device(dev)?;
                 saved.push(if segs.len() > 1 || !last_shard {
-                    let len = tokens.len() * width;
                     // VRAM first; a full card (layers in RAM fill it on purpose) holds
                     // them in pinned RAM. A failed cudaMalloc leaves its error for the
                     // next launch check to report, so it is cleared here.
-                    // Kept clear of the last VRAM: later buffers of this pass (the
-                    // chunk's workspaces, a snapshot) still need some.
-                    let room = airun_cuda::device::mem_info(dev).map_or(0, |(free, _)| free);
-                    let fits = room >= (2 * len * std::mem::size_of::<f32>()) as u64 + (256 << 20);
-                    let alloc = || if !fits { DeviceBuffer::<f32>::in_ram(dev, len) } else { DeviceBuffer::<f32>::new(dev, len).or_else(|_| {
-                        // SAFETY: only reads and resets the runtime's last-error slot.
-                        unsafe { airun_cuda::ffi::airun_clear_error() };
-                        DeviceBuffer::<f32>::in_ram(dev, len)
-                    }) };
-                    Some((alloc()?, alloc()?))
+                    let alloc = || if !saved_vram { DeviceBuffer::<f32>::in_ram(dev, len) } else {
+                        DeviceBuffer::<f32>::new(dev, len).or_else(|_| {
+                            // SAFETY: only reads and resets the runtime's last-error slot.
+                            unsafe { airun_cuda::ffi::airun_clear_error() };
+                            DeviceBuffer::<f32>::in_ram(dev, len)
+                        })
+                    };
+                    Some((alloc()?, if hc { None } else { Some(alloc()?) }))
                 } else {
                     None
                 });
+                // The runs whose layer's host-side experts go into an area, in order.
+                let with_experts: Vec<usize> = (0..segs.len()).filter(|&k| span[si].is_some() && segs[k].len() == 1
+                    && self.host_experts_of(self.states[si].layers[segs[k].start]).is_some()).collect();
+                let mut nth = 0;
                 for (k, seg) in segs.iter().enumerate() {
                     let last_seg = k + 1 == segs.len();
+                    let area = match span[si].as_mut() {
+                        Some(sx) if with_experts.get(nth) == Some(&k) => {
+                            let a = nth % sx.areas.len();
+                            let layer = self.states[si].layers[seg.start];
+                            if sx.areas[a].layer != Some(layer) {
+                                self.span_fill(sx, a, si, layer)?;
+                            }
+                            // The next one's copies, into the other area, while this one runs.
+                            if let (true, Some(&k2)) = (sx.areas.len() > 1, with_experts.get(nth + 1)) {
+                                let (a2, l2) = ((nth + 1) % sx.areas.len(), self.states[si].layers[segs[k2].start]);
+                                self.span_fill(sx, a2, si, l2)?;
+                            }
+                            self.span_apply(sx, a, si, layer)?;
+                            nth += 1;
+                            Some((a, layer))
+                        }
+                        _ => None,
+                    };
+                    let has_ple = ple_layer.is_some_and(|p| seg.clone().any(|j| self.states[si].layers[j] == p));
                     for &(off, n) in &chunks {
                         let pos0 = start + off;
                         // The attention reads how many keys there are from it.
@@ -2327,7 +2416,8 @@ impl Runtime {
                         let ids: Vec<i32> = tokens[off..off + n].iter().map(|&t| t as i32).collect();
                         let pos: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
                         if k == 0 && si == 0 {
-                            self.shard_input(0, &ids, &pos, true, true, true, true, &cfg)?;
+                            // The PLE rows are filled with the PLE layer's run, below.
+                            self.shard_input(0, &ids, &pos, true, false, false, false, &cfg)?;
                         } else {
                             device::set_device(dev)?;
                             crate::cpu::set_pass(n);
@@ -2346,19 +2436,39 @@ impl Runtime {
                             } else {
                                 let (sx, sxb) = saved[si].as_ref().expect("allocated for several runs");
                                 airun_cuda::copy_d2d(st.x.as_mut_ptr(), sx.offset_ptr(off * width), n * row, &st.stream)?;
-                                airun_cuda::copy_d2d(st.xb.as_mut_ptr(), sxb.offset_ptr(off * width), n * row, &st.stream)?;
+                                if let Some(sxb) = sxb {
+                                    airun_cuda::copy_d2d(st.xb.as_mut_ptr(), sxb.offset_ptr(off * width), n * row,
+                                        &st.stream)?;
+                                }
                             }
+                        }
+                        if has_ple {
+                            // The previous batch's upload must have read the pinned rows.
+                            if let Some(ps) = self.states[si].hc.as_ref().and_then(|h| h.ple.as_ref()) {
+                                ps.uploaded.synchronize()?;
+                            }
+                            self.ple_fill_after(&tokens[..off], &ids)?;
+                            self.ple_upload(si, n, true)?;
                         }
                         self.shard_layers(si, seg.clone(), n, &cfg)?;
                         if last_seg && last_shard {
                             self.shard_output(n, &cfg)?;
+                            // As after a step: the MTP head's attention counts its keys
+                            // from it, and its kernels split by that count.
+                            self.n_past = pos0 + n;
                             after(self, &tokens[off..off + n], pos0)?;
                         } else {
                             let st = &self.states[si];
                             let (sx, sxb) = saved[si].as_ref().expect("allocated when not the end");
                             airun_cuda::copy_d2d(sx.offset_ptr(off * width), st.x.as_ptr(), n * row, &st.stream)?;
-                            airun_cuda::copy_d2d(sxb.offset_ptr(off * width), st.xb.as_ptr(), n * row, &st.stream)?;
+                            if let Some(sxb) = sxb {
+                                airun_cuda::copy_d2d(sxb.offset_ptr(off * width), st.xb.as_ptr(), n * row, &st.stream)?;
+                            }
                         }
+                    }
+                    if let (Some(sx), Some((a, layer))) = (span[si].as_mut(), area) {
+                        device::set_device(dev)?;
+                        self.span_release(sx, a, si, layer)?;
                     }
                 }
                 // The next shard reads the rows saved on this one's stream.
@@ -2367,16 +2477,192 @@ impl Runtime {
             }
             Ok(())
         })();
-        // The saved rows are freed below; nothing may still read them.
-        for st in &self.states {
+        // The saved rows and expert areas are freed below; nothing may still
+        // read them, and no table may still point into an area.
+        if result.is_err() {
+            for (si, sx) in span.iter_mut().enumerate() {
+                if let Some(sx) = sx {
+                    let _ = device::set_device(self.states[si].device);
+                    for a in 0..sx.areas.len() {
+                        if let Some(layer) = sx.areas[a].applied {
+                            let _ = self.span_release(sx, a, si, layer);
+                        }
+                    }
+                }
+            }
+        }
+        for (si, st) in self.states.iter().enumerate() {
             device::set_device(st.device)?;
             st.stream.synchronize()?;
+            if let Some(Some(sx)) = span.get(si) {
+                sx.copy.synchronize()?;
+            }
         }
+        drop(span);
         drop(saved);
         self.n_past = start + tokens.len();
         result?;
         self.history.extend_from_slice(tokens);
         self.rebalance_experts()
+    }
+
+    /// Layer `layer`'s expert tensors and how many of its experts live in
+    /// host memory, if any do.
+    fn host_experts_of(&self, layer: usize) -> Option<([&GpuTensor; 3], usize)> {
+        let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn else { return None };
+        let (Some(gm), true) = (&gate_exps.mapped, up_exps.mapped.is_some() && down_exps.mapped.is_some()) else {
+            return None;
+        };
+        let n = gm.place.borrow().iter().filter(|p| p.is_err()).count();
+        (n > 0).then_some(([gate_exps, up_exps, down_exps], n))
+    }
+
+    /// For shard `si`: the most experts one of its layers keeps in host
+    /// memory and, per gate, up and down, the widest such expert (256-byte
+    /// aligned). None without host-side experts, or with AIRUN_NO_SPAN_EXPERTS=1.
+    fn span_need(&self, si: usize) -> Option<(usize, [usize; 3])> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("AIRUN_NO_SPAN_EXPERTS").is_ok_and(|v| v.trim() != "0")) {
+            return None;
+        }
+        let (mut most, mut sub) = (0usize, [0usize; 3]);
+        for &l in &self.states[si].layers {
+            if let Some((tensors, n)) = self.host_experts_of(l) {
+                most = most.max(n);
+                for (ti, t) in tensors.iter().enumerate() {
+                    sub[ti] = sub[ti].max(t.expert_stride.next_multiple_of(256));
+                }
+            }
+        }
+        (most > 0).then_some((most, sub))
+    }
+
+    /// VRAM a layer-by-layer pass leaves free on a device: what a pass and a
+    /// snapshot may still allocate.
+    const SPAN_SPARE: usize = 256 << 20;
+
+    /// Whether some shard has host-side experts and the free VRAM for an
+    /// area of at least half a layer's of them (see [`Self::span_setup`]).
+    fn span_experts_fit(&self) -> bool {
+        (0..self.states.len()).any(|si| self.span_need(si).is_some_and(|(most, sub)| {
+            let free = airun_cuda::device::mem_info(self.states[si].device).map_or(0, |(f, _)| f as usize);
+            free.saturating_sub(Self::SPAN_SPARE) >= most.div_ceil(2) * sub.iter().sum::<usize>()
+        }))
+    }
+
+    /// The expert areas of shard `si` for a layer-by-layer pass that saves
+    /// `saved_bytes` of rows there, and whether those rows go in VRAM. The
+    /// free VRAM goes to one area for a layer's host-side experts (at least
+    /// half of them, else none), then to the saved rows, then to a second
+    /// area, so the copies of the next layer's run while one computes.
+    fn span_setup(&self, si: usize, saved_bytes: usize) -> Result<(Option<SpanExperts>, bool)> {
+        let dev = self.states[si].device;
+        let free = airun_cuda::device::mem_info(dev).map_or(0, |(f, _)| f as usize);
+        let avail = free.saturating_sub(Self::SPAN_SPARE);
+        let Some((most, sub)) = self.span_need(si) else { return Ok((None, avail >= saved_bytes)) };
+        let per: usize = sub.iter().sum();
+        let cap = most.min(avail / per);
+        if cap * 2 < most {
+            return Ok((None, avail >= saved_bytes));
+        }
+        let left = avail - cap * per;
+        let saved_vram = left >= saved_bytes;
+        let left = if saved_vram { left - saved_bytes } else { left };
+        let wanted = if cap == most && left >= cap * per { 2 } else { 1 };
+        let mut areas = Vec::with_capacity(wanted);
+        for _ in 0..wanted {
+            match DeviceBuffer::<u8>::new(dev, cap * per) {
+                Ok(buf) => areas.push(SpanArea { buf, ready: airun_cuda::Event::new()?, free: airun_cuda::Event::new()?,
+                    layer: None, applied: None, over: Default::default() }),
+                Err(_) => {
+                    // SAFETY: only reads and resets the runtime's last-error slot.
+                    unsafe { airun_cuda::ffi::airun_clear_error() };
+                    break;
+                }
+            }
+        }
+        if areas.is_empty() {
+            return Ok((None, saved_vram));
+        }
+        Ok((Some(SpanExperts { copy: Stream::new(dev)?, areas, cap, sub }), saved_vram))
+    }
+
+    /// Queues the copies of layer `layer`'s host-side experts (the most routed
+    /// ones by the rebalance's scores, if the area holds fewer) into area `a`
+    /// of shard `si`, on the copy stream once the area's last reader is done.
+    fn span_fill(&self, sx: &mut SpanExperts, a: usize, si: usize, layer: usize) -> Result<()> {
+        let Some((tensors, n_host)) = self.host_experts_of(layer) else { return Ok(()) };
+        let gm = tensors[0].mapped.as_ref().expect("host_experts_of checked it");
+        let ne = gm.place.borrow().len();
+        let mut chosen = vec![n_host <= sx.cap; ne];
+        if n_host > sx.cap {
+            let st = &self.states[si];
+            let local = st.layers.iter().position(|&l| l == layer).unwrap_or(0);
+            let scores = st.moe.as_ref().map(|m| m.scores.borrow().clone()).unwrap_or_default();
+            let score = |e: usize| scores.get(local * ne + e).copied().unwrap_or(0.0);
+            let mut host = gm.host_experts();
+            host.sort_by(|x, y| score(y.0).total_cmp(&score(x.0)));
+            for &(e, _) in host.iter().take(sx.cap) {
+                chosen[e] = true;
+            }
+        }
+        let area = &mut sx.areas[a];
+        sx.copy.wait_for(&area.free)?;
+        let mut base = area.buf.as_ptr() as u64;
+        for (ti, t) in tensors.iter().enumerate() {
+            let tm = t.mapped.as_ref().expect("host_experts_of checked it");
+            let stride = t.expert_stride;
+            let list: Vec<(usize, usize)> = tm.host_experts().into_iter().filter(|&(e, _)| chosen[e])
+                .take(sx.cap).collect();
+            // Experts whose host copies are adjacent go in one copy.
+            let mut i = 0;
+            while i < list.len() {
+                let mut r = i + 1;
+                while r < list.len() && list[r].1 == list[r - 1].1 + 1 {
+                    r += 1;
+                }
+                airun_cuda::copy_h2d((base + (i * stride) as u64) as *mut std::ffi::c_void, tm.host_copy(list[i].1, stride),
+                    (r - i) * stride, &sx.copy)?;
+                i = r;
+            }
+            area.over[ti] = list.iter().enumerate().map(|(i, &(e, _))| (e, base + (i * stride) as u64)).collect();
+            base += (sx.cap * sx.sub[ti]) as u64;
+        }
+        area.ready.record(&sx.copy)?;
+        area.layer = Some(layer);
+        Ok(())
+    }
+
+    /// Points layer `layer`'s expert tables at area `a`, in shard `si`'s
+    /// stream order once the area's copies have landed.
+    fn span_apply(&self, sx: &mut SpanExperts, a: usize, si: usize, layer: usize) -> Result<()> {
+        let Some((tensors, _)) = self.host_experts_of(layer) else { return Ok(()) };
+        let stream = &self.states[si].stream;
+        let area = &mut sx.areas[a];
+        stream.wait_for(&area.ready)?;
+        for (ti, t) in tensors.iter().enumerate() {
+            let tm = t.mapped.as_ref().expect("host_experts_of checked it");
+            tm.publish_over(&t.data, t.expert_stride, &area.over[ti], stream)?;
+        }
+        area.applied = Some(layer);
+        Ok(())
+    }
+
+    /// Puts layer `layer`'s expert tables back after its run and frees area
+    /// `a` for the copies of a later layer.
+    fn span_release(&self, sx: &mut SpanExperts, a: usize, si: usize, layer: usize) -> Result<()> {
+        let stream = &self.states[si].stream;
+        if let Some((tensors, _)) = self.host_experts_of(layer) {
+            for t in tensors {
+                let tm = t.mapped.as_ref().expect("host_experts_of checked it");
+                tm.publish_over(&t.data, t.expert_stride, &[], stream)?;
+            }
+        }
+        let area = &mut sx.areas[a];
+        area.free.record(stream)?;
+        area.applied = None;
+        area.layer = None;
+        Ok(())
     }
 
     /// One decode step through a captured graph.
@@ -3115,7 +3401,6 @@ impl Runtime {
             let incoming = self.slots[s].head.take();
             self.slots[a].head = sp.swap_head(incoming);
             // These captured the old slot's delta-net, KV and head addresses.
-            sp.vgraph = None;
             sp.vsgraph = None;
             sp.agraphs.clear();
             sp.parked.clear();
@@ -3199,7 +3484,6 @@ impl Runtime {
         self.chain = None;
         self.mixed_graphs = None;
         if let Some(sp) = self.spec.as_mut() {
-            sp.vgraph = None;
             sp.vsgraph = None;
             sp.agraphs.clear();
             sp.parked.clear();
@@ -3280,6 +3564,7 @@ impl Runtime {
             return Err(CoreError::Other(format!(
                 "{} cannot decode several slots in one pass; its slots take turns", self.model.config.arch_name)));
         }
+        self.kick_cpu_experts(n);
         if n > self.max_batch {
             return Err(CoreError::Other(format!("{n} rows exceed the batch of {}", self.max_batch)));
         }
@@ -4132,6 +4417,13 @@ impl Runtime {
     /// and the history) into PLE table rows and decodes them on the host into
     /// the PLE layer's pinned staging.
     fn ple_fill(&self, token_ids: &[i32]) -> Result<()> {
+        self.ple_fill_after(&[], token_ids)
+    }
+
+    /// [`Self::ple_fill`] for a batch that `before`, tokens of the active
+    /// slot not yet in its history, precede: a layer-by-layer pass fills each
+    /// batch's rows before the history has the batches ahead of it.
+    fn ple_fill_after(&self, before: &[u32], token_ids: &[i32]) -> Result<()> {
         let (Some(pc), Some(table)) = (&self.model.config.ple, &self.model.ple_table) else { return Ok(()) };
         let Some(st) = self.states.iter().find(|s| s.layers.contains(&pc.layer)) else { return Ok(()) };
         let ps = st.hc.as_ref().and_then(|h| h.ple.as_ref())
@@ -4146,7 +4438,11 @@ impl Runtime {
         let per = token_ids.len() / owners.len();
         for (b, &slot) in owners.iter().enumerate() {
             let history = self.slot_history(slot);
-            let mut seq: Vec<u32> = history[history.len().saturating_sub(keep)..].to_vec();
+            // The last `keep` tokens before the batch: of `before`, and of the
+            // history for what `before` lacks.
+            let own = before.len().min(keep);
+            let mut seq: Vec<u32> = history[history.len().saturating_sub(keep - own)..].to_vec();
+            seq.extend_from_slice(&before[before.len() - own..]);
             let prefix = seq.len();
             seq.extend(token_ids[b * per..(b + 1) * per].iter().map(|&t| t as u32));
             for i in 0..per {
@@ -5025,20 +5321,44 @@ impl Runtime {
             ops::scale(m.weights.as_mut_ptr(), down_exps.global_scale, n * moe.n_experts_used, stream)?;
         }
 
-        // A decode token whose host-side experts the CPU multiplies
+        // A batch goes expert-major: each expert's weights are read once for
+        // all the tokens routed to it, wherever they live.
+        let ew = |t: &GpuTensor| hybrid::ExpertWeights {
+            ty: t.kernel_type(),
+            tab: t.mapped.as_ref().map_or(std::ptr::null(), |mp| mp.table.as_ptr()),
+            base: t.ptr(),
+            stride: t.expert_stride,
+            row_bytes: t.row_bytes,
+            resident: t.mapped.as_ref().map_or(std::ptr::null(), |mp| mp.resident.as_ptr()),
+            scale: t.global_scale,
+        };
+        // Experts in VRAM of a type the integer kernels take go expert-major
+        // from MOE_MMQ_MIN tokens (hybrid::moe_mmq); the others from
+        // GROUPED_MIN, as before.
+        let (g, u, d) = (ew(gate_exps), ew(up_exps), ew(down_exps));
+        let unscaled = [gate_exps, up_exps, down_exps].iter().all(|t| t.global_scale == 1.0);
+        let mmq = n >= MOE_MMQ_MIN && m.mmq_hq.is_some() && unscaled
+            && hybrid::moe_mmq_supported(&g, &u, &d, cfg.n_embd, moe.expert_ff);
+        let grouped = m.grouped.is_some() && (n >= GROUPED_MIN || mmq) && m.upload.is_none();
+
+        // A pass of a few tokens (a decode step, a speculative verify, a
+        // step of batched rows) whose host-side experts the CPU multiplies
         // (moe_cpu.rs): they are handed over here, before the shared expert,
-        // so the CPU starts as early as it can.
+        // so the CPU starts as early as it can. A GPU share stays within the
+        // staging area.
+        let k = moe.n_experts_used;
         let cpu_cx = match (&gate_exps.mapped, m.cpu.as_ref(), m.stage.as_ref()) {
-            (Some(gm), Some(cx), Some((_, sidx, list, n_list))) if n == 1 && cx.serves(layer) => {
+            (Some(gm), Some(cx), Some((_, sidx, list, n_list))) if !grouped
+                && crate::moe_cpu::CpuExperts::takes(n, k) && (cx.keep == 0 || n * k <= STAGE_CAP)
+                && cx.serves(layer) => {
                 let (Some(um), Some(dm)) = (&up_exps.mapped, &down_exps.mapped) else {
                     return Err(CoreError::Other(
                         "a layer's expert tensors disagree on where their experts live; reload the model".into()));
                 };
-                let k = moe.n_experts_used;
-                hybrid::moe_stage_plan(m.ids.as_ptr(), k, gm.resident.as_ptr(), moe.n_experts, sidx.as_mut_ptr(),
-                    list.as_mut_ptr(), n_list.as_mut_ptr(), stream)?;
+                hybrid::moe_stage_plan(m.ids.as_ptr(), n * k, gm.resident.as_ptr(), moe.n_experts,
+                    sidx.as_mut_ptr(), list.as_mut_ptr(), n_list.as_mut_ptr(), stream)?;
                 hybrid::moe_cpu_post(m.ids.as_ptr(), m.weights.as_ptr(), sidx.as_mut_ptr(), n_list.as_ptr(),
-                    cx.n_copy.as_mut_ptr(), cx.keep, k, gm.table.as_ptr(), um.table.as_ptr(), dm.table.as_ptr(),
+                    cx.n_copy.as_mut_ptr(), cx.keep, k, n, gm.table.as_ptr(), um.table.as_ptr(), dm.table.as_ptr(),
                     st.xb.as_ptr(), cfg.n_embd, cx.seq.as_mut_ptr(), layer, cx.mbox_dev(), stream)?;
                 Some(cx)
             }
@@ -5070,27 +5390,7 @@ impl Runtime {
                     n * moe.n_experts_used, stream)?;
             }
         }
-        // A batch goes expert-major: each expert's weights are read once for
-        // all the tokens routed to it, wherever they live.
-        let ew = |t: &GpuTensor| hybrid::ExpertWeights {
-            ty: t.kernel_type(),
-            tab: t.mapped.as_ref().map_or(std::ptr::null(), |mp| mp.table.as_ptr()),
-            base: t.ptr(),
-            stride: t.expert_stride,
-            row_bytes: t.row_bytes,
-            resident: t.mapped.as_ref().map_or(std::ptr::null(), |mp| mp.resident.as_ptr()),
-            scale: t.global_scale,
-        };
-        // Experts in VRAM of a type the integer kernels take go expert-major
-        // from MOE_MMQ_MIN tokens (hybrid::moe_mmq); the others from
-        // GROUPED_MIN, as before.
-        let (g, u, d) = (ew(gate_exps), ew(up_exps), ew(down_exps));
-        let unscaled = [gate_exps, up_exps, down_exps].iter().all(|t| t.global_scale == 1.0);
-        let mmq = n >= MOE_MMQ_MIN && m.mmq_hq.is_some() && unscaled
-            && hybrid::moe_mmq_supported(&g, &u, &d, cfg.n_embd, moe.expert_ff);
-        if let (Some((scratch, offsets, perm, ypair, xh)), true) = (&m.grouped,
-            (n >= GROUPED_MIN || mmq) && m.upload.is_none()) {
-            let k = moe.n_experts_used;
+        if let (Some((scratch, offsets, perm, ypair, xh)), true) = (&m.grouped, grouped) {
             hybrid::moe_sort(m.ids.as_ptr(), n * k, moe.n_experts, scratch.as_mut_ptr(), offsets.as_mut_ptr(),
                 perm.as_mut_ptr(), stream)?;
             // The integer kernels, then only the combine of the fp16 path.
@@ -5115,10 +5415,9 @@ impl Runtime {
             if gate_exps.expert_stride != up_exps.expert_stride {
                 return Err(CoreError::Other("gate and up experts differ in size; this model needs the streamed expert path (AIRUN_EXPERTS=stream)".into()));
             }
-            let k = moe.n_experts_used;
-            // A decode token: the host-side experts went to the CPU above
-            // while the resident ones run here; nothing crosses PCIe but the
-            // row and the CPU's sum.
+            // A pass of a few tokens: the host-side experts went to the CPU
+            // above while the resident ones run here; nothing crosses PCIe but
+            // the rows and the CPU's sums.
             if let Some(cx) = cpu_cx {
                 // With a GPU share, its experts cross PCIe on the side stream
                 // while the resident ones compute, as below.
@@ -5129,7 +5428,7 @@ impl Runtime {
                     for (t, area) in [gate_exps, up_exps, down_exps].iter().zip(areas) {
                         let tm = t.mapped.as_ref().expect("checked above");
                         hybrid::moe_stage_copy(tm.table.as_ptr(), list.as_ptr(), cx.n_copy.as_ptr(), std::ptr::null(),
-                            area.as_mut_ptr(), t.expert_stride, k, &st.side)?;
+                            area.as_mut_ptr(), t.expert_stride, n * k, &st.side)?;
                     }
                 }
                 // The last pass, after the wait, is the fallback: the experts
@@ -5143,16 +5442,16 @@ impl Runtime {
                     }
                     if only == 3 {
                         hybrid::moe_cpu_wait(cx.seq.as_ptr(), cx.mbox_dev(), st.xb2.as_mut_ptr(), cfg.n_embd,
-                            sidx.as_mut_ptr(), k, stream)?;
+                            sidx.as_mut_ptr(), k, n, stream)?;
                     }
                     let only = if only == 3 { 1 } else { only };
                     let pass = |t: &GpuTensor| hybrid::Staged { sidx: sidx.as_ptr(), stride: t.expert_stride, only };
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
-                        st.xb.as_ptr(), m.ids.as_ptr(), m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, 1, k,
+                        st.xb.as_ptr(), m.ids.as_ptr(), m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
                         gate_exps.row_bytes, Some((pass(gate_exps), areas[0].as_ptr(), areas[1].as_ptr())),
                         m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale), stream)?;
                     hybrid::moe_down_tab(down_exps.kernel_type(), dm.table.as_ptr(), m.h.as_ptr(), m.ids.as_ptr(),
-                        m.weights.as_ptr(), st.xb2.as_mut_ptr(), moe.expert_ff, cfg.n_embd, 1, k, down_exps.row_bytes,
+                        m.weights.as_ptr(), st.xb2.as_mut_ptr(), moe.expert_ff, cfg.n_embd, n, k, down_exps.row_bytes,
                         Some((pass(down_exps), areas[2].as_ptr())), m.q8.as_mut_ptr().cast(), stream)?;
                 }
                 return Ok(());

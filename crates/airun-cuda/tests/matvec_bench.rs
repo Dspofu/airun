@@ -128,3 +128,99 @@ fn nvfp4_matvec_by_tokens() {
         println!("{n:>2} tokens: dp4a {q8:8.1} us ({:5.0} GB/s of weights), fp4 tensor cores {fp4}", gb / q8 * 1e6);
     }
 }
+
+/// Q8_0 matrices too narrow or too short for the warp-per-rows kernel, in the
+/// shapes Qwen4-35B-A3B's verify runs per layer (hyper-connection down,
+/// stream weights and up projections, linear attention's beta/alpha, k/v and
+/// shared-expert projections), for 2..8 tokens. Each shape is replayed from a
+/// graph, as in the model, over enough copies that its reads come from DRAM:
+///
+///     cargo test --release -p airun-cuda --test matvec_bench narrow -- --ignored --nocapture
+///
+/// AIRUN_NO_NARROW=1 times the row-parallel kernels for the same shapes.
+#[test]
+#[ignore]
+fn narrow_q8_shapes() {
+    use airun_cuda::Graph;
+    let dev: i32 = std::env::var("AIRUN_BENCH_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    device::set_device(dev).unwrap();
+    let stream = Stream::new(dev).unwrap();
+    let max_tok = 8;
+    let max_k = 8192;
+    let act: Vec<f32> = (0..max_tok * max_k).map(|i| ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 0.3).collect();
+    let act = DeviceBuffer::<f32>::from_slice(dev, &act, &stream).unwrap();
+    let xq = DeviceBuffer::<u8>::new(dev, max_tok * max_k / 32 * 36 + 64).unwrap();
+    let y = DeviceBuffer::<f32>::new(dev, max_tok * 8192).unwrap();
+    for (rows, k) in [(4usize, 8192usize), (32, 2048), (256, 8192), (512, 2048), (1024, 2048), (2048, 2048),
+        (8192, 256), (2048, 512)] {
+        let row_bytes = k / 32 * 34;
+        let bytes = rows * row_bytes;
+        // Past twice the largest L2 of the cards in use (48 MB).
+        let copies = (96 << 20) / bytes + 2;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut w = vec![0u8; bytes];
+        for (i, b) in w.iter_mut().enumerate() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // A sane f16 scale (0x2C00, 1/16) in each block's first two bytes.
+            *b = match i % 34 { 0 => 0x00, 1 => 0x2C, _ => x as u8 };
+        }
+        let buf = DeviceBuffer::<u8>::new(dev, copies * bytes).unwrap();
+        for c in 0..copies {
+            buf.copy_from_host_at(c * bytes, &w, &stream).unwrap();
+        }
+        let mut line = format!("{rows:>5} x {k:<5} ({:5.2} MB):", bytes as f64 / 1e6);
+        for n in [2usize, 3, 4, 5, 8] {
+            ops::quantize_act(act.as_ptr(), xq.as_mut_ptr(), n * k, &stream).unwrap();
+            let launches = copies.max(64);
+            Graph::begin_capture(&stream).unwrap();
+            for i in 0..launches {
+                ops::matvec_q8(KernelType(8), buf.offset_ptr((i % copies) * bytes) as *const _, xq.as_ptr(),
+                    y.as_mut_ptr(), k, rows, n, row_bytes, &stream).unwrap();
+            }
+            let g = Graph::end_capture(&stream).unwrap();
+            g.launch(&stream).unwrap();
+            stream.synchronize().unwrap();
+            let reps = 20;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                g.launch(&stream).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6 / (reps * launches) as f64;
+            line.push_str(&format!("  {n} tok {us:5.1} us ({:3.0} GB/s)", bytes as f64 / us / 1e3));
+        }
+        println!("{line}");
+    }
+    // The MoE router: an F32 matrix on the exact f32 path.
+    let (rows, k) = (256usize, 2048usize);
+    let bytes = rows * k * 4;
+    let copies = (96 << 20) / bytes + 2;
+    let w: Vec<f32> = (0..rows * k).map(|i| ((i * 2654435761usize % 1000) as f32 / 1000.0 - 0.5) * 0.1).collect();
+    let buf = DeviceBuffer::<f32>::new(dev, copies * rows * k).unwrap();
+    for c in 0..copies {
+        buf.copy_from_host_at(c * rows * k, &w, &stream).unwrap();
+    }
+    let mut line = format!("{rows:>5} x {k:<5} F32 ({:5.2} MB):", bytes as f64 / 1e6);
+    for n in [2usize, 3, 4, 5, 8] {
+        let launches = copies.max(64);
+        Graph::begin_capture(&stream).unwrap();
+        for i in 0..launches {
+            ops::matvec(KernelType(0), buf.offset_ptr((i % copies) * rows * k) as *const _, act.as_ptr(),
+                y.as_mut_ptr(), k, rows, n, k * 4, &stream).unwrap();
+        }
+        let g = Graph::end_capture(&stream).unwrap();
+        g.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        let reps = 20;
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            g.launch(&stream).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let us = t.elapsed().as_secs_f64() * 1e6 / (reps * launches) as f64;
+        line.push_str(&format!("  {n} tok {us:5.1} us ({:3.0} GB/s)", bytes as f64 / us / 1e3));
+    }
+    println!("{line}");
+}

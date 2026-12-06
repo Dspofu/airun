@@ -182,11 +182,11 @@ unsafe extern "C" {
         first: *mut c_void, stats: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_moe_count(ids: *const c_void, counts: *mut c_void, n: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_cpu_post(ids: *const c_void, weights: *const c_void, sidx: *mut c_void, n_list: *const c_void,
-        n_copy: *mut c_void, keep: i32, top_k: i32, gate_tab: *const c_void, up_tab: *const c_void,
+        n_copy: *mut c_void, keep: i32, top_k: i32, n_tokens: i32, gate_tab: *const c_void, up_tab: *const c_void,
         down_tab: *const c_void, x: *const c_void, n_embd: i32, seq: *mut c_void, layer: i32, mbox: *mut c_void,
         stream: ffi::Stream) -> Status;
     fn airun_moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, n_embd: i32, sidx: *mut c_void,
-        top_k: i32, stream: ffi::Stream) -> Status;
+        top_k: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_copy_jobs(src: *const c_void, dst: *const c_void, start: *const c_void, n_jobs: i32, blocks: i32,
         stream: ffi::Stream) -> Status;
     fn airun_moe_sort(ids: *const c_void, n: i32, n_experts: i32, scratch: *mut c_void, offsets: *mut c_void,
@@ -776,9 +776,10 @@ pub fn moe_down(
     needs_cuda!(down_w, h, ids, weights, y, n_embd, n_tokens, top_k, row_bytes, expert_stride, q8, stream)
 }
 
-/// Bytes of the `q8` scratch the expert kernels take: with it, a decode (up to
-/// four tokens) runs their integer kernels (activations as int8 per 32,
-/// __dp4a dots); null keeps the float kernels.
+/// Bytes of the `q8` scratch the expert kernels take: with it, a pass of up
+/// to 15 tokens (decode, a verify, batched rows: below the grouped kernels)
+/// runs their integer kernels (activations as int8 per 32, __dp4a dots);
+/// null keeps the float kernels.
 pub fn moe_q8_scratch_bytes(k: usize, top_k: usize, ff: usize) -> usize {
     #[cfg(airun_cuda)]
     // SAFETY: pure arithmetic on the arguments.
@@ -1018,43 +1019,51 @@ pub fn moe_mmq(gate: &ExpertWeights, up: &ExpertWeights, down: &ExpertWeights, x
     needs_cuda!(gate.ty, up.ty, down.ty, x, xq, perm, offsets, h, hq, ypair, k, ff, n_tokens, top_k, n_experts, stream)
 }
 
-/// `counts[ids[i]] += 1` for the `n` routed ids (u32 counts).
-/// Hands one decode token's host-side experts to the CPU: of the `top_k`
-/// routed slots whose `sidx` is set (moe_stage_plan), all but the first
-/// `keep`/256 of them go, with their table addresses and weights and the row
-/// `x`, into the mapped mailbox `mbox`, and are re-marked in `sidx` so no
-/// expert kernel here computes them; `n_copy` gets how many the GPU keeps (to
-/// copy over PCIe as before). `seq` (one u32 on the device) numbers the
-/// request. See airun-core's moe_cpu.rs.
+/// Hands a pass's host-side experts to the CPU: of the `n_tokens * top_k`
+/// routed slots whose `sidx` is set (moe_stage_plan), all but those of the
+/// first `keep`/256 listed experts go, with their table addresses and weights
+/// and the rows `x`, into the mapped mailbox `mbox`, and are re-marked in
+/// `sidx` so no expert kernel here computes them; `n_copy` gets how many
+/// experts the GPU keeps (to copy over PCIe as before). `seq` (three u32 on
+/// the device) numbers the request. At most MOE_CPU_TOKENS tokens and
+/// MOE_CPU_SLOTS slots; `n_embd` a multiple of 4. See airun-core's moe_cpu.rs.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_cpu_post(ids: *const c_void, weights: *const c_void, sidx: *mut c_void, n_list: *const c_void,
-    n_copy: *mut c_void, keep: u32, top_k: usize, gate_tab: *const c_void, up_tab: *const c_void,
+    n_copy: *mut c_void, keep: u32, top_k: usize, n_tokens: usize, gate_tab: *const c_void, up_tab: *const c_void,
     down_tab: *const c_void, x: *const c_void, n_embd: usize, seq: *mut c_void, layer: usize, mbox: *mut c_void,
     stream: &Stream) -> Result<()> {
     #[cfg(airun_cuda)]
-    // SAFETY: ids/weights/sidx hold top_k entries of one token, the tables one
-    // address per expert, x n_embd floats; mbox is the mapped mailbox of at
-    // least 1024 + 8 * n_embd bytes.
-    unsafe { ffi::check(airun_moe_cpu_post(ids, weights, sidx, n_list, n_copy, keep as i32, top_k as i32, gate_tab,
-        up_tab, down_tab, x, n_embd as i32, seq, layer as i32, mbox, stream.raw())) }
+    // SAFETY: ids/weights/sidx hold n_tokens * top_k entries, the tables one
+    // address per expert, x n_tokens rows of n_embd floats; mbox is the mapped
+    // mailbox of moe_cpu.rs, sized for MOE_CPU_TOKENS rows of n_embd.
+    unsafe { ffi::check(airun_moe_cpu_post(ids, weights, sidx, n_list, n_copy, keep as i32, top_k as i32,
+        n_tokens as i32, gate_tab, up_tab, down_tab, x, n_embd as i32, seq, layer as i32, mbox, stream.raw())) }
     #[cfg(not(airun_cuda))]
-    needs_cuda!(ids, weights, sidx, n_list, n_copy, keep, top_k, gate_tab, up_tab, down_tab, x, n_embd, seq, layer,
-        mbox, stream)
+    needs_cuda!(ids, weights, sidx, n_list, n_copy, keep, top_k, n_tokens, gate_tab, up_tab, down_tab, x, n_embd,
+        seq, layer, mbox, stream)
 }
 
 /// Waits for the CPU's answer to the last [`moe_cpu_post`] and adds its
-/// n_embd floats to `y`; after half a second it gives up and flags the
-/// mailbox instead.
-/// Then readies `sidx` (top_k entries) for the fallback expert pass that must
-/// follow (only = 1): the CPU's experts when it was late, else nothing.
+/// `n_tokens` rows of n_embd floats to `y`; after 50 ms it gives up and flags
+/// the mailbox instead.
+/// Then readies `sidx` (`n_tokens * top_k` entries) for the fallback expert
+/// pass that must follow (only = 1): the CPU's experts when it was late, else
+/// nothing.
+#[allow(clippy::too_many_arguments)]
 pub fn moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, n_embd: usize, sidx: *mut c_void,
-    top_k: usize, stream: &Stream) -> Result<()> {
+    top_k: usize, n_tokens: usize, stream: &Stream) -> Result<()> {
     #[cfg(airun_cuda)]
-    // SAFETY: as moe_cpu_post; y holds n_embd floats, sidx top_k ints.
-    unsafe { ffi::check(airun_moe_cpu_wait(seq, mbox, y, n_embd as i32, sidx, top_k as i32, stream.raw())) }
+    // SAFETY: as moe_cpu_post; y holds n_tokens rows of n_embd floats.
+    unsafe { ffi::check(airun_moe_cpu_wait(seq, mbox, y, n_embd as i32, sidx, top_k as i32, n_tokens as i32,
+        stream.raw())) }
     #[cfg(not(airun_cuda))]
-    needs_cuda!(seq, mbox, y, n_embd, sidx, top_k, stream)
+    needs_cuda!(seq, mbox, y, n_embd, sidx, top_k, n_tokens, stream)
 }
+
+/// Tokens and routed slots one CPU expert request takes (MBOX_TOKENS and
+/// MBOX_PAIRS in moe.cu).
+pub const MOE_CPU_TOKENS: usize = 16;
+pub const MOE_CPU_SLOTS: usize = 128;
 
 /// `n_jobs` copies in one launch over `blocks` blocks: job j moves
 /// `start[j + 1] - start[j]` 16-byte units from `src[j]` to `dst[j]` (u64
@@ -1070,6 +1079,7 @@ pub fn moe_copy_jobs(src: *const c_void, dst: *const c_void, start: *const c_voi
     needs_cuda!(src, dst, start, n_jobs, blocks, stream)
 }
 
+/// `counts[ids[i]] += 1` for the `n` routed ids (u32 counts).
 pub fn moe_count(ids: *const c_void, counts: *mut c_void, n: usize, stream: &Stream) -> Result<()> {
     #[cfg(airun_cuda)]
     // SAFETY: `ids` holds n expert ids, each below counts' length.

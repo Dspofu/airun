@@ -475,7 +475,12 @@ __global__ void moe_stage_copy_flat_kernel(
 // same trade llama.cpp's mmvq makes for its MoE. Not bit-identical to the
 // float kernels: the activations round to 8 bits per 32-value group.
 
-#define MOE_Q8_MAX_TOKENS 4   // decode and a speculative verify of up to 3 drafts
+// Every pass below the grouped kernels (runtime.rs GROUPED_MIN): decode, a
+// speculative verify, batched rows. The kernels run per (token, expert) pair
+// either way, and the float ones took ~3x as long a pair: on Qwen4-35B-A3B
+// with experts in RAM a verify of 4 drafts cost 32.8 ms against 24 for 3
+// when the limit was 4 tokens.
+#define MOE_Q8_MAX_TOKENS 15
 #define MOE_Q8_ROWS 2         // output rows per warp in gate_up
 
 // Bytes of block_q8a scratch the launchers below need for `n_tokens` tokens.
@@ -1160,16 +1165,24 @@ __global__ void moe_copy_jobs_kernel(const unsigned long long* __restrict__ src,
 // ---------------------------------------------------------------------------
 //
 // A mailbox in mapped pinned memory; byte offsets mirrored in moe_cpu.rs.
+// A request is one pass of up to MBOX_TOKENS tokens: their rows, the routed
+// experts the CPU takes (each listed once, however many of the tokens route
+// to it) and, per routed slot (token * top_k + j), which of them it is.
 #define MBOX_SEQ   0      // u32, GPU -> CPU, written last
 #define MBOX_LAYER 4      // i32
 #define MBOX_N     8      // i32: experts listed
 #define MBOX_ERR   12     // u32: a request the CPU could not serve
 #define MBOX_LATE  16     // u32: requests the GPU computed itself, the CPU being late
-#define MBOX_ADDR  64     // u64 [MBOX_SLOTS][3]: gate, up, down as the tables give them
-#define MBOX_W     832    // f32 [MBOX_SLOTS]: routing weights
-#define MBOX_DONE  960    // u32, CPU -> GPU, written last
-#define MBOX_X     1024   // f32 [n_embd] input row, then f32 [n_embd] result
-#define MBOX_SLOTS 32
+#define MBOX_T     20     // i32: tokens
+#define MBOX_K     24     // i32: routed slots per token (top_k)
+#define MBOX_EXPERTS 128
+#define MBOX_PAIRS 128    // slots (tokens * top_k) a request can have
+#define MBOX_TOKENS 16
+#define MBOX_ADDR  64     // u64 [MBOX_EXPERTS][3]: gate, up, down as the tables give them
+#define MBOX_PE    3136   // i32 [MBOX_PAIRS]: the slot's listed expert, -1 when not the CPU's
+#define MBOX_PW    3648   // f32 [MBOX_PAIRS]: the slot's routing weight
+#define MBOX_DONE  4160   // u32, CPU -> GPU, written last
+#define MBOX_X     4224   // f32 [MBOX_TOKENS][n_embd] input rows, then as many result rows
 // A request takes the CPU ~0.2 ms; one it has not answered in 50 ms (its
 // threads descheduled by other programs) the GPU computes itself, well
 // inside Windows' 2 s watchdog, which would reset the GPU.
@@ -1181,28 +1194,31 @@ __device__ __forceinline__ unsigned long long globaltimer_ns() {
     return t;
 }
 
-// One token's routed experts that moe_stage_plan listed (not in VRAM), and
-// the row they multiply, handed to the CPU; `seq` (device) numbers the
-// requests. One block.
+// The routed experts of a pass's `n_tokens` tokens that moe_stage_plan listed
+// (not in VRAM), and the rows they multiply, handed to the CPU; `seq`
+// (device) numbers the requests. One block.
 //
 // The first `keep` of every 256ths of the listed experts stay on the GPU
 // (copied over PCIe as before, `n_copy[0]` of them), so both ways into RAM
-// work at once; the CPU's are re-marked in `sidx` as -2 - their mailbox
-// index, which every expert kernel here skips.
+// work at once; the CPU's slots are re-marked in `sidx` as -2 - their mailbox
+// expert, which every expert kernel here skips.
 //
 // While the CPU is still on a request the GPU gave up on (its echo behind
 // `seq`), nothing is posted: the listed experts stay -1, read from RAM by the
-// resident pass, and `seq[1]` tells moe_cpu_wait there is nothing to wait for.
+// resident pass, and `seq[1]` tells moe_cpu_wait there is nothing to wait for;
+// nor when the CPU would get no expert.
 // So do the MBOX_COOLDOWN layers after a timeout (`seq[2]` counts them down),
 // so a CPU kept busy by other programs costs one timeout every few tokens.
 #define MBOX_COOLDOWN 96
 __global__ void moe_cpu_post_kernel(
     const int32_t* __restrict__ ids, const float* __restrict__ weights, int32_t* __restrict__ sidx,
     const int32_t* __restrict__ n_list, int32_t* __restrict__ n_copy, const int keep, const int top_k,
-    const unsigned long long* __restrict__ gate_tab, const unsigned long long* __restrict__ up_tab,
-    const unsigned long long* __restrict__ down_tab, const float* __restrict__ x, const int n_embd,
-    unsigned int* __restrict__ seq, const int layer, uint8_t* __restrict__ mbox) {
+    const int n_tokens, const unsigned long long* __restrict__ gate_tab,
+    const unsigned long long* __restrict__ up_tab, const unsigned long long* __restrict__ down_tab,
+    const float* __restrict__ x, const int n_embd, unsigned int* __restrict__ seq, const int layer,
+    uint8_t* __restrict__ mbox) {
     const int listed = n_list[0];
+    const int slots = n_tokens * top_k;
     __shared__ int behind;
     if (threadIdx.x == 0) {
         behind = seq[2] > 0 || *(const volatile unsigned int*)(mbox + MBOX_DONE) != seq[0];
@@ -1210,7 +1226,7 @@ __global__ void moe_cpu_post_kernel(
     }
     __syncthreads();
     if (behind) {
-        for (int s = threadIdx.x; s < top_k; s += blockDim.x) if (sidx[s] >= 0) sidx[s] = -1;
+        for (int s = threadIdx.x; s < slots; s += blockDim.x) if (sidx[s] >= 0) sidx[s] = -1;
         if (threadIdx.x == 0) {
             n_copy[0] = 0;
             seq[1] = 1;
@@ -1220,19 +1236,35 @@ __global__ void moe_cpu_post_kernel(
         return;
     }
     const int g = min(listed, (listed * keep + 128) >> 8);
-    volatile float* xo = (volatile float*)(mbox + MBOX_X);
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) xo[i] = x[i];
+    // Nothing for the CPU (every routed expert resident, or the GPU's share):
+    // no request, and moe_cpu_wait waits for none.
+    if (listed - g <= 0) {
+        if (threadIdx.x == 0) {
+            n_copy[0] = g;
+            seq[1] = 1;
+        }
+        return;
+    }
+    // The rows as 16-byte stores (n_embd % 4 == 0, checked by the caller).
+    const float4* x4 = (const float4*)x;
+    float4* xo = (float4*)(mbox + MBOX_X);
+    for (int i = threadIdx.x; i < n_tokens * n_embd / 4; i += blockDim.x) xo[i] = x4[i];
     volatile unsigned long long* addr = (volatile unsigned long long*)(mbox + MBOX_ADDR);
-    volatile float* w = (volatile float*)(mbox + MBOX_W);
-    for (int s = threadIdx.x; s < top_k; s += blockDim.x) {
+    volatile int* pe = (volatile int*)(mbox + MBOX_PE);
+    volatile float* pw = (volatile float*)(mbox + MBOX_PW);
+    for (int s = threadIdx.x; s < slots; s += blockDim.x) {
         const int c = sidx[s] - g;
-        if (c >= 0 && c < MBOX_SLOTS) {
+        if (c >= 0 && c < MBOX_EXPERTS) {
+            // Every slot of the expert writes the same three addresses.
             const int e = ids[s];
             addr[3 * c + 0] = gate_tab[e];
             addr[3 * c + 1] = up_tab[e];
             addr[3 * c + 2] = down_tab[e];
-            w[c] = weights[s];
+            pe[s] = c;
+            pw[s] = weights[s];
             sidx[s] = -2 - c;
+        } else {
+            pe[s] = -1;
         }
     }
     // Every thread's stores reach host memory before the number does.
@@ -1244,20 +1276,23 @@ __global__ void moe_cpu_post_kernel(
         const unsigned int s = *seq + 1;
         *seq = s;
         *(volatile int*)(mbox + MBOX_LAYER) = layer;
-        *(volatile int*)(mbox + MBOX_N) = min(listed - g, MBOX_SLOTS);
+        *(volatile int*)(mbox + MBOX_N) = min(listed - g, MBOX_EXPERTS);
+        *(volatile int*)(mbox + MBOX_T) = n_tokens;
+        *(volatile int*)(mbox + MBOX_K) = top_k;
         __threadfence_system();
         *(volatile unsigned int*)(mbox + MBOX_SEQ) = s;
     }
 }
 
-// Waits for the CPU's answer to the last request and adds it to y. One block.
+// Waits for the CPU's answer to the last request and adds its rows to y. One
+// block; thread 0 spins.
 //
 // Then readies `sidx` for the fallback pass that follows (expert kernels with
 // only = 1): every slot skipped once the CPU answered, and on a timeout the
 // CPU's experts (-2 - c) as -1, read from RAM there, the rest skipped.
 __global__ void moe_cpu_wait_kernel(unsigned int* __restrict__ seq, uint8_t* __restrict__ mbox,
                                     float* __restrict__ y, const int n_embd, int32_t* __restrict__ sidx,
-                                    const int top_k) {
+                                    const int slots, const int n_tokens) {
     __shared__ int ok;
     if (threadIdx.x == 0) {
         int good = 1;
@@ -1279,10 +1314,28 @@ __global__ void moe_cpu_wait_kernel(unsigned int* __restrict__ seq, uint8_t* __r
         ok = good;
     }
     __syncthreads();
-    for (int s = threadIdx.x; s < top_k; s += blockDim.x) sidx[s] = (!ok && sidx[s] <= -2) ? -1 : -2;
+    for (int s = threadIdx.x; s < slots; s += blockDim.x) sidx[s] = (!ok && sidx[s] <= -2) ? -1 : -2;
     if (!ok || seq[1] != 0) return;
-    const volatile float* r = (const volatile float*)(mbox + MBOX_X) + n_embd;
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) y[i] += r[i];
+    // The result rows cross PCIe as reads, each a round trip: 16 bytes at a
+    // time, four in flight per thread before any is added (__ldcv: fetched
+    // again, never a cached line of an earlier request).
+    const float4* r = (const float4*)(mbox + MBOX_X + (size_t)MBOX_TOKENS * n_embd * sizeof(float));
+    float4* y4 = (float4*)y;
+    const int n4 = n_tokens * n_embd / 4;
+    const int step = blockDim.x;
+    for (int i = threadIdx.x; i < n4; i += 4 * step) {
+        float4 v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) if (i + u * step < n4) v[u] = __ldcv(r + i + u * step);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (i + u * step < n4) {
+                float4 o = y4[i + u * step];
+                o.x += v[u].x; o.y += v[u].y; o.z += v[u].z; o.w += v[u].w;
+                y4[i + u * step] = o;
+            }
+        }
+    }
 }
 
 __global__ void moe_count_kernel(const int32_t* __restrict__ ids, unsigned* __restrict__ counts, const int n) {
@@ -1711,12 +1764,13 @@ airun_status airun_moe_grouped(
 }
 
 airun_status airun_moe_cpu_post(const void* ids, const void* weights, void* sidx, const void* n_list,
-                                void* n_copy, int32_t keep, int32_t top_k, const void* gate_tab, const void* up_tab,
-                                const void* down_tab, const void* x, int32_t n_embd, void* seq, int32_t layer,
-                                void* mbox, cudaStream_t stream) {
-    if (top_k <= 0 || top_k > MBOX_SLOTS || keep < 0 || keep > 256) return AIRUN_ERR_BAD_ARG;
+                                void* n_copy, int32_t keep, int32_t top_k, int32_t n_tokens, const void* gate_tab,
+                                const void* up_tab, const void* down_tab, const void* x, int32_t n_embd, void* seq,
+                                int32_t layer, void* mbox, cudaStream_t stream) {
+    if (top_k <= 0 || n_tokens <= 0 || n_tokens > MBOX_TOKENS || n_tokens * top_k > MBOX_PAIRS
+        || n_embd % 4 != 0 || keep < 0 || keep > 256) return AIRUN_ERR_BAD_ARG;
     moe_cpu_post_kernel<<<1, 256, 0, stream>>>((const int32_t*)ids, (const float*)weights, (int32_t*)sidx,
-        (const int32_t*)n_list, (int32_t*)n_copy, keep, top_k, (const unsigned long long*)gate_tab,
+        (const int32_t*)n_list, (int32_t*)n_copy, keep, top_k, n_tokens, (const unsigned long long*)gate_tab,
         (const unsigned long long*)up_tab, (const unsigned long long*)down_tab, (const float*)x, n_embd,
         (unsigned int*)seq, layer, (uint8_t*)mbox);
     AIRUN_CHECK_LAUNCH();
@@ -1732,9 +1786,11 @@ airun_status airun_moe_copy_jobs(const void* src, const void* dst, const void* s
 }
 
 airun_status airun_moe_cpu_wait(const void* seq, void* mbox, void* y, int32_t n_embd, void* sidx, int32_t top_k,
-                                cudaStream_t stream) {
-    moe_cpu_wait_kernel<<<1, 256, 0, stream>>>((unsigned int*)seq, (uint8_t*)mbox, (float*)y, n_embd,
-                                               (int32_t*)sidx, top_k);
+                                int32_t n_tokens, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_tokens > MBOX_TOKENS || n_tokens * top_k > MBOX_PAIRS || n_embd % 4 != 0)
+        return AIRUN_ERR_BAD_ARG;
+    moe_cpu_wait_kernel<<<1, 512, 0, stream>>>((unsigned int*)seq, (uint8_t*)mbox, (float*)y, n_embd,
+                                               (int32_t*)sidx, n_tokens * top_k, n_tokens);
     AIRUN_CHECK_LAUNCH();
 }
 

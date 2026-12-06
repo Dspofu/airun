@@ -300,6 +300,41 @@ impl MappedExperts {
         ]))
     }
 
+    /// The experts in host memory, as (expert, index of its host copy), in
+    /// the order of their host copies.
+    pub fn host_experts(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = self.place.borrow().iter().enumerate()
+            .filter_map(|(e, p)| p.err().map(|j| (e, j))).collect();
+        out.sort_by_key(|&(_, j)| j);
+        out
+    }
+
+    /// The host address of host copy `j` (see [`Self::host_experts`]).
+    pub fn host_copy(&self, j: usize, stride: usize) -> *const std::ffi::c_void {
+        self.host_ptr(j, stride)
+    }
+
+    /// The kernels' table and residency map as `place` gives them, except
+    /// that each `(expert, address)` of `over` is read from that VRAM address
+    /// as a resident one: a layer-by-layer prompt pass copies a layer's
+    /// host-side experts into VRAM for all its batches
+    /// (Runtime::step_layered), and an empty `over` puts the table back.
+    /// Queued from pageable memory, so the mirrors [`Self::publish`] reuses
+    /// are left alone.
+    pub fn publish_over(&self, data: &DeviceBuffer<u8>, stride: usize, over: &[(usize, u64)], stream: &Stream)
+        -> Result<()> {
+        let place = self.place.borrow();
+        let mut table: Vec<u64> = place.iter().map(|&p| self.addr(data, stride, p)).collect();
+        let mut res: Vec<u8> = place.iter().map(|p| p.is_ok() as u8).collect();
+        for &(e, addr) in over {
+            table[e] = addr;
+            res[e] = 1;
+        }
+        self.table.copy_from_host_at(0, &table, stream)?;
+        self.resident.copy_from_host_at(0, &res, stream)?;
+        Ok(())
+    }
+
     /// Rewrites the kernels' table from `place`.
     pub fn publish(&self, data: &DeviceBuffer<u8>, stride: usize, stream: &Stream) -> Result<()> {
         let mut mirror = self.mirror.borrow_mut();

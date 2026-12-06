@@ -28,7 +28,10 @@ use airun_gguf::GgmlType;
 
 use crate::error::{CoreError, Result};
 
-// Mailbox layout, in bytes; mirrored by the MBOX_* defines in moe.cu.
+// Mailbox layout, in bytes; mirrored by the MBOX_* defines in moe.cu. A
+// request is one pass of up to TOKENS tokens: their rows, the experts the CPU
+// takes (each listed once) and, per routed slot (token * top_k + j), which of
+// them it is (-1: not the CPU's) and its weight.
 const SEQ: usize = 0;
 const LAYER: usize = 4;
 const N: usize = 8;
@@ -36,12 +39,19 @@ const N: usize = 8;
 const ERR: usize = 12;
 /// Counted by the GPU: requests (layers) it computed itself, the CPU late.
 const LATE: usize = 16;
+const T: usize = 20;
+const K: usize = 24;
 const ADDR: usize = 64;
-const W: usize = 832;
-const DONE: usize = 960;
-const X: usize = 1024;
-/// Experts one request can list.
-pub const SLOTS: usize = 32;
+const PE: usize = 3136;
+const PW: usize = 3648;
+const DONE: usize = 4160;
+const X: usize = 4224;
+/// Experts one request can list, routed slots (tokens * top_k) and tokens it
+/// can have.
+pub const EXPERTS: usize = 128;
+pub const SLOTS: usize = airun_cuda::hybrid::MOE_CPU_SLOTS;
+pub const TOKENS: usize = airun_cuda::hybrid::MOE_CPU_TOKENS;
+const _: () = assert!(PE == ADDR + 24 * EXPERTS && PW == PE + 4 * SLOTS && DONE == PW + 4 * SLOTS && X == DONE + 64);
 
 /// How long the leader keeps spinning after its last request before it
 /// parks; a decode step's layers are well under a millisecond apart.
@@ -111,36 +121,47 @@ impl Shared {
         unsafe { std::ptr::read_volatile((self.mbox + at) as *const T) }
     }
 
-    /// Serves the posted request into `y`: false when it names a layer or an
-    /// expert this side does not know.
-    fn serve(&self, y: &mut [f32], x: &mut Vec<f32>) -> bool {
+    /// Serves the posted request into `y` (its tokens' rows): the number of
+    /// tokens, or None when it names a layer or an expert this side does not
+    /// know.
+    fn serve(&self, y: &mut [f32], x: &mut Vec<f32>) -> Option<usize> {
         let layer = self.read::<i32>(LAYER);
-        let n = (self.read::<i32>(N).max(0) as usize).min(SLOTS);
-        let Some(lr) = usize::try_from(layer).ok().and_then(|l| self.layers.get(l)).and_then(|l| l.as_ref()) else {
-            return false;
-        };
+        let n = (self.read::<i32>(N).max(0) as usize).min(EXPERTS);
+        let tokens = (self.read::<i32>(T).max(0) as usize).min(TOKENS);
+        let top_k = self.read::<i32>(K).max(1) as usize;
+        let lr = usize::try_from(layer).ok().and_then(|l| self.layers.get(l)).and_then(|l| l.as_ref())?;
         let mut set = Vec::with_capacity(n);
         for j in 0..n {
             let a = |t: usize| self.read::<u64>(ADDR + 8 * (3 * j + t));
-            let (Some(g), Some(u), Some(d)) = (lr.gate.expert(a(0)), lr.up.expert(a(1)), lr.down.expert(a(2))) else {
-                return false;
-            };
-            set.push((g, u, d, self.read::<f32>(W + 4 * j)));
+            set.push((lr.gate.expert(a(0))?, lr.up.expert(a(1))?, lr.down.expert(a(2))?));
         }
+        let mut pairs = Vec::with_capacity(n);
+        for s in 0..(tokens * top_k).min(SLOTS) {
+            let e = self.read::<i32>(PE + 4 * s);
+            if e >= 0 {
+                pairs.push((e as usize, s / top_k, self.read::<f32>(PW + 4 * s)));
+            }
+        }
+        let len = tokens * self.n_embd;
         x.clear();
-        x.extend((0..self.n_embd).map(|i| self.read::<f32>(X + 4 * i)));
-        crate::cpu::moe_experts(lr.gate.ty, lr.down.ty, &set, x, self.n_embd, self.ff, y).is_ok()
+        x.resize(len, 0.0);
+        // SAFETY: the rows lie inside the mailbox; the GPU wrote them before
+        // the sequence number this thread acquired.
+        unsafe { std::ptr::copy_nonoverlapping((self.mbox + X) as *const f32, x.as_mut_ptr(), len) };
+        crate::cpu::moe_experts_tokens(lr.gate.ty, lr.down.ty, &set, &pairs, x, tokens, self.n_embd, self.ff,
+            &mut y[..len]).ok()?;
+        Some(tokens)
     }
 }
 
 fn leader(sh: Arc<Shared>) {
-    let mut y = vec![0f32; sh.n_embd];
-    let mut x = Vec::with_capacity(sh.n_embd);
+    let mut y = vec![0f32; TOKENS * sh.n_embd];
+    let mut x = Vec::with_capacity(TOKENS * sh.n_embd);
     let mut last = sh.word(DONE).load(Ordering::Acquire);
-    // AIRUN_MOE_CPU_STATS=1: every 480 requests, the mean time serving one
-    // and the experts it listed.
+    // AIRUN_MOE_CPU_STATS=1: every 480 requests, the mean time serving one,
+    // the tokens it had and the experts it listed.
     let stats = std::env::var("AIRUN_MOE_CPU_STATS").is_ok_and(|v| v.trim() == "1");
-    let (mut served, mut busy_us, mut experts) = (0u64, 0u64, 0u64);
+    let (mut served, mut busy_us, mut experts, mut tokens) = (0u64, 0u64, 0u64, 0u64);
     loop {
         if sh.quit.load(Ordering::Relaxed) {
             return;
@@ -150,16 +171,19 @@ fn leader(sh: Arc<Shared>) {
             let t = sh.now_us();
             if stats {
                 experts += sh.read::<i32>(N).max(0) as u64;
+                tokens += sh.read::<i32>(T).max(0) as u64;
             }
-            if !sh.serve(&mut y, &mut x) {
-                y.iter_mut().for_each(|v| *v = 0.0);
+            let rows = sh.serve(&mut y, &mut x).unwrap_or_else(|| {
                 sh.word(ERR).store(s.max(1), Ordering::Relaxed);
-            }
-            let out = (sh.mbox + X + 4 * sh.n_embd) as *mut f32;
-            for (i, &v) in y.iter().enumerate() {
-                // SAFETY: the result row lies inside the mailbox; the GPU reads
-                // it only after the echo below.
-                unsafe { std::ptr::write_volatile(out.add(i), v) };
+                let rows = (sh.read::<i32>(T).max(0) as usize).min(TOKENS);
+                y[..rows * sh.n_embd].fill(0.0);
+                rows
+            });
+            // SAFETY: the result rows lie inside the mailbox; the GPU reads
+            // them only after the echo below.
+            unsafe {
+                std::ptr::copy_nonoverlapping(y.as_ptr(), (sh.mbox + X + 4 * TOKENS * sh.n_embd) as *mut f32,
+                    rows * sh.n_embd);
             }
             sh.word(DONE).store(s, Ordering::Release);
             last = s;
@@ -170,9 +194,9 @@ fn leader(sh: Arc<Shared>) {
                 served += 1;
                 busy_us += now - t;
                 if served % 480 == 0 {
-                    eprintln!("moe cpu: {:.0} us a request, {:.2} experts each (last 480)", busy_us as f64 / 480.0,
-                        experts as f64 / 480.0);
-                    (busy_us, experts) = (0, 0);
+                    eprintln!("moe cpu: {:.0} us a request, {:.2} tokens and {:.2} experts each (last 480)",
+                        busy_us as f64 / 480.0, tokens as f64 / 480.0, experts as f64 / 480.0);
+                    (busy_us, experts, tokens) = (0, 0, 0);
                 }
             }
             continue;
@@ -215,7 +239,7 @@ impl CpuExperts {
     /// layer is not served). `n_embd` and `ff` are the experts' shape.
     pub fn new(device: i32, layers: Vec<Option<LayerRef>>, n_embd: usize, ff: usize,
                stream: &airun_cuda::stream::Stream) -> Result<Self> {
-        let bytes = X + 8 * n_embd;
+        let bytes = X + 2 * TOKENS * 4 * n_embd;
         let mut mbox = PinnedBuffer::<u8>::new(bytes)?;
         mbox.as_mut_slice().fill(0);
         let mbox_dev = mbox.device_ptr(device)? as usize;
@@ -248,6 +272,12 @@ impl CpuExperts {
     /// Whether model layer `layer`'s host-side experts go through here.
     pub fn serves(&self, layer: usize) -> bool {
         self.serves.get(layer).copied().unwrap_or(false)
+    }
+
+    /// Whether a pass of `n` tokens routed to `top_k` experts each fits one
+    /// request.
+    pub fn takes(n: usize, top_k: usize) -> bool {
+        n >= 1 && n <= TOKENS && n * top_k <= SLOTS
     }
 
     /// The mailbox's device address, for the kernels.

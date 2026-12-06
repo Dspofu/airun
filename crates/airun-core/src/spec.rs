@@ -50,17 +50,15 @@ pub(super) struct Spec {
     /// The head's cache and `pending` describe exactly the first `n_past`
     /// positions. Anything that advances the caches without the head clears it.
     pub(super) synced: bool,
-    /// The verify of k + 1 tokens as a CUDA graph (one device only).
-    pub(super) vgraph: Option<VerifyGraph>,
-    /// The same split across GPUs: one graph per shard.
+    /// The verify of k + 1 tokens as CUDA graphs, in pieces per shard.
     pub(super) vsgraph: Option<ShardedVerifyGraph>,
     /// The one-row head step as a CUDA graph.
     mgraph: Option<VerifyGraph>,
     /// [`Runtime::advance_graphed`]'s graphs, by accepted count - 1.
     pub(super) agraphs: Vec<Option<AdvanceGraph>>,
     /// The verify and advance graphs of the draft lengths not in use, by
-    /// length: vgraph, vsgraph and agraphs hold those of `tuner.now`.
-    pub(super) parked: Vec<(usize, Option<VerifyGraph>, Option<ShardedVerifyGraph>, Vec<Option<AdvanceGraph>>)>,
+    /// length: vsgraph and agraphs hold those of `tuner.now`.
+    pub(super) parked: Vec<(usize, Option<ShardedVerifyGraph>, Vec<Option<AdvanceGraph>>)>,
     /// Picks the drafts per step (see [`DraftTuner`]).
     tuner: DraftTuner,
     /// The delta-net commit of a model split across GPUs, one graph per
@@ -174,18 +172,22 @@ impl Spec {
 /// at 5) and code at 5-6 (74.7 against 71.9 at 4), and a faster GPU or a
 /// cheaper head moves it again. Each draft position's acceptance (given the
 /// ones before it were taken) and each length's step time are running
-/// averages; a length not measured yet is estimated from its neighbour,
-/// which makes it worth one try. AIRUN_DRAFT_FIXED=1 always drafts `--draft`.
+/// averages; a length not measured yet, or not for STALE steps, is estimated
+/// from its nearest measured neighbour, optimistically, which makes it worth
+/// one try. AIRUN_DRAFT_FIXED=1 always drafts `--draft`.
 pub(super) struct DraftTuner {
     max: usize,
     now: usize,
     /// Per draft position: decayed counts of times it was reached and taken.
     reached: Vec<f64>,
     taken: Vec<f64>,
-    /// Per length (index k): step milliseconds, once measured.
+    /// Per length (index k): step milliseconds, once measured, and the step
+    /// count at the last measurement.
     ms: Vec<Option<f64>>,
-    /// Steps seen since the length last changed (the first two at a new
-    /// length capture its graphs).
+    at: Vec<usize>,
+    /// Steps seen, and steps since the length last changed (the first two at
+    /// a new length capture its graphs).
+    steps: usize,
     since: usize,
     fixed: bool,
 }
@@ -200,11 +202,21 @@ impl DraftTuner {
     const MARGIN: f64 = 1.03;
     /// What one more draft is assumed to add to a step before it is measured.
     const STEP_PER_DRAFT: f64 = 0.05;
+    /// Steps after which a length's time counts as not measured: the
+    /// context, the text and the experts' placement have moved since.
+    const STALE: usize = 512;
+    /// A step's time counts at most this many times the length's mean: a
+    /// step that also rebalanced the experts in RAM, or met another
+    /// request's prompt, says nothing about the length. Unheld, one such
+    /// step left 2 drafts at 32 ms against 21 measured before it, and the
+    /// tuner on 1 for the rest of the reply.
+    const SPIKE: f64 = 1.5;
 
     fn new(max: usize) -> Self {
         let fixed = std::env::var("AIRUN_DRAFT_FIXED").is_ok_and(|v| v.trim() != "0");
         Self { max, now: max.min(crate::loader::DEFAULT_DRAFT).max(1).min(max.max(1)),
-            reached: vec![0.0; max], taken: vec![0.0; max], ms: vec![None; max + 1], since: 0, fixed }
+            reached: vec![0.0; max], taken: vec![0.0; max], ms: vec![None; max + 1], at: vec![0; max + 1], steps: 0,
+            since: 0, fixed }
     }
 
     /// One step: `k` drafts verified, the first `accepted` taken, in `ms`.
@@ -225,10 +237,12 @@ impl DraftTuner {
             }
         }
         self.since += 1;
+        self.steps += 1;
         // The first step at a new length captures its graphs; a shortened
         // step near the context's end says nothing about the length.
         if self.since > 2 && k == self.now && k <= self.max {
-            self.ms[k] = Some(self.ms[k].map_or(ms, |m| 0.75 * m + 0.25 * ms));
+            self.ms[k] = Some(self.ms[k].map_or(ms, |m| 0.75 * m + 0.25 * ms.min(Self::SPIKE * m)));
+            self.at[k] = self.steps;
         }
     }
 
@@ -247,15 +261,27 @@ impl DraftTuner {
         e
     }
 
-    /// Milliseconds a step at `k` takes: measured, or the nearest measured
-    /// length's plus STEP_PER_DRAFT of it a draft.
+    /// Milliseconds a step at `k` takes: measured within STALE steps, else
+    /// estimated from the nearest length that is: a longer one costs
+    /// STEP_PER_DRAFT more a draft, a shorter one its share of the verify's
+    /// tokens. Both are optimistic, so the estimate earns a length one try,
+    /// and measuring settles it. A draft's real cost ranges from a few
+    /// percent of a step (dense layers, read once for all the rows) to near
+    /// its share (a mixture of experts reads others for each row: Qwen4-35B-
+    /// A3B with experts in RAM, 4 drafts 32.8 ms against 24 at 3), and with
+    /// only the first estimate the tuner never tried 3 from 4.
     fn ms_at(&self, k: usize) -> Option<f64> {
-        if let Some(m) = self.ms[k] {
+        let fresh = |j: usize| self.ms[j].filter(|_| j == self.now || self.steps - self.at[j] <= Self::STALE);
+        if let Some(m) = fresh(k) {
             return Some(m);
         }
-        (1..=self.max).filter_map(|j| self.ms[j].map(|m| (j, m)))
+        (1..=self.max).filter_map(|j| fresh(j).map(|m| (j, m)))
             .min_by_key(|&(j, _)| j.abs_diff(k))
-            .map(|(j, m)| m * (1.0 + Self::STEP_PER_DRAFT * (k as f64 - j as f64)))
+            .map(|(j, m)| if k > j {
+                m * (1.0 + Self::STEP_PER_DRAFT * (k - j) as f64)
+            } else {
+                m * (k + 1) as f64 / (j + 1) as f64
+            })
     }
 
     /// The length for the next step: the current one or a neighbour.
@@ -288,12 +314,16 @@ impl DraftTuner {
     }
 }
 
-/// A verify split across GPUs, captured as one graph per shard and replayed on
-/// each device's stream; the residual rows cross between GPUs outside the
-/// graphs (handoff), as in [`DecodeGraph`]. Issued launch by launch, a split
-/// verify of the 27B took 50.7 ms against 40.5 ms graphed on one GPU.
+/// A verify split across GPUs, captured per shard in the decode step's pieces
+/// ([`Runtime::decode_pieces`]) and replayed on each device's stream; the
+/// residual rows cross between GPUs outside the graphs (handoff), as in
+/// [`DecodeGraph`]. Issued launch by launch, a split verify of the 27B took
+/// 50.7 ms against 40.5 ms graphed on one GPU. As one graph per shard, the
+/// GPU waited for the host to submit all of it: 3.4 ms of every verify for
+/// the 31 layers (1928 nodes) of Qwen4-35B-A3B's first GPU on an i5-10400F.
 pub(super) struct ShardedVerifyGraph {
-    graphs: Vec<Option<airun_cuda::Graph>>,
+    /// Per shard, its pieces in launch order; empty until captured.
+    graphs: Vec<Vec<airun_cuda::Graph>>,
     tokens: airun_cuda::PinnedBuffer<i32>,
     positions: airun_cuda::PinnedBuffer<i32>,
 }
@@ -337,9 +367,8 @@ pub(super) struct AdvanceGraph {
     positions: airun_cuda::PinnedBuffer<i32>,
 }
 
-/// A captured verify pass and the pinned staging its replays read, as
-/// [`DecodeGraph`] for decode: a verify is ~2000 launches, which issued one by
-/// one left the GPU idle for a quarter of the pass.
+/// A captured pass and the pinned staging its replays read, as
+/// [`DecodeGraph`] for decode: the one-row head step ([`Runtime::mtp_run_graphed`]).
 pub(super) struct VerifyGraph {
     graph: Option<airun_cuda::Graph>,
     tokens: airun_cuda::PinnedBuffer<i32>,
@@ -480,7 +509,6 @@ impl Runtime {
                 None => None,
             },
             synced: false,
-            vgraph: None,
             vsgraph: None,
             mgraph: None,
             agraphs: Vec::new(),
@@ -735,6 +763,7 @@ impl Runtime {
         }
         let n = n_rows * t;
         self.kv_loan_guard(self.n_past + t)?;
+        self.kick_cpu_experts(n);
         let mut seen = std::collections::HashSet::new();
         let (mut ids, mut positions, mut rope, mut past) = (Vec::with_capacity(n), Vec::with_capacity(n),
             vec![0i32; 3 * n], Vec::with_capacity(n_rows));
@@ -1316,12 +1345,13 @@ impl Runtime {
         // Everything after the commit runs on the output device, where the
         // head lives. With one GPU the commit goes into the graph too; split
         // across GPUs it touches every device, so it is queued on their own
-        // streams first (no wait: each stream orders it before its next pass).
+        // streams (no wait: each stream orders it before its next pass): the
+        // other devices' beside the drafts, the output device's after them --
+        // the drafts do not read it, and queued first it held them back
+        // ~0.15-0.25 ms a step (Qwen4-35B-A3B over two GPUs), where behind
+        // them it runs beside the next pass's first device.
         let si = self.states.len() - 1;
         let with_commit = si == 0;
-        if !with_commit {
-            self.commit_graphed(m)?;
-        }
         device::set_device(self.states[si].device)?;
         let built = if g.graph.is_none() {
             // SAFETY of the capture: everything queued lives in `self` or `g`,
@@ -1338,7 +1368,13 @@ impl Runtime {
         });
         self.spec.as_mut().expect("set up by spec_init").agraphs[m - 1] = Some(g);
         launched?;
+        if !with_commit {
+            self.commit_graphed(m, 0..si)?;
+        }
         self.states[si].stream.synchronize()?;
+        if !with_commit {
+            self.commit_graphed(m, si..si + 1)?;
+        }
         Ok(self.sp().picks_host.as_slice()[..k].iter().map(|&t| t as u32).collect())
     }
 
@@ -1391,13 +1427,11 @@ impl Runtime {
         if after == before {
             return;
         }
-        let v = sp.vgraph.take();
         let vs = sp.vsgraph.take();
         let a = std::mem::take(&mut sp.agraphs);
-        sp.parked.push((before, v, vs, a));
+        sp.parked.push((before, vs, a));
         if let Some(i) = sp.parked.iter().position(|p| p.0 == after) {
-            let (_, v, vs, a) = sp.parked.swap_remove(i);
-            sp.vgraph = v;
+            let (_, vs, a) = sp.parked.swap_remove(i);
             sp.vsgraph = vs;
             sp.agraphs = a;
         }
@@ -1482,15 +1516,15 @@ impl Runtime {
     /// of host time per step on the 27B over two GPUs (WDDM launches), the
     /// first GPU's before the second's. Queued without a wait: each stream
     /// orders it before its next pass.
-    fn commit_graphed(&mut self, m: usize) -> Result<()> {
-        let shards = self.states.len();
+    fn commit_graphed(&mut self, m: usize, shards: std::ops::Range<usize>) -> Result<()> {
         {
+            let n = self.states.len();
             let sp = self.spec.as_mut().expect("set up by spec_init");
-            if sp.cgraphs.len() < shards {
-                sp.cgraphs.resize_with(shards, Vec::new);
+            if sp.cgraphs.len() < n {
+                sp.cgraphs.resize_with(n, Vec::new);
             }
         }
-        for si in 0..shards {
+        for si in shards {
             device::set_device(self.states[si].device)?;
             let taken = {
                 let sp = self.spec.as_mut().expect("set up by spec_init");
@@ -1563,71 +1597,30 @@ impl Runtime {
     fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
         self.kv_loan_guard(self.n_past + tokens.len())?;
         let n = tokens.len();
+        self.kick_cpu_experts(n);
         let full = n == self.draft_now() + 1 && !graphs_disabled();
-        if full && self.states.len() > 1 && !shard_graphs_disabled() {
+        // Graphed, in pieces (AIRUN_NO_VERIFY_SHARD_GRAPHS=1 issues a verify
+        // split across GPUs launch by launch).
+        if full && (self.states.len() == 1 || !shard_graphs_disabled()) {
             return self.verify_sharded(tokens);
         }
-        let graphed = full && self.states.len() == 1;
-        if !graphed {
-            let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-            let positions: Vec<i32> = (0..n).map(|i| (self.n_past + i) as i32).collect();
-            self.queue_verify(&ids, &positions)?;
-            self.queue_picks(n)?;
-            return self.read_picks(n);
-        }
-
-        let mut vg = match self.spec.as_mut().expect("set up by spec_init").vgraph.take() {
-            Some(vg) => vg,
-            None => VerifyGraph {
-                graph: None,
-                tokens: airun_cuda::PinnedBuffer::new(n)?,
-                positions: airun_cuda::PinnedBuffer::new(n)?,
-            },
-        };
-        for (i, &t) in tokens.iter().enumerate() {
-            vg.tokens.as_mut_slice()[i] = t as i32;
-            vg.positions.as_mut_slice()[i] = (self.n_past + i) as i32;
-        }
-        device::set_device(self.states[0].device)?;
-        // The graph only uploads the PLE rows from the pinned staging (a
-        // capture fills them once): hash and read this verify's.
-        let filled = if vg.graph.is_some() { self.ple_fill(vg.tokens.as_slice()) } else { Ok(()) };
-        if let Err(e) = filled {
-            self.spec.as_mut().expect("set up by spec_init").vgraph = Some(vg);
-            return Err(e);
-        }
-        let built = if vg.graph.is_none() {
-            // SAFETY of the capture: everything queued lives in `self` or `vg`,
-            // and `vg` goes back into `self.spec` below.
-            airun_cuda::Graph::begin_capture(&self.states[0].stream)?;
-            let queued = self.queue_verify(vg.tokens.as_slice(), vg.positions.as_slice())
-                .and_then(|_| self.queue_picks(n));
-            let ended = airun_cuda::Graph::end_capture(&self.states[0].stream);
-            queued.and_then(|_| Ok(ended?)).map(|g| vg.graph = Some(g))
-        } else {
-            Ok(())
-        };
-        let launched = built.and_then(|_| {
-            Ok(vg.graph.as_ref().expect("graph was just built").launch(&self.states[0].stream)?)
-        });
-        self.spec.as_mut().expect("set up by spec_init").vgraph = Some(vg);
-        launched?;
-        let st = &self.states[0];
-        st.stream.synchronize()?;
-        let sp = self.sp();
-        Ok(sp.picks_host.as_slice()[..n].iter().map(|&t| t as u32).collect())
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let positions: Vec<i32> = (0..n).map(|i| (self.n_past + i) as i32).collect();
+        self.queue_verify(&ids, &positions)?;
+        self.queue_picks(n)?;
+        self.read_picks(n)
     }
 
-    /// [`Self::verify`] on a model split across GPUs: each shard's part of the
-    /// pass (and the picks, on the last) replays as its own graph, with the
-    /// residual handed between them as in decode.
+    /// [`Self::verify`] as graphs: each shard's part of the pass (and the
+    /// picks, on the last) replays in pieces, with the residual handed between
+    /// shards as in decode.
     fn verify_sharded(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
         let n = tokens.len();
         let shards = self.states.len();
         let mut vg = match self.spec.as_mut().expect("set up by spec_init").vsgraph.take() {
             Some(vg) => vg,
             None => ShardedVerifyGraph {
-                graphs: (0..shards).map(|_| None).collect(),
+                graphs: (0..shards).map(|_| Vec::new()).collect(),
                 tokens: airun_cuda::PinnedBuffer::new(n)?,
                 positions: airun_cuda::PinnedBuffer::new(n)?,
             },
@@ -1639,36 +1632,47 @@ impl Runtime {
             vg.tokens.as_mut_slice()[i] = t as i32;
             vg.positions.as_mut_slice()[i] = (self.n_past + i) as i32;
         }
-        // A replayed graph only uploads the PLE rows from the pinned staging.
-        let mut result = if vg.graphs.iter().any(|g| g.is_some()) { self.ple_fill(vg.tokens.as_slice()) } else { Ok(()) };
-        for si in 0..shards {
-            if result.is_err() { break; }
+        let mut result = Ok(());
+        'shards: for si in 0..shards {
             if si > 0 {
                 result = self.handoff(si, n);
                 if result.is_err() { break; }
             }
             device::set_device(self.states[si].device)?;
-            if vg.graphs[si].is_none() {
-                // SAFETY of the capture: everything queued lives in `self` or
-                // `vg`, and `vg` goes back into `self.spec` below.
-                self.defer = true;
-                self.skip_logits = true;
-                airun_cuda::Graph::begin_capture(&self.states[si].stream)?;
-                let mut queued = self.queue_shard(si, vg.tokens.as_slice(), vg.positions.as_slice(), true, true, false);
-                if si + 1 == shards {
-                    queued = queued.and_then(|_| self.queue_picks(n));
+            let built = !vg.graphs[si].is_empty();
+            let pieces = self.decode_pieces(si);
+            for (pi, piece) in pieces.iter().enumerate() {
+                if !built {
+                    // SAFETY of the capture: everything queued lives in `self`
+                    // or `vg`, and `vg` goes back into `self.spec` below.
+                    self.defer = true;
+                    self.skip_logits = true;
+                    airun_cuda::Graph::begin_capture(&self.states[si].stream)?;
+                    let mut queued = self.queue_piece(si, piece, vg.tokens.as_slice(), vg.positions.as_slice());
+                    if piece.output {
+                        queued = queued.and_then(|_| self.queue_picks(n));
+                    }
+                    let ended = airun_cuda::Graph::end_capture(&self.states[si].stream);
+                    self.defer = false;
+                    self.skip_logits = false;
+                    match queued.and_then(|_| Ok(ended?)) {
+                        Ok(g) => vg.graphs[si].push(g),
+                        Err(e) => {
+                            vg.graphs[si].clear();
+                            result = Err(e);
+                            break 'shards;
+                        }
+                    }
+                } else if piece.ple {
+                    // A replay only uploads the PLE rows from the pinned
+                    // staging: they are hashed and read here, while the
+                    // pieces before this one run.
+                    result = self.ple_fill(vg.tokens.as_slice());
+                    if result.is_err() { break 'shards; }
                 }
-                let ended = airun_cuda::Graph::end_capture(&self.states[si].stream);
-                self.defer = false;
-                self.skip_logits = false;
-                match queued.and_then(|_| Ok(ended?)) {
-                    Ok(g) => vg.graphs[si] = Some(g),
-                    Err(e) => { result = Err(e); break; }
-                }
+                result = vg.graphs[si][pi].launch(&self.states[si].stream).map_err(Into::into);
+                if result.is_err() { break 'shards; }
             }
-            result = vg.graphs[si].as_ref().expect("graph was just built")
-                .launch(&self.states[si].stream).map_err(Into::into);
-            if result.is_err() { break; }
         }
         self.spec.as_mut().expect("set up by spec_init").vsgraph = Some(vg);
         result?;
@@ -2046,7 +2050,10 @@ mod tests {
     /// Simulated steps: draft i is taken with probability acc[i] given the
     /// ones before it, and a step at k drafts costs ms[k]. The tuner must
     /// settle on the length with the most tokens per millisecond, from above
-    /// and from below, and move when the text changes.
+    /// and from below, and move when the text changes. On a dense model it
+    /// may sit on a neighbour within its margin of the best, and tries the
+    /// shorter lengths now and then (their estimate is optimistic): what it
+    /// must keep is the rate, within 3% of the best length's.
     #[test]
     fn draft_tuner_settles_on_the_fastest_length() {
         fn run(t: &mut DraftTuner, acc: &[f64], ms: &[f64], steps: usize, seed: &mut u64) -> Vec<usize> {
@@ -2065,10 +2072,17 @@ mod tests {
             }
             used
         }
+        let y_of = |acc: &[f64], k: usize| (0..k).fold((1.0, 1.0), |(e, p), i| (e + p * acc[i], p * acc[i])).0;
         let best = |acc: &[f64], ms: &[f64]| (1..ms.len()).max_by(|&x, &y| {
-            let y_of = |k: usize| (0..k).fold((1.0, 1.0), |(e, p), i| (e + p * acc[i], p * acc[i])).0;
-            (y_of(x) / ms[x]).total_cmp(&(y_of(y) / ms[y]))
+            (y_of(acc, x) / ms[x]).total_cmp(&(y_of(acc, y) / ms[y]))
         }).unwrap();
+        // Expected tokens per millisecond of the steps taken, against the best
+        // length's.
+        let share = |acc: &[f64], ms: &[f64], used: &[usize]| {
+            let (tok, t) = (1..ms.len()).fold((0.0, 0.0), |(a, b), k| (a + used[k] as f64 * y_of(acc, k), b + used[k] as f64 * ms[k]));
+            let w = best(acc, ms);
+            tok / t / (y_of(acc, w) / ms[w])
+        };
         let ms = [0.0, 41.0, 43.6, 45.9, 49.7, 52.4, 58.3];
         let chat = [0.62, 0.6, 0.6, 0.55, 0.5, 0.5];
         let code = [0.8, 0.85, 0.85, 0.85, 0.8, 0.8];
@@ -2080,14 +2094,69 @@ mod tests {
             run(&mut t, acc, &ms, 400, &mut seed);
             let used = run(&mut t, acc, &ms, 400, &mut seed);
             let want = best(acc, &ms);
-            assert!(used[want] > 300 || used[want] + used[want.saturating_sub(1)].max(used[(want + 1).min(6)]) > 360,
-                "start {start}: best {want}, used {used:?}");
+            let got = share(acc, &ms, &used);
+            assert!(got > 0.97, "start {start}: best {want}, used {used:?}, {got:.3} of its rate");
+        }
+        // A mixture of experts' verify, each draft near a token's share of the
+        // step: from the default length the tuner finds the shorter best.
+        let moe = [0.0, 18.0, 21.0, 24.0, 32.8, 37.0, 42.0];
+        for acc in [&chat, &[0.55, 0.45, 0.4, 0.35, 0.3, 0.3]] {
+            let mut t = DraftTuner::new(6);
+            t.fixed = false;
+            run(&mut t, acc, &moe, 400, &mut seed);
+            let used = run(&mut t, acc, &moe, 400, &mut seed);
+            let want = best(acc, &moe);
+            assert!(used[want] > 300 && share(acc, &moe, &used) > 0.97, "best {want}, used {used:?}");
         }
         // The text changes from chat to code: the tuner follows.
         let mut t = DraftTuner::new(6);
         t.fixed = false;
         run(&mut t, &chat, &ms, 400, &mut seed);
         let used = run(&mut t, &code, &ms, 600, &mut seed);
-        assert!(used[best(&code, &ms)] > 300, "{used:?}");
+        assert!(used[best(&code, &ms)] > 300 && share(&code, &ms, &used) > 0.97, "{used:?}");
+    }
+
+    /// One slow step (a rebalance of the experts in RAM, another request's
+    /// prompt) must not move the length's time with it, nor, recurring, keep
+    /// the tuner off the best length; neither must a cold start's slow steps.
+    #[test]
+    fn draft_tuner_holds_slow_steps() {
+        let mut t = DraftTuner::new(6);
+        t.fixed = false;
+        t.now = 2;
+        for _ in 0..15 {
+            t.observe(2, 1, 20.0);
+        }
+        t.observe(2, 1, 60.0);
+        let m = t.ms[2].unwrap();
+        assert!(m < 23.0, "one slow step took the mean to {m}");
+
+        let yield_of = |acc: &[f64], k: usize| (0..k).fold((1.0, 1.0), |(e, p), i| (e + p * acc[i], p * acc[i])).0;
+        let real = [0.0, 17.5, 19.5, 22.0, 26.0, 30.0, 34.0];
+        let mut seed = 11u64;
+        for acc in [[0.62, 0.55, 0.5, 0.45, 0.4, 0.4], [0.75, 0.7, 0.65, 0.6, 0.55, 0.5], [0.55, 0.45, 0.4, 0.35, 0.3, 0.3]] {
+            let mut t = DraftTuner::new(6);
+            t.fixed = false;
+            let (mut tokens, mut ms) = (0.0, 0.0);
+            for i in 0..1400 {
+                let k = t.now;
+                let mut a = 0;
+                while a < k {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    if ((seed >> 33) as f64 / (1u64 << 31) as f64) >= acc[a] { break; }
+                    a += 1;
+                }
+                // The first 60 steps on a cold GPU; every 8th rebalances.
+                let step = real[k] * if i < 60 { 1.8 } else { 1.0 } + if i % 8 == 7 { 22.0 } else { 0.0 };
+                if i >= 400 {
+                    tokens += yield_of(&acc, k);
+                    ms += real[k];
+                }
+                t.observe(k, a, step);
+                t.choose();
+            }
+            let best = (1..7).map(|k| yield_of(&acc, k) / real[k]).fold(0.0, f64::max);
+            assert!(tokens / ms > 0.96 * best, "{:.4} of the best rate {best:.4}", tokens / ms);
+        }
     }
 }

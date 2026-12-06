@@ -387,6 +387,51 @@ __global__ __launch_bounds__(32 * F32_ROWS_RB) void matvec_f32_rows_kernel(
     }
 }
 
+// matvec_f32_rows_kernel for 2..8 tokens: a block a row, its 128 threads four
+// columns at a time, every token's activations (from L2 after the first
+// block) against the row read once. The rows kernel's 64 blocks staged the
+// activations through shared memory 128 columns at a time, two barriers
+// each: a 3-token verify's MoE router (256 x 2048) took 12.5 us on a 5060 Ti,
+// a third of what its 2 MB allow. Each token's dot is summed in another
+// order than the rows kernel's, so this path is held to the selftest bound.
+template <int NT>
+__global__ __launch_bounds__(128) void matvec_f32_narrow_kernel(
+    const float* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    const int K,
+    const int n_rows,
+    const int n_tokens) {
+
+    const int row = blockIdx.x;
+    const float4* wr = (const float4*)(w + (size_t)row * K);
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    for (int c = threadIdx.x; c < K / 4; c += 128) {
+        const float4 wv = wr[c];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < n_tokens) {
+                const float4 xv = ((const float4*)(x + (size_t)t * K))[c];
+                acc[t] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[t]))));
+            }
+        }
+    }
+    __shared__ float red[NT][4];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float s = warp_reduce_sum(acc[t]);
+        if (lane == 0) red[t][warp] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x < NT && threadIdx.x < n_tokens) {
+        const int t = threadIdx.x;
+        y[(size_t)t * n_rows + row] = (red[t][0] + red[t][1]) + (red[t][2] + red[t][3]);
+    }
+}
+
 // AIRUN_NO_FEW_ROWS=1 sends a matrix of a few rows back to the row-parallel
 // kernels.
 static bool few_rows_disabled() {
@@ -1382,6 +1427,156 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_q8_multi_kernel(
     }
 }
 
+// One group of matvec_q8_multi_kernel's inner loop: an activation block's
+// codes and scales (q8a_words), then decoded codes q and scales against them,
+// into acc.
+__device__ __forceinline__ void q8a_words(const block_q8a* a, int aw[8], float2& ds) {
+    // 36-byte blocks: 4-byte alignment only.
+#pragma unroll
+    for (int i = 0; i < 8; ++i) aw[i] = ((const int*)a->qs)[i];
+    ds = __half22float2(a->ds);
+}
+template <int TYPE>
+__device__ __forceinline__ void q8_group_dot(const uint32_t q[8], float s0, float s1, float m,
+                                             const int aw[8], const float2 ds, float& acc) {
+    using D = mmq_decode<TYPE>;
+    if constexpr (D::SPLIT) {
+        int d0 = 0, d1 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) d0 = __dp4a((int)q[i], aw[i], d0);
+#pragma unroll
+        for (int i = 4; i < 8; ++i) d1 = __dp4a((int)q[i], aw[i], d1);
+        acc += (s0 * (float)d0 + s1 * (float)d1) * ds.x;
+    } else {
+        int d = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d = __dp4a((int)q[i], aw[i], d);
+        float v = s0 * ds.x * (float)d;
+        if constexpr (D::HAS_MIN) v -= m * ds.y;
+        acc += v;
+    }
+}
+
+// matvec_q8_multi_kernel for a matrix too narrow to fill the GPU at 16 rows a
+// block, against 2..8 tokens: a block per row, THREADS threads over its groups
+// (matvec_tallk_kernel's layout, on the integer path). Qwen4-35B-A3B's
+// hyper-connection mixes read their 8192 columns into 256 rows and 4 stream
+// weights twice a layer: on a 5060 Ti the 4-row matrix took 10 us on the
+// single block the warp kernel gave it, the 256-row one 12 us on 16 blocks,
+// for 2.2 MB. The block reduction sums in another order than the warp kernel,
+// so this path is held to the selftest bound, not bit equality.
+template <int TYPE, int NT, int THREADS>
+__global__ __launch_bounds__(THREADS) void matvec_q8_narrow_kernel(
+    const uint8_t* __restrict__ w,
+    const block_q8a* __restrict__ xq,
+    float* __restrict__ y,
+    const int K,
+    const int n_rows,
+    const int n_tokens,
+    const size_t row_bytes) {
+
+    using D = mmq_decode<TYPE>;
+    const int row = blockIdx.x;
+    const int groups = K / 32;
+    const uint8_t* wr = w + (size_t)row * row_bytes;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    for (int g = threadIdx.x; g < groups; g += THREADS) {
+        typename D::Raw raw;
+        D::load(wr, g, raw);
+        uint32_t q[8];
+        float s0, s1, m;
+        D::decode(raw, g, q, s0, s1, m);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= n_tokens) continue;
+            int aw[8];
+            float2 ds;
+            q8a_words(xq + (size_t)t * groups + g, aw, ds);
+            q8_group_dot<TYPE>(q, s0, s1, m, aw, ds, acc[t]);
+        }
+    }
+    __shared__ float red[NT][THREADS / 32];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float s = warp_reduce_sum(acc[t]);
+        if (lane == 0) red[t][warp] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x < NT && threadIdx.x < n_tokens) {
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < THREADS / 32; ++i) s += red[threadIdx.x][i];
+        y[(size_t)threadIdx.x * n_rows + row] = s;
+    }
+}
+
+// matvec_q8_multi_kernel for a matrix of few columns (K <= 512: Qwen4-35B-
+// A3B's rank-256 hyper-connection up projection, a shared expert's 512-wide
+// down) against 2..8 tokens. A lane per group left most of each warp idle --
+// 8 of 32 lanes at K = 256, 9 us for 2.2 MB on a 5060 Ti. Here the warp's lanes
+// form teams of L (the groups, rounded up to a power of two), a row per team
+// at a time. A team's reduction is the tail of warp_reduce_sum's tree, the
+// lanes it drops held zeros: the sums are the warp kernel's to the bit.
+template <int TYPE, int NT, int L>
+__global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_q8_short_kernel(
+    const uint8_t* __restrict__ w,
+    const block_q8a* __restrict__ xq,
+    float* __restrict__ y,
+    const int K,
+    const int n_rows,
+    const int n_tokens,
+    const size_t row_bytes) {
+
+    using D = mmq_decode<TYPE>;
+    constexpr int TEAMS = 32 / L;
+    const int g = threadIdx.x % L, team = threadIdx.x / L;
+    const int groups = K / 32;
+    // The warp's rows: ROWS_PER_WARP rounds of TEAMS consecutive rows, so
+    // each round reads one contiguous run.
+    const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS_PER_WARP * TEAMS;
+    if (row0 >= n_rows) return;
+
+    float acc[ROWS_PER_WARP][NT];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    if (g < groups) {
+        typename D::Raw raw[ROWS_PER_WARP];
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            D::load(w + (size_t)min(row0 + r * TEAMS + team, n_rows - 1) * row_bytes, g, raw[r]);
+        }
+        uint32_t q[ROWS_PER_WARP][8];
+        float s0[ROWS_PER_WARP], s1[ROWS_PER_WARP], m[ROWS_PER_WARP];
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) D::decode(raw[r], g, q[r], s0[r], s1[r], m[r]);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= n_tokens) continue;
+            int aw[8];
+            float2 ds;
+            q8a_words(xq + (size_t)t * groups + g, aw, ds);
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) q8_group_dot<TYPE>(q[r], s0[r], s1[r], m[r], aw, ds, acc[r][t]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int row = row0 + r * TEAMS + team;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float s = acc[r][t];
+#pragma unroll
+            for (int off = L / 2; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+            if (g == 0 && row < n_rows && t < n_tokens) y[(size_t)t * n_rows + row] = s;
+        }
+    }
+}
+
 // Prefill: token x row tile as in matvec_tiled_kernel. The integer dot both
 // shrinks the activation reads 4x and replaces 32 FMAs with 8 dp4a per group,
 // which is what an instruction-bound kernel wants.
@@ -1732,6 +1927,19 @@ static bool q8_multi_disabled() {
     static int cached = -1;
     if (cached < 0) {
         const char* v = getenv("AIRUN_NO_Q8_MULTI");
+        cached = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+// AIRUN_NO_NARROW=1 keeps a 2..8-token pass over a narrow or few-column
+// matrix on the row-parallel kernels (matvec_q8_multi_kernel,
+// matvec_f32_rows_kernel; see matvec_q8_narrow_kernel, matvec_q8_short_kernel
+// and matvec_f32_narrow_kernel).
+static bool narrow_disabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("AIRUN_NO_NARROW");
         cached = (v && v[0] && v[0] != '0') ? 1 : 0;
     }
     return cached == 1;
@@ -2306,6 +2514,16 @@ airun_status airun_matvec(
     const dim3 block(32, ROWS_PER_BLOCK);
     const int grid_rows = (n_rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
 
+    if (type_id == AIRUN_TYPE_F32 && n_tokens > 1 && n_tokens <= 8 && n_rows > FEW_ROWS && n_rows < 512
+        && k % 128 == 0 && !few_rows_disabled() && !narrow_disabled()) {
+        if (n_tokens <= 2) matvec_f32_narrow_kernel<2><<<n_rows, 128, 0, stream>>>((const float*)w, (const float*)x,
+            (float*)y, k, n_rows, n_tokens);
+        else if (n_tokens <= 4) matvec_f32_narrow_kernel<4><<<n_rows, 128, 0, stream>>>((const float*)w, (const float*)x,
+            (float*)y, k, n_rows, n_tokens);
+        else matvec_f32_narrow_kernel<8><<<n_rows, 128, 0, stream>>>((const float*)w, (const float*)x,
+            (float*)y, k, n_rows, n_tokens);
+        AIRUN_CHECK_LAUNCH();
+    }
     if (type_id == AIRUN_TYPE_F32 && n_tokens > 1 && n_tokens <= 256 && n_rows > FEW_ROWS && n_rows < 512
         && k % 128 == 0 && !few_rows_disabled()) {
         const dim3 fgrid((n_rows + F32_ROWS_RB - 1) / F32_ROWS_RB, (n_tokens + F32_ROWS_TT - 1) / F32_ROWS_TT);
@@ -2753,6 +2971,42 @@ airun_status airun_matvec_q8(
                     (const uint8_t*)w, xt, yt, k, n_rows, nt, (size_t)row_bytes);
             }
         }
+    } else if (n_tokens <= 8 && !q8_multi_disabled() && !narrow_disabled() && k <= 512) {
+        // Few columns: the warp's lanes in teams of the row's groups.
+        const int L = k / 32 <= 8 ? 8 : 16;
+        const int rows_per_block = ROWS_PER_BLOCK * ROWS_PER_WARP * (32 / L);
+        const dim3 grid((n_rows + rows_per_block - 1) / rows_per_block, 1);
+#define SHORT(TYPE, NT) do {                                                                          \
+            if (L == 8) matvec_q8_short_kernel<TYPE, NT, 8><<<grid, block, 0, stream>>>(               \
+                (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, n_tokens, (size_t)row_bytes); \
+            else matvec_q8_short_kernel<TYPE, NT, 16><<<grid, block, 0, stream>>>(                     \
+                (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, n_tokens, (size_t)row_bytes); \
+        } while (0)
+#define LAUNCH(TYPE) if (n_tokens <= 2) SHORT(TYPE, 2); else if (n_tokens <= 4) SHORT(TYPE, 4); else SHORT(TYPE, 8);
+        switch (type_id) {
+            AIRUN_FOR_EACH_Q8_TYPE(AIRUN_CASE)
+            default: return AIRUN_ERR_BAD_TYPE;
+        }
+#undef LAUNCH
+#undef SHORT
+    } else if (n_tokens <= 8 && !q8_multi_disabled() && !narrow_disabled() && k / 32 >= 64
+               && (n_rows + ROWS_PER_BLOCK * ROWS_PER_WARP - 1) / (ROWS_PER_BLOCK * ROWS_PER_WARP) < 2 * mmq_sm_count()) {
+        // Too few rows to give every SM two of the warp kernel's blocks: a
+        // block a row.
+        const bool wide = k / 32 >= 128;
+#define NARROW(TYPE, NT) do {                                                                         \
+            if (wide) matvec_q8_narrow_kernel<TYPE, NT, 128><<<n_rows, 128, 0, stream>>>(              \
+                (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, n_tokens, (size_t)row_bytes); \
+            else matvec_q8_narrow_kernel<TYPE, NT, 64><<<n_rows, 64, 0, stream>>>(                     \
+                (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, n_tokens, (size_t)row_bytes); \
+        } while (0)
+#define LAUNCH(TYPE) if (n_tokens <= 2) NARROW(TYPE, 2); else if (n_tokens <= 4) NARROW(TYPE, 4); else NARROW(TYPE, 8);
+        switch (type_id) {
+            AIRUN_FOR_EACH_Q8_TYPE(AIRUN_CASE)
+            default: return AIRUN_ERR_BAD_TYPE;
+        }
+#undef LAUNCH
+#undef NARROW
     } else if (n_tokens <= 8 && !q8_multi_disabled()) {
         const int warps = (n_rows + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
         const dim3 grid((warps + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, 1);

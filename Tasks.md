@@ -19,6 +19,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B `serve --draft 6 --parallel 4 -c 248144` with experts in RAM: prompts layer by layer with each layer's host-side experts copied to VRAM once per span; CPU experts take verifies of several tokens; verify graphs in pieces; the draft tuner tries shorter lengths and holds slow steps; int8 MoE kernels up to 15 tokens; narrow/few-column matvecs of 2..8 tokens and the MoE router get their own kernels; the output GPU's speculative commit queued after the drafts
+  - One stream 60-78 -> ~98 tok/s, four streams ~135-141 -> ~150, prompts of 3.7k-17k tokens ~780-870 -> ~1340-1620 tok/s (layer sums and logits identical); selftest and cargo test pass; greedy text coherent (with experts in RAM it varies run to run, as before).
+
 [X] - commit `db87060` | `Dspofu` - `Claude` | Qwen4 (qwen4exp) MTP head: `--draft` drafts with `blk.N.nextn` (streams in through `eh_proj`, out through `nextn.hc_head`); the verify defers the PLE conv history to the commit
   - Qwen4-35B-A3B NVFP4, `serve --parallel 4 -c 248144 --draft 6`, one request: code 104 -> 136-165 tok/s, chat 106 -> 134, story 106 -> 114; batched steps still do not draft.
 

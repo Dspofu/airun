@@ -245,7 +245,14 @@ Every one of these has already produced a wrong conclusion here.
   there too, and `AIRUN_IQ_F32_DECODE=1` puts the IQ types back on f32.
 - **2–8 tokens:** dp4a over quantized activations; `matvec_q8_multi_kernel`
   and `matvec_q8_wide_multi_kernel` decode each group once and spend it on
-  every token (the MTP verify lives here).
+  every token (the MTP verify lives here). Two shapes left most of the GPU
+  idle there and have their own kernels: rows of up to 512 values
+  (`matvec_q8_short_kernel`, 8 or 16 lanes a row, bit-identical to the warp
+  kernel) and matrices with rows of 2048+ values and under two waves of
+  16-row blocks (`matvec_q8_narrow_kernel`, a block a row). On Qwen4-35B-A3B
+  (hyper-connection and linear-attention matrices) a verify of 1–2 drafts
+  took 1–1.8 ms less: one stream ~91 → ~94 tok/s, four ~139 → ~148.
+  `AIRUN_NO_NARROW=1` keeps them on the row-parallel kernels.
 - **From 9 tokens (`AIRUN_MMQ_MIN`):** int8 tensor cores (MMQ, `mmq.cuh`) on
   sm_80+ for Q8_0/Q4_K/Q5_K/Q6_K/NVFP4, `cp.async` version
   (`matvec_mmq_async_kernel`); from 64 tokens also for IQ2_S, IQ3_XXS (both
@@ -261,7 +268,10 @@ Every one of these has already produced a wrong conclusion here.
   selftest cases with a backward error bound.
 - Small matrices against a batch have their own kernels: `matvec_tallk_kernel`
   (narrow F32, up to 16 tokens), `matvec_few_rows_kernel` (≤ 4 rows),
-  `matvec_f32_rows_kernel` (the router), `matvec_half_*` (BF16/F16).
+  `matvec_f32_rows_kernel` (the router), `matvec_f32_narrow_kernel` (the
+  router at 2–8 tokens, a block a row: half the rows kernel's time, a
+  1-draft verify of Qwen4-35B-A3B 14.7 → 14.4 ms; `AIRUN_NO_NARROW=1`),
+  `matvec_half_*` (BF16/F16).
 
 ### NVFP4
 
@@ -548,9 +558,27 @@ Every one of these has already produced a wrong conclusion here.
   Decode copies the routed RAM experts into a VRAM staging area on a side
   stream (few blocks: `AIRUN_STAGE_BLOCKS`/`AIRUN_STAGE_STREAMS`; many blocks
   stuck on PCIe take the GPU from the resident kernels).
+- **Prompts layer by layer over RAM experts** (`SpanExperts`,
+  `step_layered`): a batch of hundreds of tokens routes to nearly all of a
+  layer's experts, and each batch read every host-side one across PCIe (70%
+  of a 4096-token prompt on Qwen4-35B-A3B with 96 of 256 experts a layer in
+  RAM, 5060 Ti on PCIe 3.0 x8). From three batches on (`layered_take`) the
+  prompt runs layer by layer: a layer's host-side experts are copied once
+  into a VRAM area for all the span's batches, its tables pointing there
+  meanwhile, and with room for two areas the next layer's copies run on a
+  side stream while this one computes. The areas come from the VRAM free at
+  that moment (at least half a layer's experts, else the old path). Same
+  model, 5060 Ti + 3060, prompts of 3.7k–17k tokens: ~780–870 → ~1340–1620
+  tok/s, every layer's sums and the logits identical
+  (`AIRUN_TRACE_LAYERS=sum`). `AIRUN_NO_SPAN_EXPERTS=1` turns it off.
 - **Experts in RAM on the CPU** (`moe_cpu.rs`): the GPU posts the missed
   experts to a mailbox in mapped memory, a spinning leader runs them on the
-  CPU pool while the GPU computes the resident ones. The GPU bumps the
+  CPU pool while the GPU computes the resident ones. A request is a whole
+  pass of up to 16 tokens (`MOE_CPU_TOKENS`, 128 routed slots), each listed
+  expert once however many of its tokens route to it, so a speculative verify
+  and `--parallel` rows go to the CPU too; with one token a request, their
+  RAM experts crossed PCIe. `AIRUN_MOE_CPU_STATS=1` prints the mean request
+  time, tokens and experts every 480 requests. The GPU bumps the
   mailbox counter with a plain volatile increment: atomics on host-mapped
   memory need PCIe atomics. If the CPU answers late
   (50 ms), the GPU takes them back over PCIe; the generation must not abort.
@@ -599,10 +627,14 @@ Every one of these has already produced a wrong conclusion here.
   recency: a prompt batch walks a layer's experts in order, so LRU evicts
   exactly what the next batch asks for first. The rule's "on" side is not
   measured yet. `AIRUN_EXPERT_RAM=<MiB>` forces it.
-- **Kernels:** decode on the integer path for up to 4 tokens (all K-quants,
-  IQ types and Q2_0; `AIRUN_MOE_F32=1`); grouped MMQ from 8 tokens for experts
-  in VRAM (`airun_moe_mmq`, `AIRUN_NO_MOE_MMQ=1`); grouped fp16 MMA kernels
-  from 16 tokens otherwise (`AIRUN_MOE_MMA_MIN`).
+- **Kernels:** the integer path for every pass under the grouped kernels, up
+  to 15 tokens (`MOE_Q8_MAX_TOKENS`: decode, a verify, batched rows; all
+  K-quants, IQ types and Q2_0; `AIRUN_MOE_F32=1`). The kernels run per
+  (token, expert) pair either way, and the float ones took ~3x as long a
+  pair: with the limit at 4 tokens, a verify of 4 drafts on Qwen4-35B-A3B
+  with experts in RAM cost 32.8 ms against 24 for 3. Grouped MMQ from 8
+  tokens for experts in VRAM (`airun_moe_mmq`, `AIRUN_NO_MOE_MMQ=1`); grouped
+  fp16 MMA kernels from 16 tokens otherwise (`AIRUN_MOE_MMA_MIN`).
 - **Refused at load:** gate and up experts of different types (every MoE
   kernel reads both with the gate's type), and NVFP4 expert stacks with one
   scale per expert (vllm/ModelOpt `.scale` F32[n_experts]). Both loaded
@@ -643,17 +675,31 @@ Every one of these has already produced a wrong conclusion here.
 - The head is block `n_run_layers()` (`block_count` counts it), or a separate
   `mtp-*.gguf` (`--mtp`). The verify runs the delta-net without writing state
   (`DeltaStash`) and `commit` pushes only the accepted tokens
-  (`test_delta_defer` requires bit equality). The verify and the advance are
-  CUDA graphs, one per GPU when split.
+  (`test_delta_defer` requires bit equality). The verify replays per GPU in
+  the decode step's pieces (`ShardedVerifyGraph`, one GPU included; as one
+  graph a GPU, the first waited ~3.4 ms of every verify for the host to
+  submit all of it; `AIRUN_NO_VERIFY_SHARD_GRAPHS=1` issues a split verify
+  launch by launch). The advance (MTP absorb, the chained drafts, the picks)
+  is one graph on the output GPU. Split, the commit is a graph per GPU on its
+  own stream: the other GPUs' beside the drafts, the output GPU's queued
+  after them (the drafts do not read it; queued first it held them back
+  ~0.15–0.25 ms a step).
 - **With temperature** (`Sampler::sample_draft`): the draft is accepted with
   the probability the sampling chain gives it, else the token comes from the
   distribution without it. Mirostat has no MTP.
 - **Draft length is tuned live** (`DraftTuner`): `--draft N` is the most;
   each step's wall time per length and each draft position's acceptance
   (given the ones before it) are running averages, and every 16 steps the
-  length moves by one when the other promises 3% more tokens per ms. An
-  unmeasured length is costed at +5% a draft and its deeper positions taken
-  as likely as the last measured one, so it gets tried. The verify and
+  length moves by one when the other promises 3% more tokens per ms. A length
+  unmeasured, or not for 512 steps (`STALE`), is costed from its nearest
+  measured one, optimistically so it gets tried: a longer one at +5% a
+  draft, a shorter one at its share of the verify's tokens (a MoE with
+  experts in RAM pays nearly that share per draft; with only the +5% the
+  tuner never tried 3 from 4), its deeper positions as likely as the last
+  measured one. A step counts at most 1.5x its length's mean (`SPIKE`): one
+  step that also rebalanced experts or met another request's prompt left the
+  tuner on 1 draft for the rest of a reply. The first two steps at a new
+  length capture graphs and are not timed. The verify and
   advance graphs are kept per length (`Spec::parked`). 27B, two 5060 Ti,
   `--draft 6`: code 76.6 → 80.4 tok/s (settles at 5); chat and a story over
   6 seeds 53.0 against 51.6 at a fixed 4. A position not reached keeps its

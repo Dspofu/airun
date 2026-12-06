@@ -540,8 +540,12 @@ fn test_matvec_q8(device: i32, stream: &Stream, report: &mut Report) -> Result<(
     // K = 17408 (a 27B's ffn_down, 544 groups) for the decode-only types at 1
     // and 3 tokens: wider than matvec_iq_kernel stages at once, so its
     // chunked variant runs, with a partial last chunk.
+    // Up to 8 tokens, K <= 512 takes matvec_q8_short_kernel (teams of 8 lanes
+    // at 256, 16 at 512); 96 rows are too few to fill a GPU with the warp
+    // kernel, so K = 2048 and 4096 take matvec_q8_narrow_kernel (64 and 128
+    // threads a row) and K = 1024 keeps matvec_q8_multi_kernel.
     for (n_tokens, k) in [(1usize, 512usize), (3, 512), (8, 512), (12, 512), (16, 512), (100, 512), (100, 544), (300, 512),
-                          (1, 17408), (3, 17408)] {
+                          (1, 17408), (3, 17408), (3, 256), (3, 1024), (3, 2048), (5, 4096)] {
     let odd_k = k == 544;
     for &ty in TYPES {
         let kty = ops::KernelType(ty.id() as i32);
@@ -1390,15 +1394,17 @@ fn test_delta_defer(device: i32, stream: &Stream, report: &mut Report) -> Result
 
 /// matvec with 1..8 tokens, as a --parallel step or an MTP verify feeds it:
 /// BF16/F16 matrices of 512+ rows go to matvec_half_kernel, narrow ones to
-/// matvec_half_tallk_kernel (one block per row and token), other types to
+/// matvec_half_tallk_kernel (one block per row and token), F32 ones of more
+/// than four rows with 2..8 tokens to matvec_f32_narrow_kernel, other types to
 /// matvec_tallk_kernel. Against the f64 CPU product, held to f32
 /// accumulation error.
 fn test_matvec_few_tokens(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     // K 320 and 192: one token goes to matvec_half_shortk_kernel (rows of
-    // fewer than 512 values, not a multiple of 256).
+    // fewer than 512 values, not a multiple of 256). F32 256 x 2048 is a MoE
+    // router.
     for (ty, n_rows, k) in [(GgmlType::BF16, 600usize, 512usize), (GgmlType::F16, 600, 512), (GgmlType::BF16, 320, 512),
-                            (GgmlType::F16, 48, 512), (GgmlType::F32, 48, 512), (GgmlType::Q8_0, 48, 512),
-                            (GgmlType::BF16, 1030, 320), (GgmlType::F16, 700, 192)] {
+                            (GgmlType::F16, 48, 512), (GgmlType::F32, 48, 512), (GgmlType::F32, 256, 2048),
+                            (GgmlType::Q8_0, 48, 512), (GgmlType::BF16, 1030, 320), (GgmlType::F16, 700, 192)] {
         #[allow(non_snake_case)]
         let K = k;
         let layout = ty.layout().unwrap();

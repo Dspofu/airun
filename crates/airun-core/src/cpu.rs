@@ -545,33 +545,34 @@ pub fn matvec(ty: GgmlType, w: &[u8], row_bytes: usize, k: usize, rows: usize, x
     Ok(())
 }
 
-/// One row of an integer-kernel type against one token's int8 activations.
-/// The caller checked [`moe_expert_type`] and that `k` is a whole number of
-/// blocks. `dsum` is each activation block's scale times its int8 sum, which
-/// Q4_K/Q5_K's minimums multiply (see [`block_sums`]).
-fn int_row1(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32], dsum: &[f32]) -> f32 {
+/// One row of an integer-kernel type against tokens `t0..t0 + m` (m <= 4)
+/// of int8 activations, lane i holding token t0 + i. The caller checked
+/// [`moe_expert_type`] and that `k` is a whole number of blocks. `dsum` is
+/// each activation block's scale times its int8 sum, which Q4_K/Q5_K's
+/// minimums multiply (see [`block_sums`]).
+#[allow(clippy::too_many_arguments)]
+fn int_row(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32], dsum: &[f32], t0: usize, m: usize) -> [f32; 4] {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: moe_expert_type checked AVX2 and FMA; `w` holds one row of k
-    // elements, `q` and `d` one token of k.
+    // elements, `q` and `d` tokens t0..t0 + m of k.
     unsafe {
-        let v = match ty {
-            GgmlType::Q4_K => avx2::q4k_row4(w, k, q, d, dsum, 0, 1),
-            GgmlType::Q5_K => avx2::q5k_row4(w, k, q, d, dsum, 0, 1),
-            GgmlType::IQ4_NL => avx2::iq4nl_row4(w, k, q, d, 0, 1),
-            GgmlType::IQ4_XS => avx2::iq4xs_row4(w, k, q, d, 0, 1),
-            GgmlType::IQ2_S => avx2::iq2s_row4(w, k, q, d, 0, 1),
-            GgmlType::IQ3_XXS => avx2::iq3xxs_row4(w, k, q, d, 0, 1),
-            GgmlType::IQ3_S => avx2::iq3s_row4(w, k, q, d, 0, 1),
-            GgmlType::Q2_0 => avx2::q2_0_row4(w, k, q, d, 0, 1),
-            GgmlType::Q6_K => avx2::q6k_row4(w, k, q, d, 0, 1),
-            _ => avx2::q8_0_row4(w, k, q, d, 0, 1),
-        };
-        v[0]
+        match ty {
+            GgmlType::Q4_K => avx2::q4k_row4(w, k, q, d, dsum, t0, m),
+            GgmlType::Q5_K => avx2::q5k_row4(w, k, q, d, dsum, t0, m),
+            GgmlType::IQ4_NL => avx2::iq4nl_row4(w, k, q, d, t0, m),
+            GgmlType::IQ4_XS => avx2::iq4xs_row4(w, k, q, d, t0, m),
+            GgmlType::IQ2_S => avx2::iq2s_row4(w, k, q, d, t0, m),
+            GgmlType::IQ3_XXS => avx2::iq3xxs_row4(w, k, q, d, t0, m),
+            GgmlType::IQ3_S => avx2::iq3s_row4(w, k, q, d, t0, m),
+            GgmlType::Q2_0 => avx2::q2_0_row4(w, k, q, d, t0, m),
+            GgmlType::Q6_K => avx2::q6k_row4(w, k, q, d, t0, m),
+            _ => avx2::q8_0_row4(w, k, q, d, t0, m),
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (ty, w, k, q, d, dsum);
-        0.0
+        let _ = (ty, w, k, q, d, dsum, t0, m);
+        [0.0; 4]
     }
 }
 
@@ -590,18 +591,33 @@ fn block_sums(q: &[i8], d: &[f32], out: &mut [f32]) {
 }
 
 /// One token through routed experts held in RAM, on the CPU threads:
-/// `y = sum_j w_j * down_j(silu(gate_j x) * up_j x)`. Expert j is
-/// `(gate, up, down, w_j)`: gate and up `ff` rows of `k` (type `gty`), down
-/// `k` rows of `ff` (type `dty`). All the experts' rows go to the pool as one
-/// job per projection, so the threads stream every expert's weights at once;
-/// one 640-row expert matrix alone is too little work to spread.
+/// `y = sum_j w_j * down_j(silu(gate_j x) * up_j x)`, expert j being
+/// `(gate, up, down, w_j)`. [`moe_experts_tokens`] with one token.
 pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8], f32)], x: &[f32], k: usize,
                    ff: usize, y: &mut [f32]) -> Result<()> {
+    let set: Vec<(&[u8], &[u8], &[u8])> = experts.iter().map(|e| (e.0, e.1, e.2)).collect();
+    let pairs: Vec<(usize, usize, f32)> = experts.iter().enumerate().map(|(j, e)| (j, 0, e.3)).collect();
+    moe_experts_tokens(gty, dty, &set, &pairs, x, 1, k, ff, y)
+}
+
+/// A pass's tokens through routed experts held in RAM, on the CPU threads:
+/// `y[t] = sum over the pairs (j, t, w) of w * down_j(silu(gate_j x[t]) *
+/// up_j x[t])` for the `n_tok` rows of `x` and `y` (k floats each). Expert j
+/// is `(gate, up, down)`: gate and up `ff` rows of `k` (type `gty`), down `k`
+/// rows of `ff` (type `dty`). Each expert's rows are read once for all the
+/// tokens routed to it, up to four at a time, and all the experts' rows go to
+/// the pool as one job per projection, so the threads stream every expert's
+/// weights at once; one 512-row expert matrix alone is too little work to
+/// spread.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_tokens(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8])],
+                          pairs: &[(usize, usize, f32)], x: &[f32], n_tok: usize, k: usize, ff: usize,
+                          y: &mut [f32]) -> Result<()> {
     let (Some(ge), Some(de)) = (int_kernel(gty), int_kernel(dty)) else {
         return Err(CoreError::Other(format!("no CPU expert kernel for {gty}/{dty}; set AIRUN_MOE_CPU=0")));
     };
     if !moe_expert_type(gty) || !moe_expert_type(dty) || k % ge != 0 || ff % de != 0 || ff % 32 != 0
-        || x.len() < k || y.len() < k {
+        || x.len() < n_tok * k || y.len() < n_tok * k {
         return Err(CoreError::Other(format!("CPU experts cannot take {gty}/{dty} at {k} x {ff}; set AIRUN_MOE_CPU=0")));
     }
     let row = |ty: GgmlType, n: usize| ty.layout().map_or(0, |l| n / l.elements as usize * l.bytes as usize);
@@ -610,18 +626,41 @@ pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8]
         return Err(CoreError::Other("a CPU expert is smaller than its shape; this is a bug".into()));
     }
     let n = experts.len();
-    for v in y[..k].iter_mut() {
-        *v = 0.0;
+    if pairs.iter().any(|&(j, t, _)| j >= n || t >= n_tok) {
+        return Err(CoreError::Other("a CPU expert request names an expert or a token it does not hold; this is a bug".into()));
     }
-    if n == 0 {
+    y[..n_tok * k].fill(0.0);
+    if pairs.is_empty() {
         return Ok(());
     }
+    // The pairs grouped by expert (tokens in order within one): expert j's
+    // are order[starts[j]..starts[j + 1]]; `used` the experts with any.
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    order.sort_by_key(|&i| pairs[i].0);
+    let mut starts = vec![0usize; n + 1];
+    for &(j, _, _) in pairs {
+        starts[j + 1] += 1;
+    }
+    for j in 0..n {
+        starts[j + 1] += starts[j];
+    }
+    let used: Vec<usize> = (0..n).filter(|&j| starts[j + 1] > starts[j]).collect();
+    let (nu, np, kb, fb) = (used.len(), pairs.len(), k / 32, ff / 32);
     // The calling thread takes chunks too (the pool's workers already flush).
     flush_denormals();
-    let _stats = Stats::start(n * (2 * ff * g_row + k * d_row));
-    let (mut q, mut d, mut ds) = (vec![0i8; k], vec![0f32; k / 32], vec![0f32; k / 32]);
-    quantize_into(&x[..k], &mut q, &mut d);
+    let _stats = Stats::start(nu * (2 * ff * g_row + k * d_row));
+    // Each token's row as int8 once, then copied per pair so that an
+    // expert's pairs sit side by side for the four-token row kernels.
+    let (mut q, mut d, mut ds) = (vec![0i8; n_tok * k], vec![0f32; n_tok * kb], vec![0f32; n_tok * kb]);
+    quantize_into(&x[..n_tok * k], &mut q, &mut d);
     block_sums(&q, &d, &mut ds);
+    let (mut pq, mut pd, mut pds) = (vec![0i8; np * k], vec![0f32; np * kb], vec![0f32; np * kb]);
+    for (p, &i) in order.iter().enumerate() {
+        let t = pairs[i].1;
+        pq[p * k..(p + 1) * k].copy_from_slice(&q[t * k..(t + 1) * k]);
+        pd[p * kb..(p + 1) * kb].copy_from_slice(&d[t * kb..(t + 1) * kb]);
+        pds[p * kb..(p + 1) * kb].copy_from_slice(&ds[t * kb..(t + 1) * kb]);
+    }
     // One pool job: the gate/up chunks of every expert (GU rows each), then
     // the down chunks (DN rows of one expert each). The pool hands chunks out
     // in order, so the gate/up ones are all taken first; a down chunk waits
@@ -633,64 +672,89 @@ pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8]
     const DN: usize = 32;
     let per = ff / GU;
     let dper = k.div_ceil(DN);
-    let mut h = vec![0f32; n * ff];
-    let mut hq = vec![0i8; n * ff];
-    let mut hd = vec![0f32; n * ff / 32];
-    let mut hs = vec![0f32; n * ff / 32];
-    let mut part = vec![0f32; n * k];
-    let left: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(per)).collect();
-    let ready: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+    let mut h = vec![0f32; np * ff];
+    let mut hq = vec![0i8; np * ff];
+    let mut hd = vec![0f32; np * fb];
+    let mut hs = vec![0f32; np * fb];
+    let mut part = vec![0f32; np * k];
+    let left: Vec<AtomicUsize> = (0..nu).map(|_| AtomicUsize::new(per)).collect();
+    let ready: Vec<AtomicBool> = (0..nu).map(|_| AtomicBool::new(false)).collect();
     {
         let (hp, hqp, hdp, hsp, pp) = (Ptr(h.as_mut_ptr()), Ptr(hq.as_mut_ptr()), Ptr(hd.as_mut_ptr()),
             Ptr(hs.as_mut_ptr()), Ptr(part.as_mut_ptr()));
-        let (hp, hqp, hdp, hsp, pp, q, d, ds, left, ready) = (&hp, &hqp, &hdp, &hsp, &pp, &q, &d, &ds, &left, &ready);
-        pool().run(n * per + n * dper, &|c| {
-            if c < n * per {
-                let (j, r0) = (c / per, c % per * GU);
+        let (hp, hqp, hdp, hsp, pp, pq, pd, pds, left, ready, used, starts, order) =
+            (&hp, &hqp, &hdp, &hsp, &pp, &pq, &pd, &pds, &left, &ready, &used, &starts, &order);
+        pool().run(nu * per + nu * dper, &|c| {
+            if c < nu * per {
+                let (u, r0) = (c / per, c % per * GU);
+                let j = used[u];
+                let (p0, p1) = (starts[j], starts[j + 1]);
                 let (gw, uw) = (experts[j].0, experts[j].1);
                 for r in r0..r0 + GU {
-                    let g = int_row1(gty, &gw[r * g_row..(r + 1) * g_row], k, q, d, ds);
-                    let u = int_row1(gty, &uw[r * g_row..(r + 1) * g_row], k, q, d, ds);
-                    // SAFETY: (j, r) belongs to this chunk only.
-                    unsafe { *hp.0.add(j * ff + r) = g / (1.0 + (-g).exp()) * u };
+                    let (gr, ur) = (&gw[r * g_row..(r + 1) * g_row], &uw[r * g_row..(r + 1) * g_row]);
+                    let mut p = p0;
+                    while p < p1 {
+                        let m = (p1 - p).min(4);
+                        let g = int_row(gty, gr, k, pq, pd, pds, p, m);
+                        let v = int_row(gty, ur, k, pq, pd, pds, p, m);
+                        for i in 0..m {
+                            // SAFETY: (pair, r) belongs to this chunk only.
+                            unsafe { *hp.0.add((p + i) * ff + r) = g[i] / (1.0 + (-g[i]).exp()) * v[i] };
+                        }
+                        p += m;
+                    }
                 }
-                if left[j].fetch_sub(1, Ordering::AcqRel) == 1 {
+                if left[u].fetch_sub(1, Ordering::AcqRel) == 1 {
                     // SAFETY: every chunk of expert j has written its rows
                     // (the AcqRel count orders them before this), and only
-                    // this thread touches hq/hd of j until `ready`.
+                    // this thread touches its pairs' hq/hd/hs until `ready`.
                     unsafe {
-                        let hj = std::slice::from_raw_parts(hp.0.add(j * ff), ff);
-                        let qj = std::slice::from_raw_parts_mut(hqp.0.add(j * ff), ff);
-                        let dj = std::slice::from_raw_parts_mut(hdp.0.add(j * ff / 32), ff / 32);
-                        let sj = std::slice::from_raw_parts_mut(hsp.0.add(j * ff / 32), ff / 32);
+                        let hj = std::slice::from_raw_parts(hp.0.add(p0 * ff), (p1 - p0) * ff);
+                        let qj = std::slice::from_raw_parts_mut(hqp.0.add(p0 * ff), (p1 - p0) * ff);
+                        let dj = std::slice::from_raw_parts_mut(hdp.0.add(p0 * fb), (p1 - p0) * fb);
+                        let sj = std::slice::from_raw_parts_mut(hsp.0.add(p0 * fb), (p1 - p0) * fb);
                         quantize_into(hj, qj, dj);
                         block_sums(qj, dj, sj);
                     }
-                    ready[j].store(true, Ordering::Release);
+                    ready[u].store(true, Ordering::Release);
                 }
             } else {
-                let c2 = c - n * per;
-                let (j, r0) = (c2 / dper, c2 % dper * DN);
-                while !ready[j].load(Ordering::Acquire) {
+                let c2 = c - nu * per;
+                let (u, r0) = (c2 / dper, c2 % dper * DN);
+                let j = used[u];
+                let (p0, p1) = (starts[j], starts[j + 1]);
+                while !ready[u].load(Ordering::Acquire) {
                     std::hint::spin_loop();
                 }
                 // SAFETY: published by `ready`; read-only from here on.
                 let (qj, dj, sj) = unsafe {
-                    (std::slice::from_raw_parts(hqp.0.add(j * ff) as *const i8, ff),
-                     std::slice::from_raw_parts(hdp.0.add(j * ff / 32) as *const f32, ff / 32),
-                     std::slice::from_raw_parts(hsp.0.add(j * ff / 32) as *const f32, ff / 32))
+                    (std::slice::from_raw_parts(hqp.0.add(p0 * ff) as *const i8, (p1 - p0) * ff),
+                     std::slice::from_raw_parts(hdp.0.add(p0 * fb) as *const f32, (p1 - p0) * fb),
+                     std::slice::from_raw_parts(hsp.0.add(p0 * fb) as *const f32, (p1 - p0) * fb))
                 };
-                let (dw, wj) = (experts[j].2, experts[j].3);
+                let dw = experts[j].2;
                 for r in r0..(r0 + DN).min(k) {
-                    let v = wj * int_row1(dty, &dw[r * d_row..(r + 1) * d_row], ff, qj, dj, sj);
-                    // SAFETY: (j, r) belongs to this chunk only.
-                    unsafe { *pp.0.add(j * k + r) = v };
+                    let dr = &dw[r * d_row..(r + 1) * d_row];
+                    let mut p = p0;
+                    while p < p1 {
+                        let m = (p1 - p).min(4);
+                        let v = int_row(dty, dr, ff, qj, dj, sj, p - p0, m);
+                        for i in 0..m {
+                            // SAFETY: (pair, r) belongs to this chunk only.
+                            unsafe { *pp.0.add((p + i) * k + r) = pairs[order[p + i]].2 * v[i] };
+                        }
+                        p += m;
+                    }
                 }
             }
         });
     }
-    for (r, out) in y[..k].iter_mut().enumerate() {
-        *out = (0..n).map(|j| part[j * k + r]).sum();
+    // Each token's pairs added in expert order.
+    for (p, &i) in order.iter().enumerate() {
+        let t = pairs[i].1;
+        for (o, v) in y[t * k..(t + 1) * k].iter_mut().zip(&part[p * k..(p + 1) * k]) {
+            *o += v;
+        }
     }
     Ok(())
 }
@@ -1559,6 +1623,63 @@ mod tests {
                 // Two int8 roundings (x, then h) on the way.
                 assert!((y[r] - exact[r]).abs() <= 0.04 * mag[r] + 1e-3 * peak,
                     "{gty}/{dty} row {r}: {} vs {} (magnitude {})", y[r], exact[r], mag[r]);
+            }
+        }
+    }
+
+    /// Several tokens in one request (moe_experts_tokens, as a speculative
+    /// verify's pass hands them over) give what each token alone does.
+    #[test]
+    fn moe_expert_tokens_match_one_at_a_time() {
+        if !has_avx2() {
+            return;
+        }
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (k, ff) = (512usize, 256usize);
+        let (gty, dty) = (GgmlType::Q4_K, GgmlType::Q6_K);
+        let bytes = |ty: GgmlType, n: usize| ty.layout().map(|l| n / l.elements as usize * l.bytes as usize).unwrap();
+        let (g_row, d_row) = (bytes(gty, k), bytes(dty, ff));
+        let mut mat = |ty: GgmlType, rows: usize, row: usize| -> Vec<u8> {
+            let block = ty.layout().unwrap().bytes as usize;
+            let mut w: Vec<u8> = (0..rows * row).map(|_| next() as u8).collect();
+            for b in w.chunks_exact_mut(block) {
+                let s = half::f16::from_f32(0.003).to_bits().to_le_bytes();
+                let m = half::f16::from_f32(0.001).to_bits().to_le_bytes();
+                match ty {
+                    GgmlType::Q6_K => b[208..210].copy_from_slice(&s),
+                    _ => {
+                        b[0..2].copy_from_slice(&s);
+                        b[2..4].copy_from_slice(&m);
+                    }
+                }
+            }
+            w
+        };
+        let experts: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> =
+            (0..4).map(|_| (mat(gty, ff, g_row), mat(gty, ff, g_row), mat(dty, k, d_row))).collect();
+        let set: Vec<(&[u8], &[u8], &[u8])> = experts.iter().map(|e| (&e.0[..], &e.1[..], &e.2[..])).collect();
+        let n_tok = 6;
+        let x: Vec<f32> = (0..n_tok * k).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+        // Expert 2 for five tokens (two rounds of the four-token kernels),
+        // expert 0 for two, expert 3 for one, expert 1 for none, token 4 none.
+        let pairs = [(2, 0, 0.5f32), (0, 0, 0.25), (2, 1, 0.4), (3, 1, 0.3), (2, 2, 0.6), (0, 3, 0.2), (2, 3, 0.1),
+                     (2, 5, 0.7)];
+        let mut y = vec![1f32; n_tok * k];
+        moe_experts_tokens(gty, dty, &set, &pairs, &x, n_tok, k, ff, &mut y).unwrap();
+        for t in 0..n_tok {
+            let one: Vec<(&[u8], &[u8], &[u8], f32)> = pairs.iter().filter(|p| p.1 == t)
+                .map(|&(j, _, w)| (set[j].0, set[j].1, set[j].2, w)).collect();
+            let mut y1 = vec![0f32; k];
+            moe_experts(gty, dty, &one, &x[t * k..(t + 1) * k], k, ff, &mut y1).unwrap();
+            for r in 0..k {
+                let (a, b) = (y[t * k + r], y1[r]);
+                assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "token {t} row {r}: {a} vs {b}");
             }
         }
     }
