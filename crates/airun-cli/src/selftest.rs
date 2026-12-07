@@ -2943,6 +2943,65 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     }
     report.case("qsa decode attention through the cell list (split kernel)",
         format!("max_abs {dec_err:.3e}"), dec_err <= 1e-3 && list_ok);
+    test_qsa_select_long(device, stream, report)
+}
+
+/// The selection alone deep in a long context, as qwen4exp decodes it (r 4,
+/// top_k 2048): tens of thousands of blocks a query, scores that tie in bulk,
+/// that share their high bytes, or that are all zero, against the CPU rule.
+fn test_qsa_select_long(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::qsa;
+    const R: usize = 4;
+    const WIDTH: usize = 2048 + R - 1;
+    let mut rng = Rng::new(0x05A_0002);
+    let pos: Vec<i32> = vec![131_071, 131_074, 262_145, 1_000_003, 524_288, 9_000];
+    let n = pos.len();
+    let stride = (*pos.iter().max().unwrap() as usize + 1) / R;
+    let mut scores = vec![0f32; n * stride];
+    for (qi, &p) in pos.iter().enumerate() {
+        let row = &mut scores[qi * stride..][..(p as usize + 1) / R];
+        match qi % 4 {
+            0 => for x in row.iter_mut() { *x = (rng.next_u64() % 7) as f32; },   // ties in bulk
+            1 => for x in row.iter_mut() { *x = 1.0 + (rng.next_u64() % 4096) as f32 * 1e-6; },
+            2 => {}   // all zero
+            _ => for x in row.iter_mut() { *x = rng.unit().max(0.0) * 50.0; },
+        }
+    }
+    let words = stride * R / 32 + 1;
+    let d_scores = DeviceBuffer::from_slice(device, &scores, stream)?;
+    let d_pos = DeviceBuffer::from_slice(device, &pos, stream)?;
+    let d_mask = DeviceBuffer::<u32>::zeroed(device, n * words, stream)?;
+    qsa::select(d_scores.as_ptr(), stride, d_pos.as_ptr(), 0, n, R, WIDTH, std::ptr::null_mut(),
+        d_mask.as_mut_ptr(), words, stream)?;
+    let mask = d_mask.to_vec(stream)?;
+    let d_list = DeviceBuffer::<i32>::new(device, 1 + WIDTH)?;
+    let mut ok = true;
+    for (qi, &p) in pos.iter().enumerate() {
+        let p = p as usize;
+        let nb = (p + 1) / R;
+        let s = |b: usize| scores[qi * stride + b];
+        let mut order: Vec<usize> = (0..nb).collect();
+        order.sort_by(|&a, &b| s(b).partial_cmp(&s(a)).unwrap().then(a.cmp(&b)));
+        let mut cells: Vec<usize> = (nb * R..=p).collect();
+        let mut budget = WIDTH - cells.len();
+        for &b in &order {
+            let take = budget.min(R);
+            cells.extend(b * R..b * R + take);
+            budget -= take;
+            if budget == 0 { break; }
+        }
+        cells.sort_unstable();
+        let got: Vec<usize> = (0..=p).filter(|&j| (mask[qi * words + j / 32] >> (j % 32)) & 1 == 1).collect();
+        ok &= got == cells;
+        // The decode form: one query, the list.
+        qsa::select(d_scores.offset_ptr(qi * stride), stride, d_pos.offset_ptr(qi), 0, 1, R, WIDTH,
+            d_list.as_mut_ptr(), std::ptr::null_mut(), words, stream)?;
+        let list = d_list.to_vec(stream)?;
+        let count = list[0] as usize + 1;
+        ok &= list[1..1 + count].iter().map(|&x| x as usize).collect::<Vec<_>>() == cells;
+    }
+    report.case("qsa selection to 1M positions: bulk ties, shared high bytes, zeros",
+        format!("{n} queries, mask and list"), ok);
     Ok(())
 }
 

@@ -19,6 +19,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B `serve --parallel 4 -c 248144`, one ~130k-token conversation beside two short ones: batched steps take the top-64 logits per row, the QSA cell selection runs on a whole block of warps, and a plan that pins more RAM than is free fails with an error instead of the OOM killer
+  - Three streams summed ~107/120 -> ~126/145 tok/s (cold/warm prefix); batched MTP verify for qwen4exp (PLE/QSA per row) works but loses, off by default (`AIRUN_ROWS_DRAFT`); `-c 1048576` fits here with `--parallel 2` (2 streams ~47-72 tok/s, few experts left in VRAM); selftest (new 1M-position selection case) and cargo test pass.
+
 [X] - commit `6e6edf8` | `Dspofu` - `Claude` | A 16/32-bit output head always loads as Q8_0 (before: only when the weights did not fit); `AIRUN_NO_HEAD_Q8=1` keeps it as stored
   - Qwen4-35B-A3B ModelOpt NVFP4 (BF16 head on the 5060 Ti, -c 248144): 93 -> 101 tok/s, 104 -> 111 at `--draft 6`; wikitext-2 PPL 7.4258 -> 7.4267.
 

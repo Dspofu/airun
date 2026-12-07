@@ -373,7 +373,11 @@ Every one of these has already produced a wrong conclusion here.
 - QSA sparse attention (qwen4exp, `kernels/qsa.cu`, `Runtime::qsa_select`):
   layers with `compress_ratio` r attend to `top_k + r - 1` cells chosen by an
   indexer (store → pool → score → radix select, ties to the lower block). With
-  context ≤ 2051 it is identical to dense; `AIRUN_QSA=off` forces dense.
+  context ≤ 2051 it is identical to dense; `AIRUN_QSA=off` forces dense. The
+  select is one 1024-thread block a query (a decode query is the whole grid):
+  coalesced histogram passes with per-warp adds (`__match_any_sync`; the
+  scores share their high bytes) and warp scans, not one thread's loops; at
+  ~130k tokens that took 90-150 us a layer.
 
 ### Delta-net (Qwen3.5/3.8 and Qwen3-Next hybrids)
 
@@ -457,6 +461,10 @@ Every one of these has already produced a wrong conclusion here.
   brings back what each GPU has room for (`AIRUN_KV_RAM_FEWEST=1`: the
   fewest caches instead). Moving whole layers (every slot's cache) left
   slot 0 half in RAM: 20 tok/s at 128k instead of ~80.
+  The ladder does not weigh the RAM: `place_on_disk` (loader.rs) refuses a
+  plan whose pinned KV cells, experts and layers exceed `available_ram`
+  (unchecked, a large `-c` with several slots ended the load in the OOM
+  killer, not an error).
 - **Buffers allocated after the plan must be in the plan.** MTP scratch, the
   delta-net stash (on every GPU), batch logits and per-slot heads are counted
   (`Config::spec_rows`, `spec_stash_bytes`, `spec_scratch_bytes`) and
@@ -726,8 +734,10 @@ Every one of these has already produced a wrong conclusion here.
   Plain sampled decode takes the same path (`Runtime::forward_sparse`):
   the host's sampling went 0.14 -> 0.01 ms a token on Qwen4, tokens
   identical, decode speed unchanged within noise (the top-k and its sync cost
-  the GPU about what the host saved). The batched `--parallel` verify still
-  copies whole rows.
+  the GPU about what the host saved). Batched `--parallel` steps do the same
+  (`Runtime::decode_rows_sparse`, `verify_rows(.., sparse)`, rows of
+  `ops::topk_rows`): on Qwen4-35B-A3B, head on a PCIe x1 card, three rows'
+  whole logits were ~3.6 ms of a ~24 ms step.
 - The text follows normal decoding but is not guaranteed identical (near-ties
   in the multi-token kernels).
 - The draft's argmax covers the first 65536 rows of the head
@@ -756,8 +766,11 @@ Every one of these has already produced a wrong conclusion here.
   (`SlotStore::ple_hist`), and `ple_fill` hashes each row's n-grams from its
   slot's tokens (refilled before every graph replay). Qwen4-35B-A3B, 4
   streams: 62 -> ~133 tok/s summed (with the slow-link plan below). A batched
-  verify cannot run PLE, so on qwen4exp batched steps do not draft
-  (`rows_draft` is 0) and MTP runs when a request decodes alone.
+  verify runs there too (PLE convolution and QSA per row over the row's
+  tokens, the PLE history advanced at the commit), but it costs more than the
+  drafts save (3 rows x 2 tokens ~43 ms against a ~20 ms plain step at 63-74%
+  acceptance), so on PLE models `rows_draft` is 0 unless `AIRUN_ROWS_DRAFT`
+  sets it, and MTP runs when a request decodes alone.
   `AIRUN_NO_HC_ROWS=1` goes back to turns of `TURN_DECODE` (200 ms) solo
   (`take_turn`). Several rows compute their activations in int8 where one row
   stays f32, so a row's logits differ from one at a time (up to ~6 on Qwen4,
@@ -952,6 +965,8 @@ Measured; do not repeat without a new reason.
   each chunk read twice to make it active): its pages went before the cache
   of the weights already in VRAM and the table stalled at ~35% cached. The
   copy in process memory (`PleTable::warm`) replaced it.
+- `--parallel` rows graphs captured in pieces per shard (like the verify's)
+  instead of one per shard: no gain outside nsys, which inflates launches.
 - `--parallel` prefill parts sized from a least-squares fixed + per-token
   cost, at least 3x the fixed cost (Qwen4-35B-A3B, 17k-token prompt joining
   three streams): 512-token parts at ~500 tok/s against 420-600 with the

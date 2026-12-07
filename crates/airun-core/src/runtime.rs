@@ -965,6 +965,12 @@ pub struct Runtime {
     /// decode_rows' logits, on the output device and pinned on the host,
     /// kept: allocating them each step synchronized the device (cudaFree).
     rows_logits: Option<(DeviceBuffer<f32>, airun_cuda::PinnedBuffer<f32>)>,
+    /// decode_rows_sparse's best SPARSE_CANDIDATES logits of every row: the
+    /// top-k's output and scratch on the output device, the pinned landing.
+    rows_topk: Option<(DeviceBuffer<f32>, DeviceBuffer<f32>, airun_cuda::PinnedBuffer<f32>)>,
+    /// Rows of the last decode_rows(_sparse) (1: its logits are the active
+    /// slot's in the output shard's buffer), for rows_logits_row.
+    rows_last: usize,
     /// Set during a speculative verify: delta-net layers stash their inputs
     /// instead of advancing their state.
     defer: bool,
@@ -1424,6 +1430,8 @@ impl Runtime {
             decode_graph: None,
             mixed_graphs: None,
             rows_logits: None,
+            rows_topk: None,
+            rows_last: 0,
             mixed_graph_off: false,
             turn_snap: None,
             snap_dev: None,
@@ -3557,9 +3565,90 @@ impl Runtime {
         self.kv_loan_guard(self.n_past + 1)?;
         if rows.len() == 1 {
             self.switch_slot(rows[0].0)?;
+            self.rows_last = 1;
             return self.forward_pinned(&[rows[0].1]);
         }
+        self.decode_rows_queue(rows)?;
         let n = rows.len();
+        let vocab = self.model.config.vocab_size;
+        let st = self.states.last().expect("a runtime has at least one device");
+        let (dev, host) = self.rows_logits.as_mut().expect("decode_rows_queue allocates them");
+        dev.copy_to_host(&mut host.as_mut_slice()[..n * vocab], &st.stream)?;
+        st.stream.synchronize()?;
+        Ok(&mut host.as_mut_slice()[..n * vocab])
+    }
+
+    /// [`Self::decode_rows`] for samplers that work from a row's best logits
+    /// (`Sampler::sparse_rank`): the GPU keeps every row's logits and hands
+    /// over its best SPARSE_CANDIDATES, row after row, as (token, logit) best
+    /// first (padded with (vocab, -inf)). A row whose sampler refuses them
+    /// reads its full row with [`Self::rows_logits_row`]. None when the top-k
+    /// cannot take this vocabulary or AIRUN_NO_SPARSE_SAMPLING=1: the rows
+    /// are then read whole with rows_logits_row.
+    ///
+    /// The whole rows were 1 MB each on a 248k vocabulary: three rows over
+    /// the PCIe 3.0 x1 link of Qwen4-35B-A3B's output GPU took ~3.7 ms of a
+    /// ~24 ms step, the GPU idle meanwhile.
+    pub fn decode_rows_sparse(&mut self, rows: &[(usize, u32)]) -> Result<Option<Vec<(u32, f32)>>> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_SPARSE_SAMPLING").is_ok_and(|v| v.trim() != "0"));
+        self.kv_loan_guard(self.n_past + 1)?;
+        if rows.len() == 1 {
+            self.switch_slot(rows[0].0)?;
+            self.rows_last = 1;
+            return self.forward_sparse(&[rows[0].1]);
+        }
+        let n = rows.len();
+        let vocab = self.model.config.vocab_size;
+        let k = crate::sample::SPARSE_CANDIDATES;
+        let scratch = ops::topk_scratch(n, vocab, k).filter(|_| !off);
+        self.decode_rows_queue(rows)?;
+        let st = self.states.last().expect("a runtime has at least one device");
+        device::set_device(st.device)?;
+        let Some(scratch) = scratch else {
+            st.stream.synchronize()?;
+            return Ok(None);
+        };
+        if self.rows_topk.as_ref().is_none_or(|(o, s, _)| o.len() < 2 * n * k || s.len() < scratch) {
+            self.rows_topk = None;
+            self.rows_topk = Some((DeviceBuffer::new(st.device, 2 * n * k)?, DeviceBuffer::new(st.device, scratch)?,
+                airun_cuda::PinnedBuffer::new(2 * n * k)?));
+        }
+        let (dev, _) = self.rows_logits.as_ref().expect("decode_rows_queue allocates them");
+        let (out, scratch, host) = self.rows_topk.as_mut().expect("allocated above");
+        ops::topk_rows(dev.as_ptr(), n, vocab, k, out.as_mut_ptr(), scratch.as_mut_ptr(), &st.stream)?;
+        out.copy_to_host(&mut host.as_mut_slice()[..2 * n * k], &st.stream)?;
+        st.stream.synchronize()?;
+        let h = host.as_slice();
+        Ok(Some((0..n * k).map(|i| (h[n * k + i].to_bits(), h[i])).collect()))
+    }
+
+    /// Row `b`'s full logits from the last [`Self::decode_rows_sparse`], to
+    /// the host (a sampler that refused its candidates).
+    pub fn rows_logits_row(&mut self, b: usize) -> Result<&mut [f32]> {
+        if self.rows_last == 1 {
+            return self.logits_to_host();
+        }
+        let vocab = self.model.config.vocab_size;
+        if b >= self.rows_last {
+            return Err(CoreError::Other(format!("row {b} of a {}-row step; this is a bug", self.rows_last)));
+        }
+        let st = self.states.last().expect("a runtime has at least one device");
+        device::set_device(st.device)?;
+        let (dev, host) = self.rows_logits.as_mut().ok_or_else(|| CoreError::Other(
+            "rows_logits_row before a batched decode step; this is a bug".into()))?;
+        let row = &mut host.as_mut_slice()[b * vocab..(b + 1) * vocab];
+        dev.copy_to_host_at(b * vocab, row, &st.stream)?;
+        st.stream.synchronize()?;
+        Ok(row)
+    }
+
+    /// decode_rows' pass: every row through the model and the head, the
+    /// logits left in `rows_logits` on the output device (queued, not waited
+    /// on). `rows` has at least two entries.
+    fn decode_rows_queue(&mut self, rows: &[(usize, u32)]) -> Result<()> {
+        let n = rows.len();
+        self.rows_last = n;
         if !self.batches_rows() {
             return Err(CoreError::Other(format!(
                 "{} cannot decode several slots in one pass; its slots take turns", self.model.config.arch_name)));
@@ -3639,15 +3728,13 @@ impl Runtime {
             self.rows_logits = None;
             self.rows_logits = Some((DeviceBuffer::<f32>::new(st.device, need)?, airun_cuda::PinnedBuffer::new(need)?));
         }
-        let (dev, host) = self.rows_logits.as_mut().expect("allocated above");
+        let (dev, _) = self.rows_logits.as_mut().expect("allocated above");
         // All the rows in one product, through the kernel the batch size picks
         // (each weight read once for them). The f32 matvec split a few rows into
         // one pass each: a Q8_0 248k-row head read 4 times took ~6 of a 4-row
         // step's ~35 ms on Qwen4-35B-A3B.
         matvec(out_w, &st.xb, dev, n, &st.q8act, &st.stream)?;
-        dev.copy_to_host(&mut host.as_mut_slice()[..need], &st.stream)?;
-        st.stream.synchronize()?;
-        Ok(&mut host.as_mut_slice()[..need])
+        Ok(())
     }
 
     /// Writes each shard's `rows_tab` for these rows (see the field). Queued on
@@ -4381,20 +4468,28 @@ impl Runtime {
         hc::rmsnorm_grouped(h.gate.as_mut_ptr(), ps.gated.as_ptr(), p.norm_conv.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
         match self.mixed.as_deref() {
             // Rows of different slots: each convolves over its own slot's history.
+            // A batched verify (`t` tokens a row) leaves each history for
+            // commit_rows, which advances it over the row's accepted tokens.
             Some(rows) => {
-                if self.mixed_t > 1 || self.mixed_head {
+                if self.mixed_head {
                     return Err(CoreError::Other(
-                        "a batched verify cannot run the PLE layer; restart without --draft".into()));
+                        "the MTP head has no PLE layer; this is a bug".into()));
                 }
-                let ch = nh * d;
+                let (ch, t) = (nh * d, self.mixed_t);
                 for (b, &slot) in rows.iter().enumerate() {
                     let hist = if slot == self.active_slot { ps.hist.as_mut_ptr() } else {
                         self.slots[slot].ple_hist.as_ref()
                             .ok_or_else(|| CoreError::Other(format!("slot {slot} has no PLE history")))?.as_mut_ptr()
                     };
-                    hc::ple_conv(st.x.offset_ptr(b * ch), ps.gated.offset_ptr(b * ch), h.gate.offset_ptr(b * ch),
-                        hist, ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), 1, ch, pc.conv_kernel, pc.ngram,
-                        true, stream)?;
+                    let at = b * t * ch;
+                    hc::ple_conv(st.x.offset_ptr(at), ps.gated.offset_ptr(at), h.gate.offset_ptr(at),
+                        hist, ps.hist_scratch.as_mut_ptr(), p.conv.as_ptr(), t, ch, pc.conv_kernel, pc.ngram,
+                        !self.defer, stream)?;
+                }
+                if self.defer {
+                    let stash = self.spec.as_ref().and_then(|s| s.ple_stash.as_ref()).ok_or_else(|| CoreError::Other(
+                        "a speculative verify without the PLE stash; this is a bug".into()))?;
+                    copy_rows(stash, &h.gate, n * ch, stream)?;
                 }
             }
             // A speculative verify leaves the history for the commit, which
@@ -4686,11 +4781,11 @@ impl Runtime {
                 _ => None,
             };
             if let Some((iw, qs, ix)) = indexer {
-                if t > 1 || self.mixed_head {
+                if self.mixed_head {
                     return Err(CoreError::Other(
-                        "a batched verify cannot run sparse (QSA) attention; restart without --draft".into()));
+                        "the MTP head has no sparse (QSA) attention; this is a bug".into()));
                 }
-                let n = rows.len();
+                let n = rows.len() * t;
                 matvec_reuse(&iw.q, &st.xb, &qs.q, n, &st.q8act, stream)?;
                 matvec_reuse(&iw.k, &st.xb, &qs.k, n, &st.q8act, stream)?;
                 ops::rmsnorm(qs.q.as_mut_ptr(), qs.q.as_ptr(), iw.q_norm.as_ptr(), ix.dim, n * ix.heads,
@@ -4728,20 +4823,33 @@ impl Runtime {
                     cfg.kv_type, stream,
                 )?;
                 self.kv_stage_out(st, kc, vc, pos, t)?;
-                // This row's QSA cells (t == 1, checked above), as in qsa_select.
+                // This row's QSA cells, as in qsa_select: a list for one
+                // token, mask rows (at the row's queries) for a verify's t.
+                // Keys of drafts the verify rejects sit in the ring until the
+                // accepted tokens' keys overwrite them, as in a lone verify.
                 let list = match (indexer, row_qsa) {
                     (Some((iw, qs, ix)), Some(qc)) => {
                         let width = ix.width(qc.ratio);
-                        qsa::store(qc.ring.as_mut_ptr(), qs.k.offset_ptr(b * ix.dim), pos, 1, ix.dim, qc.ring_len,
+                        qsa::store(qc.ring.as_mut_ptr(), qs.k.offset_ptr(at * ix.dim), pos, t, ix.dim, qc.ring_len,
                             stream)?;
-                        qsa::pool(qc.pooled.as_mut_ptr(), qc.ring.as_ptr(), iw.k_norm.as_ptr(), pos, 1, ix.dim,
+                        qsa::pool(qc.pooled.as_mut_ptr(), qc.ring.as_ptr(), iw.k_norm.as_ptr(), pos, t, ix.dim,
                             qc.ratio, qc.ring_len, self.ctx / qc.ratio, cfg.rms_eps, cfg.rope_dim, cfg.rope, stream)?;
                         qsa::score(qs.scores.as_mut_ptr(), qs.max_blocks, qs.q.as_ptr(), qc.pooled.as_ptr(),
-                            st.positions.as_ptr(), b, 1, ix.heads, ix.dim, qc.ratio, width, self.ctx / qc.ratio,
+                            st.positions.as_ptr(), at, t, ix.heads, ix.dim, qc.ratio, width, self.ctx / qc.ratio,
                             stream)?;
-                        qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), b, 1, qc.ratio, width,
-                            qs.list.as_mut_ptr(), std::ptr::null_mut(), qs.words, stream)?;
-                        qs.list.as_ptr()
+                        if t == 1 {
+                            qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, 1, qc.ratio,
+                                width, qs.list.as_mut_ptr(), std::ptr::null_mut(), qs.words, stream)?;
+                            qs.list.as_ptr()
+                        } else {
+                            qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, t, qc.ratio,
+                                width, std::ptr::null_mut(), qs.mask.as_mut_ptr(), qs.words, stream)?;
+                            ops::attention_masked(st.attn.offset_ptr(at * qw), st.q.offset_ptr(at * qw), kp, vp, pos,
+                                t, cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(), window,
+                                cfg.kv_type, Some((qs.mask.offset_ptr(at * qs.words) as *const _, qs.words)),
+                                self.ctx, stream)?;
+                            continue;
+                        }
                     }
                     _ => std::ptr::null(),
                 };

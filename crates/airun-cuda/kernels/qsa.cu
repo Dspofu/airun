@@ -99,15 +99,52 @@ __device__ __forceinline__ uint32_t qsa_key(float s) {
 // then the cells in ascending order: the decode kernels' `positions` and row
 // indices) and/or a row of `mask` (bit j of word j/32: the prefill kernels').
 // Only the words up to the query's position are written.
-#define QSA_T 256
+//
+// One CUDA block per query. At long context a decode query is the whole grid
+// (32k blocks to rank at 128k with r = 4): the histogram passes read the
+// scores coalesced and add per warp (the scores share their high bytes, so
+// per-thread shared atomics serialized on one bin), and the digit choice and
+// the prefix sums run on warps, not one thread. With 256 threads, per-thread
+// runs of blocks and serial scans, a 130k-token query took 90-150 us a layer.
+#define QSA_T 1024
+#define QSA_WARPS (QSA_T / 32)
+
+// Exclusive prefix sum of v over the block, in thread order; *total gets the
+// sum. `ws` holds QSA_WARPS ints.
+__device__ __forceinline__ int qsa_block_scan(int v, int* ws, int* total) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) ws[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        int w = lane < QSA_WARPS ? ws[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, w, o);
+            if (lane >= o) w += y;
+        }
+        if (lane < QSA_WARPS) ws[lane] = w;   // inclusive, per warp
+    }
+    __syncthreads();
+    const int before = (warp > 0 ? ws[warp - 1] : 0) + x - v;
+    *total = ws[QSA_WARPS - 1];
+    __syncthreads();
+    return before;
+}
+
 __global__ void __launch_bounds__(QSA_T) qsa_select_kernel(
     const float* __restrict__ scores, const int stride, const int32_t* __restrict__ pos,
     const int t0, const int ratio, const int width, int32_t* __restrict__ list,
     uint32_t* __restrict__ mask, const int words) {
     __shared__ int hist[256];
-    __shared__ int s_gt[QSA_T], s_eq[QSA_T];
+    __shared__ int ws[QSA_WARPS];
     __shared__ int s_digit, s_above;
-    const int qi = blockIdx.x, t = t0 + qi, tid = threadIdx.x;
+    const int qi = blockIdx.x, t = t0 + qi, tid = threadIdx.x, lane = tid & 31;
     const int p = pos[t];
     const int n_vis = p + 1;
     uint32_t* mrow = mask ? mask + (size_t)t * words : nullptr;
@@ -123,8 +160,6 @@ __global__ void __launch_bounds__(QSA_T) qsa_select_kernel(
     const int nb = tail_start / ratio;
     const int budget = width - (n_vis - tail_start);
     const float* sc = scores + (size_t)qi * stride;
-    const int per = (nb + QSA_T - 1) / QSA_T;
-    const int b0 = min(nb, tid * per), b1 = min(nb, b0 + per);
 
     // Radix select, 8 bits at a time: the key of the budget-th best cell.
     uint32_t prefix = 0;
@@ -133,19 +168,50 @@ __global__ void __launch_bounds__(QSA_T) qsa_select_kernel(
         for (int i = tid; i < 256; i += QSA_T) hist[i] = 0;
         __syncthreads();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int b = b0; b < b1; ++b) {
-            const uint32_t k = qsa_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], ratio);
+        // Whole warps walk the blocks (the shuffles need every lane).
+        for (int b0 = tid - lane; b0 < nb; b0 += QSA_T) {
+            const int b = b0 + lane;
+            int bin = -1;
+            if (b < nb) {
+                const uint32_t k = qsa_key(sc[b]);
+                if ((k & hi_mask) == (prefix & hi_mask)) bin = (k >> shift) & 255;
+            }
+            const unsigned same = __match_any_sync(0xffffffffu, bin);
+            if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hist[bin], ratio * __popc(same));
         }
         __syncthreads();
-        if (tid == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= budget) break;
-                cum += hist[d];
+        // The highest digit d >= 1 whose cells, with those above it, reach
+        // the budget (else 0), and the cells above it: warp 0, eight bins a
+        // lane, highest lane first.
+        if (tid < 32) {
+            int h[8], sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { h[i] = hist[tid * 8 + i]; sum += h[i]; }
+            // Cells in the bins of the lanes above this one.
+            int incl = sum;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_down_sync(0xffffffffu, incl, o);
+                if (tid + o < 32) incl += y;
             }
-            s_digit = d;
-            s_above = cum;
+            int cum = above + incl - sum;
+            int found = -1, found_above = 0;
+#pragma unroll
+            for (int i = 7; i >= 0; --i) {
+                const int d = tid * 8 + i;
+                if (found < 0 && d > 0 && cum + h[i] >= budget) { found = d; found_above = cum; }
+                cum += h[i];
+            }
+            int best = found;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) best = max(best, __shfl_xor_sync(0xffffffffu, best, o));
+            if (best < 0) {
+                // No digit reaches it: bin 0, under every other bin.
+                if (tid == 0) { s_digit = 0; s_above = cum - h[0]; }
+            } else if (found == best) {
+                s_digit = best;
+                s_above = found_above;
+            }
         }
         __syncthreads();
         prefix |= (uint32_t)s_digit << shift;
@@ -155,37 +221,26 @@ __global__ void __launch_bounds__(QSA_T) qsa_select_kernel(
     const uint32_t thr = prefix;
 
     // Cells above the threshold all go; the ones at it fill what is left,
-    // lowest block first.
+    // lowest block first: each thread a run of blocks, in block order.
+    const int per = (nb + QSA_T - 1) / QSA_T;
+    const int b0 = min(nb, tid * per), b1 = min(nb, b0 + per);
     int gt = 0, eq = 0;
     for (int b = b0; b < b1; ++b) {
         const uint32_t k = qsa_key(sc[b]);
         gt += k > thr ? ratio : 0;
         eq += k == thr ? ratio : 0;
     }
-    s_gt[tid] = gt;
-    s_eq[tid] = eq;
-    __syncthreads();
-    if (tid == 0) {
-        int ag = 0, ae = 0;
-        for (int i = 0; i < QSA_T; ++i) {
-            const int g = s_gt[i], e = s_eq[i];
-            s_gt[i] = ag;
-            s_eq[i] = ae;
-            ag += g;
-            ae += e;
-        }
-    }
-    __syncthreads();
-    int my_eq = budget - above - s_eq[tid];
-    my_eq = max(0, min(my_eq, eq));
-    const int my_before_gt = s_gt[tid], my_before_eq = max(0, min(budget - above, s_eq[tid]));
-    __syncthreads();
+    int total;
+    const int gt_before = qsa_block_scan(gt, ws, &total);
+    const int eq_before = qsa_block_scan(eq, ws, &total);
+    const int my_eq = max(0, min(budget - above - eq_before, eq));
+    const int my_before_eq = max(0, min(budget - above, eq_before));
 
     if (mrow) {
         for (int w = tid; w <= (p >> 5); w += QSA_T) mrow[w] = 0u;
         __syncthreads();
     }
-    int out = my_before_gt + my_before_eq;   // cells of lower blocks already placed
+    int out = gt_before + my_before_eq;   // cells of lower blocks already placed
     int left = my_eq;
     for (int b = b0; b < b1; ++b) {
         const uint32_t k = qsa_key(sc[b]);

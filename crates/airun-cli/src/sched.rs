@@ -294,11 +294,22 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
         let t0 = Instant::now();
         let vocab = rt.model.config.vocab_size;
         let ctx = rt.ctx();
-        let (toks, forward_ms) = match rt.decode_rows(&rows) {
-            Ok(logits) => {
+        // Every sampler working from a row's best logits: only those cross
+        // to the host (Runtime::decode_rows_sparse).
+        let sparse = active.iter().all(|r| r.job.sampler.sparse_rank().is_some());
+        let stepped = if sparse {
+            rt.decode_rows_sparse(&rows).and_then(|cands| {
+                let f = t0.elapsed().as_secs_f64() * 1e3;
+                Ok((sample_rows_sparse(&mut *rt, &mut active, cands, vocab)?, f))
+            })
+        } else {
+            rt.decode_rows(&rows).map(|logits| {
                 let f = t0.elapsed().as_secs_f64() * 1e3;
                 (sample_rows(&mut active, logits, vocab), f)
-            }
+            })
+        };
+        let (toks, forward_ms) = match stepped {
+            Ok(v) => v,
             Err(e) => {
                 for r in active.drain(..) {
                     let _ = r.job.events.send(Event::Done(Err(e.to_string())));
@@ -358,15 +369,20 @@ fn spec_step(rt: &mut Runtime, active: &mut Vec<Running>, k: usize) -> anyhow::R
     }).collect();
     let sampling = active.iter().any(|r| !r.job.sampler.is_pure_greedy());
     let vocab = rt.model.config.vocab_size;
+    // Sampled rows from each token's best logits when every sampler can.
+    let sparse = active.iter().all(|r| r.job.sampler.is_pure_greedy() || r.job.sampler.sparse_rank().is_some());
     let tv = Instant::now();
-    let verified = rt.verify_rows(&rows, sampling)?;
+    let verified = rt.verify_rows(&rows, sampling, sparse)?;
     let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
     let t = verified.t;
     let picks = verified.picks;
+    let cands = verified.cands;
     // Per request: the tokens it takes, in order (accepted drafts, then the
     // model's next). Sampled requests on threads of their own, as sample_rows.
     let mut logits = verified.logits;
-    let chosen: Vec<(usize, u32)> = {
+    let chosen: Vec<(usize, u32)> = if let Some(cands) = cands {
+        sample_verified_sparse(rt, active, &picks, &cands, t, vocab)?
+    } else {
         let rows_logits: Vec<Option<&mut [f32]>> = match logits.as_deref_mut() {
             Some(l) => l.chunks_mut(t * vocab).map(Some).collect(),
             None => (0..active.len()).map(|_| None).collect(),
@@ -454,6 +470,51 @@ fn spec_step(rt: &mut Runtime, active: &mut Vec<Running>, k: usize) -> anyhow::R
     Ok(())
 }
 
+/// spec_step's picks from each verified token's best logits (`cands`,
+/// SPARSE_CANDIDATES a token, `t` tokens a row): what the threads of
+/// spec_step decide from whole rows, a row read whole only for a token its
+/// sampler cannot decide from them (Sampler::sample_sparse).
+fn sample_verified_sparse(rt: &mut Runtime, active: &mut [Running], picks: &[u32], cands: &[(u32, f32)], t: usize,
+                          vocab: usize) -> airun_core::Result<Vec<(usize, u32)>> {
+    let k = airun_core::sample::SPARSE_CANDIDATES;
+    let mut chosen = Vec::with_capacity(active.len());
+    for (b, r) in active.iter_mut().enumerate() {
+        let picks = &picks[b * t..(b + 1) * t];
+        if r.job.sampler.is_pure_greedy() {
+            let mut a = 0;
+            while a < r.drafts.len() && r.drafts[a] == picks[a] {
+                a += 1;
+            }
+            chosen.push((a, picks[a]));
+            continue;
+        }
+        let mut h = r.history.clone();
+        let mut a = 0;
+        let pick = loop {
+            let draft = r.drafts.get(a).copied();
+            let at = b * t + a;
+            let row = &cands[at * k..(at + 1) * k];
+            let (tok, took) = match r.job.sampler.sample_sparse(row, row[k - 1].1, vocab, &h, draft) {
+                Some(v) => v,
+                None => {
+                    let full = rt.rows_logits_row(at)?;
+                    match draft {
+                        Some(d) => r.job.sampler.sample_draft(full, &h, d),
+                        None => (r.job.sampler.sample(full, &h), false),
+                    }
+                }
+            };
+            if draft.is_none() || !took {
+                break tok;
+            }
+            h.push(tok);
+            a += 1;
+        };
+        chosen.push((a, pick));
+    }
+    Ok(chosen)
+}
+
 /// AIRUN_SCHED_TIMING=1 prints where each batched step's time went.
 fn step_timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -474,6 +535,29 @@ fn sample_rows(active: &mut [Running], logits: &mut [f32], vocab: usize) -> Vec<
         let handles: Vec<_> = work.map(|(s, h, row)| sc.spawn(move || s.sample(row, h))).collect();
         handles.into_iter().map(|h| h.join().expect("a sampler thread does not panic")).collect()
     })
+}
+
+/// [`sample_rows`] from each row's best logits (`cands`, SPARSE_CANDIDATES a
+/// row; None: the step read none), reading a row whole only when its
+/// sampler cannot decide from them (Sampler::sample_sparse).
+fn sample_rows_sparse(rt: &mut Runtime, active: &mut [Running], cands: Option<Vec<(u32, f32)>>, vocab: usize)
+    -> airun_core::Result<Vec<u32>> {
+    let k = airun_core::sample::SPARSE_CANDIDATES;
+    let mut toks = Vec::with_capacity(active.len());
+    for (b, r) in active.iter_mut().enumerate() {
+        let picked = cands.as_ref().and_then(|c| {
+            let row = &c[b * k..(b + 1) * k];
+            r.job.sampler.sample_sparse(row, row[k - 1].1, vocab, &r.history, None).map(|(tok, _)| tok)
+        });
+        toks.push(match picked {
+            Some(tok) => tok,
+            None => {
+                let logits = rt.rows_logits_row(b)?;
+                r.job.sampler.sample(logits, &r.history)
+            }
+        });
+    }
+    Ok(toks)
 }
 
 /// Cached tokens a lone request may prefill again to get the MTP head back

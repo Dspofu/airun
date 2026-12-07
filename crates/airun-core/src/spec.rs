@@ -71,6 +71,7 @@ pub(super) struct Spec {
     /// head hidden for the next draft, the draft logits and the picks
     /// ([step][row] for drafts, [row][token] for a verify).
     rows_hsel: DeviceBuffer<f32>,
+    rows_osel: DeviceBuffer<f32>,
     rows_logits: DeviceBuffer<f32>,
     rows_picks: DeviceBuffer<i32>,
     rows_picks_host: airun_cuda::PinnedBuffer<i32>,
@@ -141,6 +142,10 @@ pub struct RowsVerify<'a> {
     pub picks: Vec<u32>,
     pub t: usize,
     pub logits: Option<&'a mut [f32]>,
+    /// Asked for `sparse`: each token's best SPARSE_CANDIDATES logits, token
+    /// after token, (token, logit) best first; a token's full row then comes
+    /// from [`Runtime::rows_logits_row`].
+    pub cands: Option<Vec<(u32, f32)>>,
 }
 
 impl Spec {
@@ -475,7 +480,7 @@ impl Runtime {
             (Some(pc), Some(h)) => match self.states.iter().find(|s| s.layers.contains(&pc.layer)) {
                 Some(st) => {
                     device::set_device(st.device)?;
-                    Some(DeviceBuffer::new(st.device, rows * h.count * cfg.n_embd)?)
+                    Some(DeviceBuffer::new(st.device, rows * self.slots.len().max(1) * h.count * cfg.n_embd)?)
                 }
                 None => None,
             },
@@ -517,6 +522,7 @@ impl Runtime {
             cgraphs: Vec::new(),
             extra: None,
             rows_hsel: DeviceBuffer::new(dev, self.slots.len().max(1) * cfg.head_width())?,
+            rows_osel: DeviceBuffer::new(dev, self.slots.len().max(1) * cfg.n_embd)?,
             rows_logits: DeviceBuffer::new(dev, self.slots.len().max(1) * draft_vocab(cfg.vocab_size))?,
             rows_picks: DeviceBuffer::new(dev, self.slots.len().max(1) * rows)?,
             rows_picks_host: airun_cuda::PinnedBuffer::new(self.slots.len().max(1) * rows)?,
@@ -709,10 +715,8 @@ impl Runtime {
     /// 27B: 50 us for 4 tokens, 86 for 8, ~175 for 16), so k shrinks as rows
     /// grow. AIRUN_ROWS_DRAFT="k2,k3,k4,..." sets it for 2, 3, 4... rows.
     pub fn rows_draft(&self, rows: usize) -> usize {
-        // A batched verify cannot run the PLE layer (qwen4exp): plain batched
-        // steps there, and MTP when a request runs alone.
         if !self.speculates() || !self.batches_rows() || rows < 2 || rows > self.slots.len()
-            || self.model.config.ple.is_some() || std::env::var("AIRUN_NO_ROWS_SPEC").is_ok() {
+            || std::env::var("AIRUN_NO_ROWS_SPEC").is_ok() {
             return 0;
         }
         static TABLE: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
@@ -720,6 +724,10 @@ impl Runtime {
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()));
         let k = match table {
             Some(t) => t.get(rows - 2).or(t.last()).copied().unwrap_or(0),
+            // qwen4exp (PLE, hyper-connections): its batched verify costs
+            // more than the drafts save, so plain batched steps unless
+            // AIRUN_ROWS_DRAFT asks.
+            None if self.model.config.ple.is_some() => 0,
             None => ROWS_DRAFT.get(rows - 2).copied().unwrap_or(0),
         };
         let k = k.min(self.draft);
@@ -753,7 +761,8 @@ impl Runtime {
     /// each token's greedy pick, plus the logits when `logits` (for sampled
     /// rows). Complete it with [`Self::accept_rows`] before anything else
     /// runs on these slots.
-    pub fn verify_rows(&mut self, rows: &[(usize, Vec<u32>)], logits: bool) -> Result<RowsVerify<'_>> {
+    pub fn verify_rows(&mut self, rows: &[(usize, Vec<u32>)], logits: bool, sparse: bool)
+        -> Result<RowsVerify<'_>> {
         self.spec_init()?;
         self.ensure_heads()?;
         let n_rows = rows.len();
@@ -853,14 +862,40 @@ impl Runtime {
                 std::ptr::null_mut(), &st.stream)?;
         }
         sp.rows_picks.copy_to_host(&mut sp.rows_picks_host.as_mut_slice()[..n], &st.stream)?;
-        if logits {
+        // Sampled rows from their best candidates (the whole rows were 1 MB a
+        // token on a 248k vocabulary, over the output GPU's link).
+        let k = crate::sample::SPARSE_CANDIDATES;
+        let mut cands = None;
+        if logits && sparse && !sparse_off() {
+            if let Some(f) = ops::topk_scratch(n, vocab, k) {
+                if self.rows_topk.as_ref().is_none_or(|(o, s, _)| o.len() < 2 * n * k || s.len() < f) {
+                    self.rows_topk = None;
+                    self.rows_topk = Some((DeviceBuffer::new(st.device, 2 * n * k)?, DeviceBuffer::new(st.device, f)?,
+                        airun_cuda::PinnedBuffer::new(2 * n * k)?));
+                }
+                let (out, scratch, h) = self.rows_topk.as_mut().expect("allocated above");
+                ops::topk_rows(dev.as_ptr(), n, vocab, k, out.as_mut_ptr(), scratch.as_mut_ptr(), &st.stream)?;
+                out.copy_to_host(&mut h.as_mut_slice()[..2 * n * k], &st.stream)?;
+                cands = Some(());
+            }
+        }
+        if logits && cands.is_none() {
             dev.copy_to_host(&mut host.as_mut_slice()[..need], &st.stream)?;
         }
         st.stream.synchronize()?;
         let picks = sp.rows_picks_host.as_slice()[..n].iter().map(|&p| p as u32).collect();
         self.rows_spec = Some(RowsSpec { rows: rows.to_vec(), t });
-        let logits = if logits { Some(&mut host.as_mut_slice()[..need]) } else { None };
-        Ok(RowsVerify { picks, t, logits })
+        self.rows_last = n;
+        let cands = cands.map(|_| {
+            let h = self.rows_topk.as_ref().expect("filled above").2.as_slice();
+            (0..n * k).map(|i| (h[n * k + i].to_bits(), h[i])).collect()
+        });
+        let logits = if logits && cands.is_none() {
+            Some(&mut self.rows_logits.as_mut().expect("allocated above").1.as_mut_slice()[..need])
+        } else {
+            None
+        };
+        Ok(RowsVerify { picks, t, logits, cands })
     }
 
     /// Completes the last [`Self::verify_rows`]: `accept[b] = (m, next)` --
@@ -1016,10 +1051,6 @@ impl Runtime {
 
     fn head_rows_body(&self, n: usize, sel: &[usize], t: usize, step: usize) -> Result<()> {
         let cfg = &self.model.config;
-        if cfg.hc.is_some() {
-            return Err(CoreError::Other(
-                "batched MTP rows on a hyper-connection model (rows_draft keeps them off); this is a bug".into()));
-        }
         let mtp = self.model.mtp.as_ref().ok_or_else(|| CoreError::Other(
             "speculative decoding without an MTP head; this is a bug".into()))?;
         let sp = self.sp();
@@ -1031,23 +1062,36 @@ impl Runtime {
         ops::embed(embd.kernel_type(), sp.e.as_mut_ptr(), self.model.embedding_ptr(st.device)?,
             st.tokens.as_ptr(), n, d, embd.row_bytes, embd.rows, stream)?;
         ops::rmsnorm(sp.e.as_mut_ptr(), sp.e.as_ptr(), mtp.enorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
-        ops::rmsnorm(st.xb2.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
         let row = d * std::mem::size_of::<f32>();
-        ops::copy_2d(sp.cat.as_mut_ptr(), 2 * row, sp.e.as_ptr(), row, row, n, stream)?;
-        ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, st.xb2.as_ptr(), row, row, n, stream)?;
-        matvec(&mtp.eh_proj, &sp.cat, &st.x, n, &st.q8act, stream)?;
-        self.run_block(si, &mtp.layer, &sp.kv, None, cfg.n_run_layers(), n, cfg, true, None)?;
-        ops::rmsnorm(st.xb.as_mut_ptr(), st.x.as_ptr(), mtp.head_norm.as_ptr(), d, n, cfg.rms_eps, stream)?;
+        if cfg.hc.is_some() {
+            // Qwen4's head block, its attention against each row's slot head
+            // cache (self.mixed_head); the output rows in xb, the streams the
+            // next draft reads in x.
+            self.mtp_hc_block(si, n)?;
+        } else {
+            ops::rmsnorm(st.xb2.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), d, n, cfg.rms_eps, stream)?;
+            ops::copy_2d(sp.cat.as_mut_ptr(), 2 * row, sp.e.as_ptr(), row, row, n, stream)?;
+            ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, st.xb2.as_ptr(), row, row, n, stream)?;
+            matvec(&mtp.eh_proj, &sp.cat, &st.x, n, &st.q8act, stream)?;
+            self.run_block(si, &mtp.layer, &sp.kv, None, cfg.n_run_layers(), n, cfg, true, None)?;
+            ops::rmsnorm(st.xb.as_mut_ptr(), st.x.as_ptr(), mtp.head_norm.as_ptr(), d, n, cfg.rms_eps, stream)?;
+        }
+        // Row b's selected output: its hidden for the next draft (rows_hsel,
+        // head_width wide) and the row the head scores (rows_osel).
         let r = sel.len();
+        let (hsrc, hw) = self.hidden_rows(st);
+        let hrow = hw * std::mem::size_of::<f32>();
         for (b, &i) in sel.iter().enumerate() {
-            ops::copy_2d(sp.rows_hsel.offset_ptr(b * d), row, st.xb.offset_ptr((b * t + i) * d), row, row, 1, stream)?;
+            ops::copy_2d(sp.rows_hsel.offset_ptr(b * hw), hrow, hsrc.offset_ptr((b * t + i) * hw), hrow, hrow, 1,
+                stream)?;
+            ops::copy_2d(sp.rows_osel.offset_ptr(b * d), row, st.xb.offset_ptr((b * t + i) * d), row, row, 1, stream)?;
         }
         let out_w = self.model.output_tensor();
         let vocab = draft_vocab(cfg.vocab_size);
         const AT_ONCE: usize = 8;
         for r0 in (0..r).step_by(AT_ONCE) {
             let m = AT_ONCE.min(r - r0);
-            ops::matvec(out_w.kernel_type(), out_w.ptr(), sp.rows_hsel.offset_ptr(r0 * d),
+            ops::matvec(out_w.kernel_type(), out_w.ptr(), sp.rows_osel.offset_ptr(r0 * d),
                 sp.rows_logits.offset_ptr(r0 * vocab), d, vocab, m, out_w.row_bytes, stream)?;
         }
         for b in 0..r {
@@ -1067,6 +1111,25 @@ impl Runtime {
         let (qd, kd, vd, nv) = (ssm.qkv_dim(), ssm.k_dim(), ssm.v_dim(), ssm.n_v_heads);
         for (si, st) in self.states.iter().enumerate() {
             device::set_device(st.device)?;
+            // Each slot's PLE convolution history, over its accepted rows only
+            // (the verify left them as they were; see run_ple).
+            if let (Some(pc), Some(hcfg)) = (&cfg.ple, &cfg.hc) {
+                if st.layers.contains(&pc.layer) {
+                    let ps = st.hc.as_ref().and_then(|h| h.ple.as_ref())
+                        .ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
+                    let stash = self.sp().ple_stash.as_ref().ok_or_else(|| CoreError::Other(
+                        "a speculative commit without the PLE stash; this is a bug".into()))?;
+                    let ch = hcfg.count * cfg.n_embd;
+                    for (b, ((slot, _), &(m, _))) in rows.iter().zip(accept).enumerate() {
+                        let hist = if *slot == self.active_slot { ps.hist.as_mut_ptr() } else {
+                            self.slots[*slot].ple_hist.as_ref().ok_or_else(|| CoreError::Other(
+                                format!("slot {slot} has no PLE history")))?.as_mut_ptr()
+                        };
+                        hc::ple_hist_advance(stash.offset_ptr(b * t * ch), hist, ps.hist_scratch.as_mut_ptr(), m, ch,
+                            pc.conv_kernel, pc.ngram, &st.stream)?;
+                    }
+                }
+            }
             let h = st.hybrid.as_ref().expect("hybrid scratch on a hybrid model");
             for (local, sh) in st.stash.iter().enumerate() {
                 let Some(sh) = sh else { continue };
@@ -2159,4 +2222,10 @@ mod tests {
             assert!(tokens / ms > 0.96 * best, "{:.4} of the best rate {best:.4}", tokens / ms);
         }
     }
+}
+
+/// AIRUN_NO_SPARSE_SAMPLING=1: samplers get whole logit rows.
+fn sparse_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("AIRUN_NO_SPARSE_SAMPLING").is_ok_and(|v| v.trim() != "0"))
 }

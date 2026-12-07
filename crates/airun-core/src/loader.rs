@@ -608,7 +608,8 @@ pub fn load(
         if opts.kv_type != airun_cuda::ops::KvType::F16 {
             placement.notes.push(format!("KV cache {}", opts.kv_type.name()));
         }
-        place_on_disk(&mut placement, &sizes, &gguf, &config, ram_budget, mapped_expert_bytes, disk_offload);
+        place_on_disk(&mut placement, &sizes, &gguf, &config, ram_budget, mapped_expert_bytes, disk_offload,
+            opts.kv_type == airun_cuda::ops::KvType::Q4_0)?;
         split_ffn_plan(&mut placement, &gguf, &config, batch);
         // AIRUN_SHOW_PLAN=1: the memory plan as `bench` prints it, from any command.
         if std::env::var("AIRUN_SHOW_PLAN").is_ok_and(|v| v.trim() == "1") {
@@ -810,19 +811,20 @@ fn split_ffn_plan(placement: &mut Placement, gguf: &GgufFile, config: &Config, b
 /// Of the weights the plan keeps in RAM, moves what `ram_budget` (free RAM
 /// past the reserve) cannot pin, after the other pinned buffers, to the disk
 /// unless `--no-disk-offload` turned `disk_offload` off; then it only warns.
+/// Fails when what stays pinned (KV cells in RAM, experts, layers) is more
+/// than the RAM the system has free: the load would end in the OOM killer,
+/// not an error.
 fn place_on_disk(placement: &mut Placement, sizes: &WeightSizes, gguf: &GgufFile, config: &Config,
-                 ram_budget: Option<u64>, mapped_expert_bytes: u64, disk_offload: bool) {
+                 ram_budget: Option<u64>, mapped_expert_bytes: u64, disk_offload: bool,
+                 kv_q4: bool) -> Result<()> {
     let weights = crate::plan::ram_weight_bytes(placement);
     let Some(free) = ram_budget else {
         if disk_offload && weights > 0 {
             placement.notes.push("disk offload: free RAM could not be read on this system, so every \
                 layer in RAM stays pinned".into());
         }
-        return;
+        return Ok(());
     };
-    if weights == 0 {
-        return;
-    }
     let kv: u64 = placement.shards.iter().map(|s| s.kv_ram_bytes).sum();
     let embed = if crate::model::embeds_on_host(config) {
         gguf.tensor("token_embd.weight").map_or(0, |t| t.nbytes)
@@ -830,22 +832,41 @@ fn place_on_disk(placement: &mut Placement, sizes: &WeightSizes, gguf: &GgufFile
         0
     };
     let budget = free.saturating_sub(kv + embed + mapped_expert_bytes);
-    if weights <= budget {
-        return;
+    if weights > budget {
+        if disk_offload {
+            let moved = crate::plan::spill_to_disk(placement, sizes, budget);
+            placement.notes.push(format!(
+                "disk offload: {} of RAM is free past the reserve for {} of layers, so {} is read from the \
+                 model file as it runs (automatic when the RAM is short; --no-disk-offload pins it all); keep the \
+                 model on an SSD/NVMe, a hard disk makes this very slow",
+                airun_cuda::human_bytes(budget), airun_cuda::human_bytes(weights), airun_cuda::human_bytes(moved)));
+        } else {
+            placement.notes.push(format!(
+                "layers kept in RAM need {} pinned but only {} is free past the reserve; if loading fails or the \
+                 system starts paging, drop --no-disk-offload to read the rest from the SSD, or lower --ram-reserve",
+                airun_cuda::human_bytes(weights), airun_cuda::human_bytes(budget)));
+        }
     }
-    if disk_offload {
-        let moved = crate::plan::spill_to_disk(placement, sizes, budget);
-        placement.notes.push(format!(
-            "disk offload: {} of RAM is free past the reserve for {} of layers, so {} is read from the \
-             model file as it runs (automatic when the RAM is short; --no-disk-offload pins it all); keep the \
-             model on an SSD/NVMe, a hard disk makes this very slow",
-            airun_cuda::human_bytes(budget), airun_cuda::human_bytes(weights), airun_cuda::human_bytes(moved)));
-    } else {
-        placement.notes.push(format!(
-            "layers kept in RAM need {} pinned but only {} is free past the reserve; if loading fails or the \
-             system starts paging, drop --no-disk-offload to read the rest from the SSD, or lower --ram-reserve",
-            airun_cuda::human_bytes(weights), airun_cuda::human_bytes(budget)));
+    let pinned = kv + embed + mapped_expert_bytes + crate::plan::ram_weight_bytes(placement);
+    if pinned > 0 {
+        placement.notes.push(format!("pinned RAM: {} ({} of it KV cells) of {} free past --ram-reserve",
+            airun_cuda::human_bytes(pinned), airun_cuda::human_bytes(kv), airun_cuda::human_bytes(free)));
     }
+    // Pinned pages cannot be reclaimed: past the reserve the file reads of
+    // the load itself starve, and the OOM killer (systemd-oomd acts on
+    // memory pressure) ends the process instead of an error.
+    if kv > 0 && pinned > free {
+        return Err(CoreError::Other(format!(
+            "context {} does not fit this machine: the KV caches the GPUs cannot hold need {} of pinned RAM, \
+             and with the experts and layers kept in RAM ({}) that is {} where {} is free past --ram-reserve.\n  \
+             Each --parallel slot keeps its own cache at the full context. Try a smaller -c, \
+             fewer --parallel{}{}; `AIRUN_SHOW_PLAN=1` prints the plan",
+            placement.ctx, airun_cuda::human_bytes(kv),
+            airun_cuda::human_bytes(pinned - kv), airun_cuda::human_bytes(pinned), airun_cuda::human_bytes(free),
+            if kv_q4 { "" } else { ", --kv-type q4_0" },
+            if disk_offload { "" } else { ", or drop --no-disk-offload to read layers from the SSD" })));
+    }
+    Ok(())
 }
 
 /// Where the MTP head comes from: the model file when it carries one, else

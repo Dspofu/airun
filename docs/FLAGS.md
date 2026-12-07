@@ -161,6 +161,12 @@ them at once. The ones it approves come for free.
    37.8 → 79.7 tok/s, prefill 2096 → 2279 t/s. `AIRUN_KV_RAM_FEWEST=1` moves
    the fewest caches instead: more slots stay in VRAM, but fewer layers sit
    on the fastest GPU.
+   The caches in RAM are pinned, beside the experts and layers already
+   there: if all of it exceeds the free RAM past `--ram-reserve`, the load
+   stops with an error that says how much is needed (the plan's
+   `pinned RAM` note shows it) instead of running into the OOM killer. Each
+   slot keeps its own cache at the full context, so a large `-c` with
+   several slots is where this happens: lower `-c` or `--parallel`.
 5. If not even with the whole cache in RAM the weights fit, the cache goes
    back to VRAM and the leftover layers stay in RAM. **During generation**
    (passes of up to 64 tokens), those layers' matmuls run **on the CPU**,
