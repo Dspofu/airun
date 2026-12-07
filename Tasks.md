@@ -19,6 +19,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | A 16/32-bit output head always loads as Q8_0 (before: only when the weights did not fit); `AIRUN_NO_HEAD_Q8=1` keeps it as stored
+  - Qwen4-35B-A3B ModelOpt NVFP4 (BF16 head on the 5060 Ti, -c 248144): 93 -> 101 tok/s, 104 -> 111 at `--draft 6`; wikitext-2 PPL 7.4258 -> 7.4267.
+
 [X] - commit `c66b59b` | `Dspofu` - `Claude` | ModelOpt NVFP4 exports load: FP8 E4M3 (ggml type 43) re-encoded as Q8_0 with its `.scale` folded in, PLE rows scaled, and per-expert `.scale` stacks applied (gate in the expert kernels, up/down on the routing weights)
   - Qwen4-35B-A3B-NVFP4 "Qwen4 Nvfp4 Export" was refused at load; now 85-87 tok/s greedy (112 with `--draft 4`), coherent text; selftest and cargo test pass.
 

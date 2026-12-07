@@ -497,8 +497,9 @@ Every one of these has already produced a wrong conclusion here.
   on a 12 GB card with whole layers in RAM, which was slower. Past that, the
   CPU's share reads at about what pinned RAM gives, so a model that needs
   most of its weights in RAM is bound by RAM bandwidth, not by a kernel.
-- The output head goes in as Q8_0 when the weights do not fit
-  (`AIRUN_NO_HEAD_Q8=1`); hyper-connection matrices are converted to Q8_0 at
+- A 16/32-bit output head goes in as Q8_0 (`AIRUN_NO_HEAD_Q8=1` keeps it):
+  it is read whole every token and per MTP draft, and its perplexity cost
+  was 0.01%; hyper-connection matrices are converted to Q8_0 at
   load (`AIRUN_HC_Q8=0`). The vision encoder is uploaded per image when it
   does not fit beside the model (`AIRUN_VISION_RESIDENT=1`).
 - **Disk offload** (automatic when the RAM is short; `--no-disk-offload` turns

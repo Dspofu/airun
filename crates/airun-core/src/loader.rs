@@ -377,37 +377,17 @@ pub fn load(
             }
         }
     }
-    // A 16/32-bit output head on weights that do not fit the GPUs goes in as
-    // Q8_0: every byte it saves keeps a layer's share off the CPU (27B Q4_K_M
-    // with a BF16 head, one RTX 5060 Ti 16 GB: 1.1 GiB more of layers in
-    // VRAM). Same test as auto_ctx's: the plan at the default context with
-    // every weight in VRAM.
-    if opts.alloc != AllocMode::Gpu && !config.tied_embeddings {
+    // A 16/32-bit output head goes in as Q8_0: it is read whole every token
+    // and again per MTP draft, so half its bytes is decode time, and the VRAM
+    // it frees goes to layers or experts (27B Q4_K_M with a BF16 head, one
+    // RTX 5060 Ti 16 GB: 1.1 GiB more of layers in VRAM). Qwen4-35B-A3B
+    // ModelOpt NVFP4 (970 MiB BF16 head on the 5060 Ti of a 5070 Ti + 5060 Ti,
+    // -c 248144): 93 -> 101 tok/s, 104 -> 111 at --draft 6; wikitext-2
+    // perplexity 7.4258 -> 7.4267. AIRUN_NO_HEAD_Q8=1 keeps it as stored.
+    if !config.tied_embeddings {
         if let Some((stored, q8)) = crate::model::head_q8_bytes(&gguf) {
-            let mut probe = sizes.clone();
-            if load_mtp {
-                probe.output += head_bytes + config.kv_bytes_per_layer(opts.ctx);
-            }
-            let req = PlacementRequest {
-                ctx: opts.ctx,
-                batch: opts.batch,
-                split: opts.split.clone(),
-                gpu_layers: opts.gpu_layers,
-                reserve_bytes: opts.reserve_bytes,
-                allow_ctx_shrink: false,
-                alloc: AllocMode::Gpu,
-                main_gpu: opts.main_gpu,
-                device_order: Vec::new(),
-                kv_ram_min: 0,
-            };
-            if plan(&config, &probe, &devices, &req).is_err() {
-                crate::model::set_head_q8();
-                sizes.output = sizes.output - stored + q8;
-                eprintln!("note: the weights do not fit the GPUs, so the {} output head goes in as Q8_0 ({} instead \
-                           of {}), leaving that VRAM to layers that would run on the CPU; AIRUN_NO_HEAD_Q8=1 keeps \
-                           it as stored", gguf.tensor("output.weight").map_or(String::new(), |t| t.ty.to_string()),
-                           airun_cuda::human_bytes(q8), airun_cuda::human_bytes(stored));
-            }
+            crate::model::set_head_q8();
+            sizes.output = sizes.output - stored + q8;
         }
     }
     let auto;

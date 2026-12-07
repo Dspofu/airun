@@ -2203,8 +2203,8 @@ fn load_disk(gguf: &Arc<GgufFile>, name: &str, device: i32, config: &Config, sta
     Ok(t)
 }
 
-/// Set by the loader when the weights do not fit the GPUs and the output head
-/// is stored at 16 or 32 bits: the head is then uploaded as Q8_0.
+/// Set by the loader when the output head is stored at 16 or 32 bits (and
+/// not tied): the head is then uploaded as Q8_0.
 static HEAD_Q8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The output head's bytes once requantized to Q8_0 by [`set_head_q8`], or
@@ -2230,10 +2230,8 @@ pub fn set_head_q8() {
 
 /// `output.weight` requantized to Q8_0 on the CPU threads, then uploaded.
 ///
-/// A 16-bit head is read whole every token (and again per MTP draft). When
-/// the weights do not fit the GPUs, its extra gigabyte is a gigabyte of
-/// layers multiplied on the CPU instead: Qwen3.8-27B Q4_K_M with a BF16 head
-/// (2.37 GiB) on one 16 GB card.
+/// A 16-bit head is read whole every token (and again per MTP draft), so
+/// Q8_0 halves that read; see the loader for the measurements.
 fn load_head_q8(gguf: &Arc<GgufFile>, device: i32, stream: &Stream, config: &Config) -> Result<GpuTensor> {
     let info = tensor_info(gguf, "output.weight", &config.arch_name)?;
     requantize(gguf, info, airun_gguf::GgmlType::Q8_0, 1.0, device, stream).map_err(|_| CoreError::Other(
