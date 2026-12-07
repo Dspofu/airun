@@ -19,7 +19,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `/v1/chat/completions` with `stream: true` sent `tool_calls` in one chunk at the end; XML-form calls now stream as OpenAI does (id and name first, then `function.arguments` in pieces)
+[X] - commit `44e7fb2` | `Dspofu` - `Claude` | `/v1/chat/completions` with `stream: true` sent `tool_calls` in one chunk at the end; XML-form calls now stream as OpenAI does (id and name first, then `function.arguments` in pieces)
   - Arguments match the non-stream parse (unit tests feed replies byte by byte: long strings, numbers, objects, null/"nada", trailing newlines, several calls, JSON form between XML, cuts by length); live: 131-146 tool chunks for a ~550-character argument. Non-stream, Responses and Messages unchanged.
 
 [X] - commit `bc6097e` | `Dspofu` - `Claude` | Qwen4-35B-A3B `serve --parallel 4 -c 248144`, one ~130k-token conversation beside two short ones: batched steps take the top-64 logits per row, the QSA cell selection runs on a whole block of warps, and a plan that pins more RAM than is free fails with an error instead of the OOM killer
