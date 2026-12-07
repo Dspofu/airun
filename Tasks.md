@@ -19,7 +19,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | Disk offload turns on by itself when the RAM is short (`--no-disk-offload` turns it off): Qwen4 Flash-Next IQ3_S on 2 GPUs + 32 GB RAM failed to load pinning 26.9 GiB of experts with 16 GiB free
+[X] - commit `76bf586` | `Dspofu` - `Claude` | Disk offload turns on by itself when the RAM is short (`--no-disk-offload` turns it off): Qwen4 Flash-Next IQ3_S on 2 GPUs + 32 GB RAM failed to load pinning 26.9 GiB of experts with 16 GiB free
   - The MoE test also counts the ~2/5-of-RAM pin cap; pin errors point to `--ram-reserve`. Same model now loads in 23 s, ~11-16 tok/s warm decode.
 
 [X] - commit `9792c29` | `Dspofu` - `Claude` | Qwen4-35B-A3B `serve --draft 6 --parallel 4 -c 248144` with experts in RAM: prompts layer by layer with each layer's host-side experts copied to VRAM once per span; CPU experts take verifies of several tokens; verify graphs in pieces; the draft tuner tries shorter lengths and holds slow steps; int8 MoE kernels up to 15 tokens; narrow/few-column matvecs of 2..8 tokens and the MoE router get their own kernels; the output GPU's speculative commit queued after the drafts
@@ -144,7 +144,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Warn
 
-- commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S with experts streamed from disk decodes at ~3-12 tok/s, bound by the drive: ~35 experts (~70 MB) missing from VRAM per token, read at 400-800 MB/s
+- commit `76bf586` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S with experts streamed from disk decodes at ~3-12 tok/s, bound by the drive: ~35 experts (~70 MB) missing from VRAM per token, read at 400-800 MB/s
   - Predicting the next layers' experts and reading them ahead was slower (AGENTS.md §12). More RAM, a faster NVMe or a smaller quant is what helps.
 
 - commit `-` | `Dspofu` - `Claude` | 27B chat replies on two 5060 Ti decode at 59-65 tok/s (`--draft 4`/`6`, 400-600 tokens), at the edge of 65; the layer split keeps each GPU idle while the other runs
