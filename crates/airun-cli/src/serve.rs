@@ -2650,9 +2650,14 @@ impl Drop for Active {
 /// Runs a chat job, handing `emit` each reasoning or content delta with the
 /// probabilities of the tokens behind it; returning false stops generation.
 /// Text from a tool call on is held back: it comes out parsed, at the end.
-fn stream_chat(state: &AppState, job: &ChatJob, mut emit: impl FnMut(Delta, Vec<TokenProbs>) -> bool)
+fn stream_chat(state: &AppState, job: &ChatJob, emit: impl FnMut(Delta, Vec<TokenProbs>) -> bool)
     -> Result<(GenEnd, String)> {
-    let mut splitter = job.splitter();
+    stream_chat_with(state, job, &mut job.splitter(), emit)
+}
+
+/// [`stream_chat`] through `splitter`, which the caller keeps for the end.
+fn stream_chat_with(state: &AppState, job: &ChatJob, splitter: &mut DeltaSplitter,
+    mut emit: impl FnMut(Delta, Vec<TokenProbs>) -> bool) -> Result<(GenEnd, String)> {
     let mut pending: Vec<TokenProbs> = Vec::new();
     let r = run_generation(state, &job.spec, |text, hold, _, probs| {
         pending.extend_from_slice(probs);
@@ -2767,19 +2772,35 @@ async fn chat_completions(State(state): State<Arc<AppState>>, headers: HeaderMap
             envelope(json!([c]))
         };
         sse(&tx, &delta(json!({ "role": "assistant", "content": null }), &[]));
-        let r = stream_chat(&st, &job, |d, probs| match d {
+        // XML-form tool calls go out as they are written, as OpenAI streams
+        // them: a first chunk with the id and name, then the arguments' JSON
+        // in pieces.
+        let tool_delta = |index: usize, name: Option<String>, args: String| match name {
+            Some(n) => json!({ "tool_calls": [{ "index": index, "id": completion_id(""), "type": "function",
+                "function": { "name": n, "arguments": args } }] }),
+            None => json!({ "tool_calls": [{ "index": index, "function": { "arguments": args } }] }),
+        };
+        let mut splitter = job.splitter().stream_tools();
+        let r = stream_chat_with(&st, &job, &mut splitter, |d, probs| match d {
             Delta::Reasoning(s) => sse(&tx, &delta(json!({ "reasoning_content": s }), &probs)),
             Delta::Content(s) => sse(&tx, &delta(json!({ "content": s }), &probs)),
+            Delta::ToolCall { index, name, args } => sse(&tx, &delta(tool_delta(index, name, args), &probs)),
         });
         match r {
             Ok((end, text)) => {
-                let reply = job.reply(&text);
-                if !reply.tool_calls.is_empty() {
-                    let calls: Vec<Value> = reply.tool_calls.iter().enumerate()
-                        .map(|(i, c)| c.to_json(i, &completion_id(""))).collect();
+                // Close what was streamed (also when cut short), then the
+                // calls that were not, whole.
+                let (rest, whole) = splitter.finish_tools(&text);
+                for d in rest {
+                    if let Delta::ToolCall { index, name, args } = d {
+                        sse(&tx, &delta(tool_delta(index, name, args), &[]));
+                    }
+                }
+                if !whole.is_empty() {
+                    let calls: Vec<Value> = whole.iter().map(|(i, c)| c.to_json(*i, &completion_id(""))).collect();
                     sse(&tx, &delta(json!({ "tool_calls": calls }), &[]));
                 }
-                let finish = finish_reason(end.stop_type, !reply.tool_calls.is_empty());
+                let finish = finish_reason(end.stop_type, splitter.streamed_tools() || !whole.is_empty());
                 let mut last = envelope(json!([{ "finish_reason": finish, "index": 0, "delta": {} }]));
                 if include_usage {
                     sse(&tx, &last);
@@ -3055,6 +3076,7 @@ async fn responses(State(state): State<Arc<AppState>>, headers: HeaderMap, body:
                 send("response.output_text.delta",
                     json!({ "item_id": msg_id, "output_index": i, "content_index": 0, "delta": s }))
             }
+            Delta::ToolCall { .. } => true, // only with DeltaSplitter::stream_tools
         });
         let (end, text) = match r {
             Ok(x) => x,
@@ -3310,6 +3332,7 @@ async fn anthropic_messages(State(state): State<Arc<AppState>>, headers: HeaderM
                 let i = block(false, &mut open);
                 send("content_block_delta", json!({ "index": i, "delta": { "type": "text_delta", "text": s } }))
             }
+            Delta::ToolCall { .. } => true, // only with DeltaSplitter::stream_tools
         });
         let (end, text) = match r {
             Ok(x) => x,

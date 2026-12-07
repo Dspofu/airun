@@ -851,7 +851,13 @@ built for it work unchanged:
 - **Template:** the GGUF's own Jinja template (`chat.rs`, minijinja with
   Python string methods), like `--jinja`. The response is split into
   `reasoning_content`, `content` and `tool_calls` (Qwen3.5+ XML or JSON).
-  Responses and Messages are converted to the chat form and back.
+  Responses and Messages are converted to the chat form and back. A
+  streamed `/v1/chat/completions` sends XML calls as they are written
+  (`DeltaSplitter::stream_tools`): id and name, then the arguments' JSON in
+  pieces that only grow (a value that may still parse as JSON is held whole,
+  as `parse_tool_call` reads it), closed at the end even when cut short;
+  JSON-form calls come whole at the end. The other streams still send calls
+  whole at the end.
 - **Sampling:** llama.cpp's full chain (penalties → DRY → top-n-sigma →
   top-k → typical → top-p → min-p → XTC → temperature; mirostat 1/2).
   `ignore_eos` is a -inf `logit_bias`. Probabilities come from the raw
