@@ -19,6 +19,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | ModelOpt NVFP4 exports load: FP8 E4M3 (ggml type 43) re-encoded as Q8_0 with its `.scale` folded in, PLE rows scaled, and per-expert `.scale` stacks applied (gate in the expert kernels, up/down on the routing weights)
+  - Qwen4-35B-A3B-NVFP4 "Qwen4 Nvfp4 Export" was refused at load; now 85-87 tok/s greedy (112 with `--draft 4`), coherent text; selftest and cargo test pass.
+
 [X] - commit `76bf586` | `Dspofu` - `Claude` | Disk offload turns on by itself when the RAM is short (`--no-disk-offload` turns it off): Qwen4 Flash-Next IQ3_S on 2 GPUs + 32 GB RAM failed to load pinning 26.9 GiB of experts with 16 GiB free
   - The MoE test also counts the ~2/5-of-RAM pin cap; pin errors point to `--ram-reserve`. Same model now loads in 23 s, ~11-16 tok/s warm decode.
 

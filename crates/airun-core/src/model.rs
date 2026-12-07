@@ -37,10 +37,26 @@ pub struct GpuTensor {
     /// multiplied by it; without it the dequant is thousands of times too
     /// large and the hidden states overflow to NaN. 1.0 for every other type.
     pub global_scale: f32,
+    /// An expert stack's scale per expert (vllm/ModelOpt exports write a
+    /// `<base>.scale` of n_experts values instead of one); None otherwise.
+    /// run_moe applies the gate's in the expert kernels and folds up's and
+    /// down's into the routing weights.
+    pub expert_scale: Option<ExpertScale>,
     /// Set when the weights stay in RAM (`--alloc auto|memory` with a model the
     /// GPUs cannot hold): `data` is empty and the kernels read the copy the
     /// runtime stages into VRAM right before the layer runs.
     pub ram: Option<RamWeights>,
+}
+
+/// One f32 per expert, on the tensor's GPU and on the host.
+pub struct ExpertScale {
+    /// Indexed by expert id.
+    pub dev: DeviceBuffer<f32>,
+    pub host: Vec<f32>,
+    /// For the streamed experts' slot cache, whose kernels see slot numbers
+    /// instead of expert ids: the scale of the expert each slot holds,
+    /// rewritten before each launch.
+    pub by_slot: Option<DeviceBuffer<f32>>,
 }
 
 /// A tensor kept in pinned RAM, and where its staged copy lands in VRAM.
@@ -416,6 +432,16 @@ impl GpuTensor {
         }
     }
 
+    /// The per-expert scale table the kernels read (expert ids), or null.
+    pub fn escale_ptr(&self) -> *const std::ffi::c_void {
+        self.expert_scale.as_ref().map_or(std::ptr::null(), |s| s.dev.as_ptr())
+    }
+
+    /// Whether any scale (a global one or one per expert) applies to it.
+    pub fn scaled(&self) -> bool {
+        self.global_scale != 1.0 || self.expert_scale.is_some()
+    }
+
     pub fn kernel_type(&self) -> airun_cuda::ops::KernelType {
         airun_cuda::ops::KernelType(self.ty.id() as i32)
     }
@@ -532,6 +558,9 @@ pub struct PleTable {
     info: TensorInfo,
     row_bytes: usize,
     head_dim: usize,
+    /// The table's `<base>.scale` (an FP8 export's per-tensor scale), 1
+    /// without one; gather multiplies the rows by it.
+    scale: f32,
     /// Reads the rows in parallel: most are random SSD reads (gather_pool).
     pool: crate::gather_pool::GatherPool,
     /// A decode step's few rows, read with positional reads on handles of
@@ -740,6 +769,15 @@ impl PleTable {
 
     /// Decodes `rows` into `out`, `head_dim` floats each, in order.
     pub fn gather(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
+        self.gather_raw(rows, out)?;
+        if self.scale != 1.0 {
+            out[..rows.len() * self.head_dim].iter_mut().for_each(|v| *v *= self.scale);
+        }
+        Ok(())
+    }
+
+    /// The rows as stored, before the table's scale.
+    fn gather_raw(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
         struct Busy<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for Busy<'_> {
             fn drop(&mut self) {
@@ -981,7 +1019,8 @@ impl Model {
                 let reader = (!std::env::var("AIRUN_PLE_MAP").is_ok_and(|v| v.trim() == "1"))
                     .then(|| crate::expert_reader::ExpertReader::new(&gguf.shard_paths(), 16).ok()).flatten();
                 advise_random(gguf.tensor_bytes(&info)?);
-                Some(PleTable { file: Arc::clone(gguf), info, row_bytes, head_dim: p.head_dim,
+                let scale = global_scale_of(gguf, "per_layer_token_embd.weight");
+                Some(PleTable { file: Arc::clone(gguf), info, row_bytes, head_dim: p.head_dim, scale,
                     pool: crate::gather_pool::GatherPool::new(PLE_READERS), reader,
                     gathering: Default::default(), ram: Default::default() })
             }
@@ -1007,6 +1046,7 @@ impl Model {
                     n_experts: 1,
                     device: out_dev,
                     global_scale: token_embd.global_scale,
+                    expert_scale: None,
                     ram: None,
                 }
             } else {
@@ -1348,6 +1388,7 @@ fn load_hc_matrix(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, c
         n_experts: 1,
         device: dev,
         global_scale: 1.0,
+        expert_scale: None,
         ram: None,
     })
 }
@@ -1580,6 +1621,7 @@ fn describe_packed(gguf: &Arc<GgufFile>, name: &str, device: i32, config: &Confi
         n_experts: 1,
         device,
         global_scale: global_scale_of(gguf, name),
+        expert_scale: None,
         ram: None,
     })
 }
@@ -1802,6 +1844,41 @@ fn global_scale_of(gguf: &GgufFile, name: &str) -> f32 {
     airun_gguf::dequant::dequantize(info.ty, bytes, 1, &mut v).map(|_| v[0]).unwrap_or(1.0)
 }
 
+/// An expert stack's `<base>.scale` when it holds one value per expert (a
+/// vllm/ModelOpt export), or None.
+fn expert_scales_of(gguf: &GgufFile, name: &str, n_experts: usize) -> Result<Option<Vec<f32>>> {
+    let Some(base) = name.strip_suffix(".weight") else { return Ok(None) };
+    let Some(info) = gguf.tensor(&format!("{base}.scale")) else { return Ok(None) };
+    if info.n_elements() as usize != n_experts {
+        return Ok(None);
+    }
+    let mut v = vec![0f32; n_experts];
+    airun_gguf::dequant::dequantize(info.ty, gguf.tensor_bytes(info)?, n_experts, &mut v).map_err(|_| {
+        CoreError::Other(format!("cannot read {base}.scale ({}); check the model file with airun inspect", info.ty))
+    })?;
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(CoreError::Other(format!(
+            "{base}.scale holds a value that is not a finite number; the model file is damaged, download it again")));
+    }
+    Ok(Some(v))
+}
+
+/// An FP8 E4M3 matrix (vllm/ModelOpt exports, with a per-tensor
+/// `<base>.scale`): no kernel reads FP8, so it is decoded, multiplied by its
+/// scale and re-encoded as Q8_0 on the CPU threads, then uploaded. Q8_0 keeps
+/// FP8's byte per weight (8.5 bits) and every fast path, and folding the
+/// scale in leaves global_scale at 1, so the fused kernels stay on.
+fn load_fp8(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, device: i32, stream: &Stream)
+    -> Result<GpuTensor> {
+    if info.dims.len() > 2 {
+        return Err(CoreError::Other(format!(
+            "{} is an FP8 expert stack, which airun does not load yet; use another quantization of the same \
+             model (an NVFP4 or Q4_K_M GGUF, for example)", info.name)));
+    }
+    let scale = global_scale_of(gguf, &info.name);
+    requantize(gguf, info, airun_gguf::GgmlType::Q8_0, scale, device, stream)
+}
+
 /// Every MoE kernel reads a layer's gate and up experts with one weight type
 /// (the gate's). A file that mixes them -- Qwen3.6-35B-A3B-NVFP4-MTP-HQ has
 /// NVFP4 gates and Q4_K ups in layers 32-39 -- decoded the ups as NVFP4 and
@@ -1839,6 +1916,9 @@ fn load_cached(
 ) -> Result<GpuTensor> {
     let info = tensor_info(gguf, name, &config.arch_name)?;
 
+    if info.ty == airun_gguf::GgmlType::F8_E4M3 {
+        return load_fp8(gguf, info, device, stream);
+    }
     if !airun_cuda::ops::KernelType(info.ty.id() as i32).is_supported() {
         return Err(CoreError::UnsupportedTensorType {
             name: name.to_string(),
@@ -1864,21 +1944,12 @@ fn load_cached(
     };
     let expert_stride = if n_experts > 1 { rows * row_bytes } else { 0 };
     // vllm/ModelOpt MoE exports give each expert its own scale (F32[n_experts],
-    // ~1e-5); global_scale_of only reads a single one, and ignoring them made
-    // the experts' outputs ~1e5 too large (the model wrote "!!!!").
-    let per_expert_scale = n_experts > 1 && name.strip_suffix(".weight")
-        .and_then(|b| gguf.tensor(&format!("{b}.scale")))
-        .is_some_and(|s| s.n_elements() as usize == n_experts);
-    if per_expert_scale {
-        return Err(CoreError::Other(format!(
-            "{name} is an NVFP4 expert stack with one scale per expert (a `.scale` sidecar of {n_experts} values, \
-             as vllm/ModelOpt exports write), which the MoE kernels do not apply yet, so the model would only \
-             write garbage; use another quantization of the same model (a Q4_K_M or Q5_K_M GGUF, for \
-             example)")));
-    }
+    // ~1e-4); ignoring them made the experts' outputs ~1e4 too large (the
+    // model wrote "!!!!").
+    let per_expert = if n_experts > 1 { expert_scales_of(gguf, name, n_experts)? } else { None };
 
     if slots.is_none() && dense_q6k(info, n_experts) {
-        return requantize(gguf, info, airun_gguf::GgmlType::Q6_K, device, stream);
+        return requantize(gguf, info, airun_gguf::GgmlType::Q6_K, 1.0, device, stream);
     }
 
     let mapped_mode = experts_mapped();
@@ -1940,6 +2011,17 @@ fn load_cached(
     // Expert stacks too: run_moe applies gate's and up's in the expert
     // kernels and folds down's into the routing weights.
     let global_scale = global_scale_of(gguf, name);
+    let expert_scale = match per_expert {
+        Some(host) => Some(ExpertScale {
+            dev: DeviceBuffer::from_slice(device, &host, stream)?,
+            host,
+            by_slot: match host_experts.as_ref() {
+                Some(_) => Some(DeviceBuffer::<f32>::new(device, (data.len() / expert_stride).max(1))?),
+                None => None,
+            },
+        }),
+        None => None,
+    };
 
     Ok(GpuTensor {
         data,
@@ -1953,6 +2035,7 @@ fn load_cached(
         n_experts,
         device,
         global_scale,
+        expert_scale,
         ram: None,
     })
 }
@@ -1961,6 +2044,9 @@ fn load_cached(
 /// [`RamWeights`]).
 fn load_ram(gguf: &Arc<GgufFile>, name: &str, device: i32, config: &Config, staged: u64) -> Result<GpuTensor> {
     let info = tensor_info(gguf, name, &config.arch_name)?;
+    if info.ty == airun_gguf::GgmlType::F8_E4M3 {
+        return Err(fp8_off_gpu(name));
+    }
     if !airun_cuda::ops::KernelType(info.ty.id() as i32).is_supported() {
         return Err(CoreError::UnsupportedTensorType { name: name.to_string(), ty: info.ty.to_string() });
     }
@@ -2092,8 +2178,20 @@ fn load_ffn_split(gguf: &Arc<GgufFile>, l: usize, device: i32, stream: &Stream, 
 /// A matrix left in the model file (`--disk-offload`): nothing is read now;
 /// the CPU kernels read the mapping, and a pass on the GPU stages it to
 /// `staged` (see [`HostBytes::File`]).
+/// FP8 matrices are re-encoded into VRAM at load (load_fp8); a layer that
+/// stays in RAM or on disk is copied as stored, which no kernel reads.
+fn fp8_off_gpu(name: &str) -> CoreError {
+    CoreError::Other(format!(
+        "{name} is FP8, which airun only loads into VRAM (as Q8_0), but its layer was planned for RAM or disk; \
+         lower --ctx-size or --parallel so every layer's attention fits the GPUs, or use another quantization \
+         of the same model (an NVFP4 or Q4_K_M GGUF, for example)"))
+}
+
 fn load_disk(gguf: &Arc<GgufFile>, name: &str, device: i32, config: &Config, staged: u64) -> Result<GpuTensor> {
     let info = tensor_info(gguf, name, &config.arch_name)?;
+    if info.ty == airun_gguf::GgmlType::F8_E4M3 {
+        return Err(fp8_off_gpu(name));
+    }
     if !airun_cuda::ops::KernelType(info.ty.id() as i32).is_supported() {
         return Err(CoreError::UnsupportedTensorType { name: name.to_string(), ty: info.ty.to_string() });
     }
@@ -2138,13 +2236,14 @@ pub fn set_head_q8() {
 /// (2.37 GiB) on one 16 GB card.
 fn load_head_q8(gguf: &Arc<GgufFile>, device: i32, stream: &Stream, config: &Config) -> Result<GpuTensor> {
     let info = tensor_info(gguf, "output.weight", &config.arch_name)?;
-    requantize(gguf, info, airun_gguf::GgmlType::Q8_0, device, stream).map_err(|_| CoreError::Other(
+    requantize(gguf, info, airun_gguf::GgmlType::Q8_0, 1.0, device, stream).map_err(|_| CoreError::Other(
         "could not requantize output.weight to Q8_0; run with AIRUN_NO_HEAD_Q8=1 to keep it as stored".into()))
 }
 
-/// A matrix decoded and re-encoded as `ty` on the CPU threads, then uploaded.
-fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_gguf::GgmlType, device: i32,
-              stream: &Stream) -> Result<GpuTensor> {
+/// A matrix decoded, multiplied by `scale` and re-encoded as `ty` on the CPU
+/// threads, then uploaded.
+fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_gguf::GgmlType, scale: f32,
+              device: i32, stream: &Stream) -> Result<GpuTensor> {
     let (k, rows) = (info.row_size() as usize, info.n_rows() as usize);
     let layout = ty.layout().ok_or_else(|| CoreError::Other(format!("{ty} has no block layout")))?;
     let row_bytes = k / layout.elements as usize * layout.bytes as usize;
@@ -2163,7 +2262,13 @@ fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_ggu
                 for (j, o) in out.chunks_exact_mut(row_bytes).enumerate() {
                     let r = i * per + j;
                     if airun_gguf::dequantize(info.ty, &src[r * src_row..(r + 1) * src_row], k, &mut row).is_err()
-                        || { buf.clear(); airun_gguf::quantize(ty, &row, k, &mut buf).is_err() }
+                        || {
+                            if scale != 1.0 {
+                                row.iter_mut().for_each(|v| *v *= scale);
+                            }
+                            buf.clear();
+                            airun_gguf::quantize(ty, &row, k, &mut buf).is_err()
+                        }
                     {
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
@@ -2189,6 +2294,7 @@ fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_ggu
         n_experts: 1,
         device,
         global_scale: 1.0,
+        expert_scale: None,
         ram: None,
     })
 }

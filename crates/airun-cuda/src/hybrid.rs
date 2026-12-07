@@ -143,6 +143,7 @@ unsafe extern "C" {
         q8: *mut c_void,
         sg: f32,
         su: f32,
+        gse: *const c_void,
         stream: ffi::Stream,
     ) -> Status;
 
@@ -167,7 +168,9 @@ unsafe extern "C" {
         ids: *const c_void, h: *mut c_void, k: i32, ff: i32, n_tokens: i32, top_k: i32, row_bytes: u64,
         expert_stride: u64, gate_tab: *const c_void, up_tab: *const c_void, sidx: *const c_void,
         gate_stage: *const c_void, up_stage: *const c_void, only: i32, q8: *mut c_void, sg: f32, su: f32,
-        stream: ffi::Stream) -> Status;
+        gse: *const c_void, stream: ffi::Stream) -> Status;
+    fn airun_moe_expert_scale(weights: *mut c_void, ids: *const c_void, a: *const c_void, b: *const c_void,
+        n: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_down_tab(type_id: i32, down_w: *const c_void, h: *const c_void, ids: *const c_void,
         weights: *const c_void, y: *mut c_void, ff: i32, n_embd: i32, n_tokens: i32, top_k: i32, row_bytes: u64,
         expert_stride: u64, down_tab: *const c_void, sidx: *const c_void, down_stage: *const c_void,
@@ -197,7 +200,7 @@ unsafe extern "C" {
         weights: *const c_void, h: *mut c_void, ypair: *mut c_void, y: *mut c_void, k: i32, ff: i32,
         n_tokens: i32, top_k: i32, n_experts: i32, gate_row_bytes: u64, down_row_bytes: u64,
         gate_res: *const c_void, down_res: *const c_void, xh: *mut c_void, side: ffi::Stream, ev_fork: *mut c_void,
-        ev_join: *mut c_void, sg: f32, su: f32, phase: i32, stream: ffi::Stream) -> Status;
+        ev_join: *mut c_void, sg: f32, su: f32, gse: *const c_void, phase: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_mmq_supported(gate_type: i32, down_type: i32, gate_w: *const c_void, up_w: *const c_void,
         down_w: *const c_void, gate_stride: u64, down_stride: u64, gate_row_bytes: u64, down_row_bytes: u64,
         k: i32, ff: i32) -> i32;
@@ -694,6 +697,7 @@ pub fn moe_gate_up(
     expert_stride: usize,
     q8: *mut c_void,
     scales: (f32, f32),
+    gate_e: *const c_void,
     stream: &Stream,
 ) -> Result<()> {
     if k % 32 != 0 {
@@ -721,11 +725,12 @@ pub fn moe_gate_up(
             q8,
             scales.0,
             scales.1,
+            gate_e,
             stream.raw(),
         ))
     }
     #[cfg(not(airun_cuda))]
-    needs_cuda!(gate_w, up_w, x, ids, h, ff, n_tokens, top_k, row_bytes, expert_stride, q8, scales, stream)
+    needs_cuda!(gate_w, up_w, x, ids, h, ff, n_tokens, top_k, row_bytes, expert_stride, q8, scales, gate_e, stream)
 }
 
 /// `y += sum_k weight_k * (down_e @ h_k)`, accumulating into `y`.
@@ -811,8 +816,8 @@ pub struct Staged {
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gate_up_tab(ty: KernelType, gate_tab: *const c_void, up_tab: *const c_void, x: *const c_void,
     ids: *const c_void, h: *mut c_void, k: usize, ff: usize, n_tokens: usize, top_k: usize, row_bytes: usize,
-    staged: Option<(Staged, *const c_void, *const c_void)>, q8: *mut c_void, scales: (f32, f32), stream: &Stream)
-    -> Result<()> {
+    staged: Option<(Staged, *const c_void, *const c_void)>, q8: *mut c_void, scales: (f32, f32),
+    gate_e: *const c_void, stream: &Stream) -> Result<()> {
     let (sidx, stride, gs, us, only) = staged.map_or((std::ptr::null(), 0, std::ptr::null(), std::ptr::null(), 0),
         |(s, g, u)| (s.sidx, s.stride, g, u, s.only));
     if k % 32 != 0 {
@@ -823,10 +828,11 @@ pub fn moe_gate_up_tab(ty: KernelType, gate_tab: *const c_void, up_tab: *const c
     unsafe {
         ffi::check(airun_moe_gate_up_tab(ty.0, std::ptr::null(), std::ptr::null(), x, ids, h, k as i32, ff as i32,
             n_tokens as i32, top_k as i32, row_bytes as u64, stride as u64, gate_tab, up_tab, sidx, gs, us, only,
-            q8, scales.0, scales.1, stream.raw()))
+            q8, scales.0, scales.1, gate_e, stream.raw()))
     }
     #[cfg(not(airun_cuda))]
-    needs_cuda!(ty, gate_tab, up_tab, x, ids, h, k, ff, n_tokens, top_k, row_bytes, sidx, stride, gs, us, only, q8, scales, stream)
+    needs_cuda!(ty, gate_tab, up_tab, x, ids, h, k, ff, n_tokens, top_k, row_bytes, sidx, stride, gs, us, only, q8, scales,
+        gate_e, stream)
 }
 
 /// [`moe_down`] through an address table, as [`moe_gate_up_tab`].
@@ -905,6 +911,20 @@ pub fn moe_sort(ids: *const c_void, n: usize, n_experts: usize, scratch: *mut c_
     needs_cuda!(ids, n, n_experts, scratch, offsets, perm, stream)
 }
 
+/// `weights[i] *= a[ids[i]] * b[ids[i]]` over the `n` routed pairs, either
+/// table null for ones: per-expert scales that are linear in an expert's
+/// output (up's and down's) applied once, on its routing weight.
+pub fn moe_expert_scale(weights: *mut c_void, ids: *const c_void, a: *const c_void, b: *const c_void, n: usize,
+    stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: weights and ids hold n entries; ids index the n_experts-long tables.
+    unsafe {
+        ffi::check(airun_moe_expert_scale(weights, ids, a, b, n as i32, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(weights, ids, a, b, n, stream)
+}
+
 /// One expert tensor of a grouped MoE: a per-expert address table, or a
 /// base with a stride; its kernel type and row size.
 #[derive(Clone, Copy)]
@@ -921,6 +941,10 @@ pub struct ExpertWeights {
     /// gate's and up's before the SwiGLU; the caller folds down's into the
     /// routing weights.
     pub scale: f32,
+    /// f32 per expert, or null: the stack's own scale for each expert (a
+    /// ModelOpt export). The kernels read the gate's; the caller folds up's
+    /// and down's into the routing weights ([`moe_expert_scale`]).
+    pub escale: *const c_void,
 }
 
 /// The whole routed feed-forward of a batch, expert-major (see
@@ -964,7 +988,8 @@ pub fn moe_grouped_phase(gate: ExpertWeights, up: ExpertWeights, down: ExpertWei
             down.row_bytes as u64, gate.resident, down.resident, xh,
             side.map_or(std::ptr::null_mut(), |(s, _, _)| s.raw()),
             side.map_or(std::ptr::null_mut(), |(_, f, _)| f.raw()),
-            side.map_or(std::ptr::null_mut(), |(_, _, j)| j.raw()), gate.scale, up.scale, phase, stream.raw()))
+            side.map_or(std::ptr::null_mut(), |(_, _, j)| j.raw()), gate.scale, up.scale, gate.escale, phase,
+            stream.raw()))
     }
     #[cfg(not(airun_cuda))]
     needs_cuda!(gate.ty, x, perm, offsets, weights, h, ypair, y, k, ff, n_tokens, top_k, n_experts, phase, stream)

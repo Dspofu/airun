@@ -357,7 +357,7 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 
 | | |
 |---|---|
-| **Quantizations read** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4 |
+| **Quantizations read** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, F8_E4M3 (loaded as Q8_0) |
 | **Quantizations written** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, NVFP4 |
 | **KV cache** | f16, q8_0, q4_0 (`--kv-type`; q4_0 fits ~3.6x more context) |
 | **Input** | GGUF; HuggingFace safetensors via `airun convert` |

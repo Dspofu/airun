@@ -137,6 +137,9 @@ ggml_types! {
     NVFP4   = 40, "NVFP4",   64,  36,  Full;
     Q1_0    = 41, "Q1_0",    128, 18,  Layout;
     Q2_0    = 42, "Q2_0",    64,  18,  Dequant;
+    // ModelOpt/vllm FP8 exports: E4M3 with a per-tensor `<base>.scale`; the
+    // loader requantizes it to Q8_0 (model.rs, load_fp8).
+    F8_E4M3 = 43, "F8_E4M3", 1,   1,   Dequant;
 }
 
 impl GgmlType {

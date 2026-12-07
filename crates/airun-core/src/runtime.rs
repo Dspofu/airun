@@ -445,7 +445,7 @@ fn cpu_expert_layer(layer: &crate::model::LayerWeights, top_k: usize) -> Option<
     let r = |t: &GpuTensor| {
         let m = t.mapped.as_ref()?;
         let (host, dev, len) = m.host_region();
-        (crate::cpu::moe_expert_type(t.ty) && t.global_scale == 1.0)
+        (crate::cpu::moe_expert_type(t.ty) && !t.scaled())
             .then_some(crate::moe_cpu::TensorRef { ty: t.ty, host, dev, len, stride: t.expert_stride })
     };
     let (gate, up, down) = (r(gate_exps)?, r(up_exps)?, r(down_exps)?);
@@ -5320,6 +5320,13 @@ impl Runtime {
         if down_exps.global_scale != 1.0 {
             ops::scale(m.weights.as_mut_ptr(), down_exps.global_scale, n * moe.n_experts_used, stream)?;
         }
+        // Per-expert scales (ModelOpt exports): up's and down's are linear in
+        // the expert's output too, so they ride on its routing weight; the
+        // gate's goes into the expert kernels with the ids.
+        if up_exps.expert_scale.is_some() || down_exps.expert_scale.is_some() {
+            hybrid::moe_expert_scale(m.weights.as_mut_ptr(), m.ids.as_ptr(), up_exps.escale_ptr(),
+                down_exps.escale_ptr(), n * moe.n_experts_used, stream)?;
+        }
 
         // A batch goes expert-major: each expert's weights are read once for
         // all the tokens routed to it, wherever they live.
@@ -5331,12 +5338,13 @@ impl Runtime {
             row_bytes: t.row_bytes,
             resident: t.mapped.as_ref().map_or(std::ptr::null(), |mp| mp.resident.as_ptr()),
             scale: t.global_scale,
+            escale: t.escale_ptr(),
         };
         // Experts in VRAM of a type the integer kernels take go expert-major
         // from MOE_MMQ_MIN tokens (hybrid::moe_mmq); the others from
         // GROUPED_MIN, as before.
         let (g, u, d) = (ew(gate_exps), ew(up_exps), ew(down_exps));
-        let unscaled = [gate_exps, up_exps, down_exps].iter().all(|t| t.global_scale == 1.0);
+        let unscaled = [gate_exps, up_exps, down_exps].iter().all(|t| !t.scaled());
         let mmq = n >= MOE_MMQ_MIN && m.mmq_hq.is_some() && unscaled
             && hybrid::moe_mmq_supported(&g, &u, &d, cfg.n_embd, moe.expert_ff);
         let grouped = m.grouped.is_some() && (n >= GROUPED_MIN || mmq) && m.upload.is_none();
@@ -5449,7 +5457,8 @@ impl Runtime {
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
                         st.xb.as_ptr(), m.ids.as_ptr(), m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
                         gate_exps.row_bytes, Some((pass(gate_exps), areas[0].as_ptr(), areas[1].as_ptr())),
-                        m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale), stream)?;
+                        m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale),
+                        gate_exps.escale_ptr(), stream)?;
                     hybrid::moe_down_tab(down_exps.kernel_type(), dm.table.as_ptr(), m.h.as_ptr(), m.ids.as_ptr(),
                         m.weights.as_ptr(), st.xb2.as_mut_ptr(), moe.expert_ff, cfg.n_embd, n, k, down_exps.row_bytes,
                         Some((pass(down_exps), areas[2].as_ptr())), m.q8.as_mut_ptr().cast(), stream)?;
@@ -5502,7 +5511,8 @@ impl Runtime {
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
                         st.xb.offset_ptr(t0 * cfg.n_embd), ids, m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, cnt, k,
                         gate_exps.row_bytes, Some((staged(gate_exps, only), areas[0].as_ptr(), areas[1].as_ptr())),
-                        m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale), stream)?;
+                        m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale),
+                        gate_exps.escale_ptr(), stream)?;
                     hybrid::moe_down_tab(down_exps.kernel_type(), dm.table.as_ptr(), m.h.as_ptr(), ids,
                         m.weights.offset_ptr(t0 * k), st.xb2.offset_ptr(t0 * cfg.n_embd), moe.expert_ff, cfg.n_embd,
                         cnt, k, down_exps.row_bytes, Some((staged(down_exps, only), areas[2].as_ptr())),
@@ -5581,6 +5591,7 @@ impl Runtime {
                     row_bytes: t.row_bytes,
                     resident: ones.as_ptr(),
                     scale: t.global_scale,
+                    escale: t.escale_ptr(),
                 };
                 let grouped = |phase: i32| hybrid::moe_grouped_phase(ew(gate_exps, &tabs[0]), ew(up_exps, &tabs[1]),
                     ew(down_exps, &tabs[2]), st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(),
@@ -5667,11 +5678,26 @@ impl Runtime {
                 let gate_ids = &picks[0].0;
                 host_ids.as_mut_slice()[..gate_ids.len()].copy_from_slice(gate_ids);
                 m.cached_ids.copy_from_host_at(0, &host_ids.as_slice()[..gate_ids.len()], stream)?;
+                // The kernels index the gate's per-expert scales by slot here.
+                let gate_e = match gate_exps.expert_scale.as_ref() {
+                    Some(es) => {
+                        let by_slot = es.by_slot.as_ref().ok_or_else(|| CoreError::Other(
+                            "streamed experts without a slot scale table; this is a bug".into()))?;
+                        let mut tab = vec![0f32; by_slot.len()];
+                        for (&slot, &e) in gate_ids.iter().zip(selected) {
+                            tab[slot as usize] = es.host[e as usize];
+                        }
+                        by_slot.copy_from_host_at(0, &tab, stream)?;
+                        by_slot.as_ptr()
+                    }
+                    None => std::ptr::null(),
+                };
                 hybrid::moe_gate_up(
                     gate_exps.kernel_type(), gate_exps.ptr(), up_exps.ptr(),
                     st.xb.offset_ptr(t * cfg.n_embd), m.cached_ids.as_ptr(), m.h.as_mut_ptr(),
                     cfg.n_embd, moe.expert_ff, count, moe.n_experts_used,
-                    gate_exps.row_bytes, gate_exps.expert_stride, m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale), stream,
+                    gate_exps.row_bytes, gate_exps.expert_stride, m.q8.as_mut_ptr().cast(),
+                    (gate_exps.global_scale, up_exps.global_scale), gate_e, stream,
                 )?;
                 hybrid::moe_down(
                     down_exps.kernel_type(), down_exps.ptr(), m.h.as_ptr(),
@@ -5701,6 +5727,7 @@ impl Runtime {
             gate_exps.expert_stride,
             m.q8.as_mut_ptr().cast(),
             (gate_exps.global_scale, up_exps.global_scale),
+            gate_exps.escale_ptr(),
             stream,
         )?;
 

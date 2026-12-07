@@ -2066,21 +2066,23 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     };
 
     // NVFP4 expert stacks carry a per-tensor global scale for gate and up,
-    // applied before the SwiGLU; `reference(sg, su)` takes it.
-    let reference = |sg: f32, su: f32| -> Vec<f32> {
+    // applied before the SwiGLU; `reference(sg, su, per)` takes it, and with
+    // `per` each expert's own gate, up and down scales (ModelOpt exports).
+    let reference = |sg: f32, su: f32, per: Option<&[[f32; 3]]>| -> Vec<f32> {
     let mut cpu = vec![0f32; N_TOKENS * N_EMBD];
     for t in 0..N_TOKENS {
         let xt = &x[t * N_EMBD..(t + 1) * N_EMBD];
         for slot in 0..TOP_K {
             let e = ids[t * TOP_K + slot] as usize;
-            let w = weights[t * TOP_K + slot];
+            let [pg, pu, pd] = per.map_or([1.0; 3], |p| p[e]);
+            let w = weights[t * TOP_K + slot] * pd;
 
             let mut h = vec![0f32; FF];
             for r in 0..FF {
                 let g = decode_row(&gate_w, e * gate_stride + r * gate_row_bytes, N_EMBD);
                 let u = decode_row(&up_w, e * gate_stride + r * gate_row_bytes, N_EMBD);
-                let gd: f32 = sg * g.iter().zip(xt).map(|(a, b)| a * b).sum::<f32>();
-                let ud: f32 = su * u.iter().zip(xt).map(|(a, b)| a * b).sum::<f32>();
+                let gd: f32 = sg * pg * g.iter().zip(xt).map(|(a, b)| a * b).sum::<f32>();
+                let ud: f32 = su * pu * u.iter().zip(xt).map(|(a, b)| a * b).sum::<f32>();
                 h[r] = (gd / (1.0 + (-gd).exp())) * ud;
             }
             for r in 0..N_EMBD {
@@ -2092,7 +2094,7 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     }
     cpu
     };
-    let cpu = reference(1.0, 1.0);
+    let cpu = reference(1.0, 1.0, None);
 
     let d_gate = DeviceBuffer::<u8>::from_slice(device, &gate_w, stream)?;
     let d_up = DeviceBuffer::<u8>::from_slice(device, &up_w, stream)?;
@@ -2118,6 +2120,7 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
         gate_stride,
         std::ptr::null_mut(),
         (1.0, 1.0),
+        std::ptr::null(),
         stream,
     )?;
     airun_cuda::hybrid::moe_down(
@@ -2154,7 +2157,7 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     let d_yq = DeviceBuffer::<f32>::zeroed(device, N_TOKENS * N_EMBD, stream)?;
     airun_cuda::hybrid::moe_gate_up(ops::KernelType(ty.id() as i32), d_gate.as_ptr(), d_up.as_ptr(), d_x.as_ptr(),
         d_ids.as_ptr(), d_h.as_mut_ptr(), N_EMBD, FF, N_TOKENS, TOP_K, gate_row_bytes, gate_stride,
-        q8.as_mut_ptr().cast(), (1.0, 1.0), stream)?;
+        q8.as_mut_ptr().cast(), (1.0, 1.0), std::ptr::null(), stream)?;
     airun_cuda::hybrid::moe_down(ops::KernelType(ty.id() as i32), d_down.as_ptr(), d_h.as_ptr(), d_ids.as_ptr(),
         d_w.as_ptr(), d_yq.as_mut_ptr(), FF, N_EMBD, N_TOKENS, TOP_K, down_row_bytes, down_stride,
         q8.as_mut_ptr().cast(), stream)?;
@@ -2170,7 +2173,7 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     // int8 kernels. Not powers of two, so a missed or swapped one shows.
     const SG: f32 = 0.37;
     const SU: f32 = 1.9;
-    let cpu_s = reference(SG, SU);
+    let cpu_s = reference(SG, SU, None);
     let peak_s = scale_of(&cpu_s);
     let mut worst_s = 0f32;
     for int8 in [false, true] {
@@ -2178,7 +2181,7 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
         let d_ys = DeviceBuffer::<f32>::zeroed(device, N_TOKENS * N_EMBD, stream)?;
         airun_cuda::hybrid::moe_gate_up(ops::KernelType(ty.id() as i32), d_gate.as_ptr(), d_up.as_ptr(),
             d_x.as_ptr(), d_ids.as_ptr(), d_h.as_mut_ptr(), N_EMBD, FF, N_TOKENS, TOP_K, gate_row_bytes,
-            gate_stride, scratch, (SG, SU), stream)?;
+            gate_stride, scratch, (SG, SU), std::ptr::null(), stream)?;
         airun_cuda::hybrid::moe_down(ops::KernelType(ty.id() as i32), d_down.as_ptr(), d_h.as_ptr(),
             d_ids.as_ptr(), d_w.as_ptr(), d_ys.as_mut_ptr(), FF, N_EMBD, N_TOKENS, TOP_K, down_row_bytes,
             down_stride, scratch, stream)?;
@@ -2191,6 +2194,39 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
         worst_s <= 0.02 * peak_s && peak_s > 1e-3,
     );
 
+    // A scale per expert on each stack (ModelOpt exports): the gate's in the
+    // kernels, up's and down's on the routing weights (moe_expert_scale).
+    let per: Vec<[f32; 3]> = (0..N_EXPERTS).map(|e| {
+        let f = e as f32;
+        [0.45 + 0.31 * f, 1.7 - 0.23 * f, 0.6 + 0.17 * f]
+    }).collect();
+    let cpu_p = reference(SG, SU, Some(&per));
+    let peak_p = scale_of(&cpu_p);
+    let column = |i: usize| DeviceBuffer::<f32>::from_slice(device, &per.iter().map(|p| p[i]).collect::<Vec<_>>(),
+        stream);
+    let (d_pg, d_pu, d_pd) = (column(0)?, column(1)?, column(2)?);
+    let mut worst_p = 0f32;
+    for int8 in [false, true] {
+        let scratch = if int8 { q8.as_mut_ptr().cast() } else { std::ptr::null_mut() };
+        let d_wp = DeviceBuffer::<f32>::from_slice(device, &weights, stream)?;
+        airun_cuda::hybrid::moe_expert_scale(d_wp.as_mut_ptr().cast(), d_ids.as_ptr().cast(), d_pu.as_ptr().cast(),
+            d_pd.as_ptr().cast(), N_TOKENS * TOP_K, stream)?;
+        let d_ys = DeviceBuffer::<f32>::zeroed(device, N_TOKENS * N_EMBD, stream)?;
+        airun_cuda::hybrid::moe_gate_up(ops::KernelType(ty.id() as i32), d_gate.as_ptr(), d_up.as_ptr(),
+            d_x.as_ptr(), d_ids.as_ptr(), d_h.as_mut_ptr(), N_EMBD, FF, N_TOKENS, TOP_K, gate_row_bytes,
+            gate_stride, scratch, (SG, SU), d_pg.as_ptr().cast(), stream)?;
+        airun_cuda::hybrid::moe_down(ops::KernelType(ty.id() as i32), d_down.as_ptr(), d_h.as_ptr(),
+            d_ids.as_ptr(), d_wp.as_ptr(), d_ys.as_mut_ptr(), FF, N_EMBD, N_TOKENS, TOP_K, down_row_bytes,
+            down_stride, scratch, stream)?;
+        let (a, _) = compare(&cpu_p, &d_ys.to_vec(stream)?);
+        worst_p = worst_p.max(a);
+    }
+    report.case(
+        "moe expert ffn, per-expert scales",
+        format!("max_abs {worst_p:.3e} ({:.2}% of the output peak {peak_p:.3e})", 100.0 * worst_p / peak_p),
+        worst_p <= 0.02 * peak_p && peak_p > 1e-3,
+    );
+
     // Routing must actually matter: sending every token to a different expert
     // has to change the answer, or the expert offset is being ignored.
     let shifted: Vec<i32> = ids.iter().map(|&e| (e + 1) % N_EXPERTS as i32).collect();
@@ -2199,7 +2235,8 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     airun_cuda::hybrid::moe_gate_up(
         ops::KernelType(ty.id() as i32),
         d_gate.as_ptr(), d_up.as_ptr(), d_x.as_ptr(), d_ids2.as_ptr(), d_h.as_mut_ptr(),
-        N_EMBD, FF, N_TOKENS, TOP_K, gate_row_bytes, gate_stride, std::ptr::null_mut(), (1.0, 1.0), stream,
+        N_EMBD, FF, N_TOKENS, TOP_K, gate_row_bytes, gate_stride, std::ptr::null_mut(), (1.0, 1.0),
+        std::ptr::null(), stream,
     )?;
     airun_cuda::hybrid::moe_down(
         ops::KernelType(ty.id() as i32),
@@ -2233,7 +2270,7 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     let token_major = DeviceBuffer::<f32>::zeroed(device, n2 * N_EMBD, stream)?;
     airun_cuda::hybrid::moe_gate_up(kt, d_gate.as_ptr(), d_up.as_ptr(), d_x2.as_ptr(), d_ids2.as_ptr(),
         d_h2.as_mut_ptr(), N_EMBD, FF, n2, TOP_K, gate_row_bytes, gate_stride, std::ptr::null_mut(), (SG, SU),
-        stream)?;
+        d_pg.as_ptr().cast(), stream)?;
     airun_cuda::hybrid::moe_down(kt, d_down.as_ptr(), d_h2.as_ptr(), d_ids2.as_ptr(), d_w2.as_ptr(),
         token_major.as_mut_ptr(), FF, N_EMBD, n2, TOP_K, down_row_bytes, down_stride, std::ptr::null_mut(), stream)?;
     let grouped = DeviceBuffer::<f32>::zeroed(device, n2 * N_EMBD, stream)?;
@@ -2244,12 +2281,15 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     let xh = DeviceBuffer::<u16>::new(device, n2 * N_EMBD)?;
     airun_cuda::hybrid::moe_sort(d_ids2.as_ptr(), n2 * TOP_K, N_EXPERTS, scratch.as_mut_ptr(), offsets.as_mut_ptr(),
         perm.as_mut_ptr(), stream)?;
-    let ew = |base: *const std::ffi::c_void, stride: usize, row_bytes: usize, scale: f32| {
+    let ew = |base: *const std::ffi::c_void, stride: usize, row_bytes: usize, scale: f32,
+              escale: *const std::ffi::c_void| {
         airun_cuda::hybrid::ExpertWeights {
-            ty: kt, tab: std::ptr::null(), base, stride, row_bytes, resident: std::ptr::null(), scale }
+            ty: kt, tab: std::ptr::null(), base, stride, row_bytes, resident: std::ptr::null(), scale, escale }
     };
-    airun_cuda::hybrid::moe_grouped(ew(d_gate.as_ptr(), gate_stride, gate_row_bytes, SG),
-        ew(d_up.as_ptr(), gate_stride, gate_row_bytes, SU), ew(d_down.as_ptr(), down_stride, down_row_bytes, 1.0),
+    // With the per-expert gate scales too, on both sides.
+    airun_cuda::hybrid::moe_grouped(ew(d_gate.as_ptr(), gate_stride, gate_row_bytes, SG, d_pg.as_ptr().cast()),
+        ew(d_up.as_ptr(), gate_stride, gate_row_bytes, SU, std::ptr::null()),
+        ew(d_down.as_ptr(), down_stride, down_row_bytes, 1.0, std::ptr::null()),
         d_x2.as_ptr(), perm.as_ptr(), offsets.as_ptr(), d_w2.as_ptr(), d_h2.as_mut_ptr(), ypair.as_mut_ptr(),
         grouped.as_mut_ptr(), N_EMBD, FF, n2, TOP_K, N_EXPERTS, xh.as_mut_ptr(), None, stream)?;
     let (a, b) = (token_major.to_vec(stream)?, grouped.to_vec(stream)?);
@@ -2336,7 +2376,7 @@ fn test_moe_decode_types(device: i32, stream: &Stream, report: &mut Report) -> R
             let d_y = DeviceBuffer::<f32>::zeroed(device, N_TOKENS * n_embd, stream)?;
             airun_cuda::hybrid::moe_gate_up(ops::KernelType(gty.id() as i32), d_gate.as_ptr(), d_up.as_ptr(),
                 d_x.as_ptr(), d_ids.as_ptr(), d_h.as_mut_ptr(), n_embd, ff, N_TOKENS, TOP_K, g_row, g_stride,
-                scratch, (1.0, 1.0), stream)?;
+                scratch, (1.0, 1.0), std::ptr::null(), stream)?;
             airun_cuda::hybrid::moe_down(ops::KernelType(dty.id() as i32), d_down.as_ptr(), d_h.as_ptr(),
                 d_ids.as_ptr(), d_w.as_ptr(), d_y.as_mut_ptr(), ff, n_embd, N_TOKENS, TOP_K, d_row, d_stride,
                 scratch, stream)?;

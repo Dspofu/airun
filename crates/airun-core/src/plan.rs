@@ -416,7 +416,12 @@ impl WeightSizes {
                 if let Some((idx, _)) = rest.split_once('.') {
                     if let Ok(layer) = idx.parse::<usize>() {
                         if layer < n_layers {
-                            per_layer[layer] += t.nbytes;
+                            // FP8 goes to VRAM as Q8_0 (model::load_fp8): 34 bytes per 32.
+                            per_layer[layer] += if t.ty == airun_gguf::GgmlType::F8_E4M3 {
+                                t.nbytes / 32 * 34
+                            } else {
+                                t.nbytes
+                            };
                             continue;
                         }
                     }

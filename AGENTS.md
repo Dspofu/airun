@@ -639,9 +639,13 @@ Every one of these has already produced a wrong conclusion here.
   tokens for experts in VRAM (`airun_moe_mmq`, `AIRUN_NO_MOE_MMQ=1`); grouped
   fp16 MMA kernels from 16 tokens otherwise (`AIRUN_MOE_MMA_MIN`).
 - **Refused at load:** gate and up experts of different types (every MoE
-  kernel reads both with the gate's type), and NVFP4 expert stacks with one
-  scale per expert (vllm/ModelOpt `.scale` F32[n_experts]). Both loaded
-  before and wrote garbage (Qwen3.6-35B-A3B-NVFP4-MTP-HQ has both).
+  kernel reads both with the gate's type); it loaded before and wrote
+  garbage (Qwen3.6-35B-A3B-NVFP4-MTP-HQ has it).
+- **Per-expert scales** (vllm/ModelOpt `.scale` F32[n_experts] on an expert
+  stack, `GpuTensor::expert_scale`): the gate's goes into the gate/up kernels
+  (`gse`, indexed by expert id; by slot in the streamed slot cache, through
+  `ExpertScale::by_slot`), up's and down's onto the routing weights
+  (`airun_moe_expert_scale`). Scaled stacks skip the CPU experts and MMQ.
 - **MTP with experts in RAM loses** (each verified token wakes its own
   experts), so MoE drafts by default only when the model fits whole
   (`MOE_DEFAULT_DRAFT` = 2).
@@ -891,6 +895,11 @@ built for it work unchanged:
     views (`attn_qkv_gate` and the like) give each part the fused sidecar. Without it the model gives NaN while the
     selftest passes. Diagnose by dequantizing real bytes with and without the
     scale and checking the weight magnitude.
+    ModelOpt exports go further: one scale per expert on expert stacks (see
+    the MoE section) and FP8 E4M3 (ggml type 43) with a per-tensor scale for
+    attention, delta-net and the PLE table. FP8 has no kernel: `load_fp8`
+    re-encodes it as Q8_0 with the scale folded in (so layers holding it
+    must be in VRAM), and the PLE gather multiplies its rows by the scale.
 15. **An A/B decision taken with another bug present is not reliable.** The
     delta-net gate order "won" only because the head mapping was also wrong.
     When fixing a layout, redo the earlier layout decisions.
@@ -948,8 +957,7 @@ Measured; do not repeat without a new reason.
   500 ms rule, and longer gaps for the other streams.
 
 **Open levers:** a 3-bit weight format and a block drafter (the two big
-jumps); per-expert NVFP4 scales (F32[n_experts]) and mixed gate/up types in the MoE
-kernels (per-tensor ones are applied, see pitfall 14); the PCIe wait for experts in RAM; wide-load q8_0 KV dequant in
+jumps); mixed gate/up types in the MoE kernels; the PCIe wait for experts in RAM; wide-load q8_0 KV dequant in
 attention; Q6_K's split k16 MMAs; automatic `-b` for streamed experts;
 admission of several prefills at once in `--parallel`; a learned draft
 vocabulary; the CPU-vs-copy choice for RAM layers ignores the weight type and

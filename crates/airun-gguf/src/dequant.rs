@@ -72,6 +72,26 @@ pub fn ue4m3_to_f32(x: u8) -> f32 {
     f32::from_bits(((exp + 119) << 23) | (man << 20))
 }
 
+/// FP8 E4M3 ("e4m3fn": sign, 4-bit exponent, 3-bit mantissa, bias 7, no
+/// infinities). 0x7F/0xFF is NaN in the format; no quantizer writes it, and
+/// it decodes to zero here so a stray one cannot poison a whole matmul.
+#[inline]
+pub fn e4m3_to_f32(x: u8) -> f32 {
+    let mag = x & 0x7F;
+    if mag == 0x7F {
+        return 0.0;
+    }
+    let exp = u32::from(mag >> 3);
+    let man = u32::from(mag & 0x07);
+    let v = if exp == 0 {
+        // Subnormal: man/8 * 2^-6.
+        man as f32 / 512.0
+    } else {
+        f32::from_bits(((exp + 120) << 23) | (man << 20))
+    };
+    if x & 0x80 != 0 { -v } else { v }
+}
+
 /// Unpacks one of eight 6-bit scale/min pairs from a K-quant's 12-byte header.
 #[inline]
 fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
@@ -163,6 +183,11 @@ pub fn decode_block(ty: GgmlType, b: &[u8], dst: &mut [f32]) -> Result<()> {
         GgmlType::BF16 => {
             for (i, v) in dst.iter_mut().enumerate() {
                 *v = bf16_from_le(b[i * 2], b[i * 2 + 1]);
+            }
+        }
+        GgmlType::F8_E4M3 => {
+            for (v, &x) in dst.iter_mut().zip(b) {
+                *v = e4m3_to_f32(x);
             }
         }
         GgmlType::F64 => {
@@ -473,6 +498,7 @@ pub fn can_decode(ty: GgmlType) -> bool {
             | GgmlType::F16
             | GgmlType::BF16
             | GgmlType::F64
+            | GgmlType::F8_E4M3
             | GgmlType::Q8_0
             | GgmlType::Q4_0
             | GgmlType::Q4_1
@@ -525,7 +551,7 @@ mod tests {
             GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0,
             GgmlType::Q2_K, GgmlType::Q3_K, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K,
             GgmlType::IQ4_NL, GgmlType::IQ4_XS, GgmlType::MXFP4, GgmlType::NVFP4,
-            GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::Q2_0,
+            GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::Q2_0, GgmlType::F8_E4M3,
         ];
         for ty in types {
             let layout = ty.layout().unwrap();
@@ -543,6 +569,23 @@ mod tests {
             }
             assert_eq!(out.len(), layout.elements as usize);
         }
+    }
+
+    /// Every E4M3 code against the format's definition.
+    #[test]
+    fn e4m3_decodes_every_code() {
+        for x in 0..=255u8 {
+            let (s, e, m) = (x >> 7, (x >> 3) & 15, x & 7);
+            let want = if e == 15 && m == 7 {
+                0.0
+            } else if e == 0 {
+                f64::from(m) / 8.0 * 2f64.powi(-6)
+            } else {
+                (1.0 + f64::from(m) / 8.0) * 2f64.powi(i32::from(e) - 7)
+            } * if s == 1 { -1.0 } else { 1.0 };
+            assert_eq!(e4m3_to_f32(x), want as f32, "code {x:#04x}");
+        }
+        assert_eq!(e4m3_to_f32(0x7E), 448.0);
     }
 
     /// Against ggml's own C decoders: AIRUN_IQ_REF names a directory of
