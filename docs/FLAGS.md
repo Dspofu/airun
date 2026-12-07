@@ -28,8 +28,9 @@ airun selftest    check the GPU kernels against the Rust reference
 | `--hide-gpu <list>` | none | GPUs airun **never** touches, not even to open a context: CUDA number (as `airun gpu` shows with nothing hidden), UUID or part of the name, e.g. `--hide-gpu 5060`. Applies to any command. The others are renumbered from 0, and `--gpus`/`--main-gpu`/`--tensor-split` use the new numbering. To always hide, set `AIRUN_HIDE_GPUS` in the environment. |
 | `--main-gpu <N>` | the fastest | The GPU filled first. Pick the one in the fastest PCIe slot. |
 | `--alloc <mode>` | `auto` | Where weights and cache may live. `auto`: on the GPUs needed and, only if short, in RAM (cache first, then weights). `gpu`: VRAM only (if it does not fit, lowers the context or errors). `memory`: on every GPU and then in RAM. |
-| `--disk-offload` | off | When VRAM and RAM run out, the leftover layers (or, for MoE, the experts) are read **straight from the .gguf file on disk** as they run, instead of the load failing. See [Disk offload](#disk-offload). |
-| `--ram-reserve <MiB>` | 1/10 of RAM (2–8 GiB) | RAM left free for the system and other programs when deciding what the weights may pin. With `--disk-offload`, what exceeds it goes to disk. |
+| `--disk-offload` | automatic | When VRAM and RAM run out, the leftover layers (or, for MoE, the experts) are read **straight from the .gguf file on disk** as they run, instead of the load failing. This happens by itself when the RAM is short; the flag also makes a dense model draft 6 MTP tokens by default. See [Disk offload](#disk-offload). |
+| `--no-disk-offload` | off | Never reads weights from disk: pins everything the GPUs do not hold, even past the free RAM (the load may fail or the system page). |
+| `--ram-reserve <MiB>` | 1/10 of RAM (2–8 GiB) | RAM left free for the system and other programs when deciding what the weights may pin. What exceeds it is read from disk. |
 | `--tensor-split <fractions>` | — | Splits the layers by hand, e.g. `0.7,0.3`. Turns off the automatic split. |
 | `--single-gpu <N>` | — | Puts the whole model on one GPU. |
 | `--vram-reserve <MiB>` | `384` | VRAM left free on each GPU (Windows does not hand out the last megabytes). |
@@ -208,7 +209,7 @@ airun tries in this order and says what changed:
 
 ### Disk offload
 
-With `--disk-offload`, the order becomes: **VRAM → RAM → disk**. The layers the
+The order is **VRAM → RAM → disk**: disk only when the RAM runs short. The layers the
 planner sends to RAM (see above) that do not fit the free RAM, after
 `--ram-reserve`, are not copied: they stay in the .gguf itself, memory-mapped,
 and the operating system reads them from the SSD when the CPU multiplies them,
@@ -221,8 +222,8 @@ them, so they take neither RAM nor Windows' commit limit.
 - **MoE:** if the experts that do not fit VRAM do not fit RAM either, they are
   read from the file when routed (the same path as `AIRUN_EXPERTS=stream`).
 - `--stats` shows which layers ended up on disk.
-- **MTP:** with layers on disk and no `--draft`, the head drafts 6 tokens per
-  step instead of 4. Each pass reads the disk once, so more tokens per pass is
+- **MTP:** with `--disk-offload` given, layers on disk and no `--draft`, the
+  head drafts 6 tokens per step instead of 4. Each pass reads the disk once, so more tokens per pass is
   faster (27B on NVMe: ~0.92 → ~1.05 tok/s).
 - **Long prompt:** the `-b`-token chunks go together through each disk layer,
   which is read once for all of them (up to 8192 tokens at a time), not once
@@ -235,8 +236,9 @@ gives ~1 token/s, at best). On a hard disk it becomes unusable. It is for
 running a model that would not load otherwise; for speed, prefer a smaller
 quantization or less context.
 
-Without the option, when RAM cannot hold the plan, airun warns and suggests
-`--disk-offload`.
+MoE experts also go to disk past ~40% of the installed RAM, where Windows
+stopped pinning. `--no-disk-offload` turns all of this off: airun then only
+warns and tries to pin what the RAM cannot hold.
 
 ---
 

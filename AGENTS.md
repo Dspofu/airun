@@ -501,11 +501,14 @@ Every one of these has already produced a wrong conclusion here.
   (`AIRUN_NO_HEAD_Q8=1`); hyper-connection matrices are converted to Q8_0 at
   load (`AIRUN_HC_Q8=0`). The vision encoder is uploaded per image when it
   does not fit beside the model (`AIRUN_VISION_RESIDENT=1`).
-- **Disk offload** (`--disk-offload`): VRAM → RAM → disk. Layers that do not
+- **Disk offload** (automatic when the RAM is short; `--no-disk-offload` turns
+  it off): VRAM → RAM → disk. Layers that do not
   fit free RAM (minus `--ram-reserve`) stay in the mmap; a prefetcher with
   `PrefetchVirtualMemory`/`madvise` reads the next layers, already at the
   SSD's ceiling. If the MoE experts do not fit the budget either, all of them
-  are streamed from the file (no half-mapped state). With layers on disk, MTP defaults to 6 drafts
+  are streamed from the file (no half-mapped state); the budget is capped at 2/5
+  of the installed RAM, where Windows stopped pinning. With an explicit
+  `--disk-offload` and layers on disk, MTP defaults to 6 drafts
   (`DISK_DEFAULT_DRAFT`): more tokens per pass is what helps.
 - Load runs one upload thread per GPU (`Uploads` in `model.rs`): a copy
   from the file mapping is pageable and holds its thread, so one thread
@@ -916,6 +919,10 @@ Measured; do not repeat without a new reason.
   `matvec_bench` (L2-resident), lost in the model (verify 26.5 → 37.6 ms).
 - Reorganized delta-net recurrences (tiles of 4/16 tokens, one column per
   warp, 4 slices of 32).
+- Disk read-ahead of streamed experts (next 1–3 layers' routers on this
+  layer's FFN input, read into the file cache): predicted 51–61% of the misses
+  but only ~40% of what it read was used; on a ~800 MB/s random-read NVMe the
+  extra bytes made decode 8–13% slower.
 - Expert prefetch before the FFN (`AIRUN_EXPERT_PREFETCH=1`): predicts 72% of
   copies but the copies beside attention slow the other kernels.
 - A Q8_0 copy of a Q5_K output head for MTP (more bytes, not fewer).

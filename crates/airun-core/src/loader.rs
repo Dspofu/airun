@@ -55,9 +55,11 @@ pub struct LoadOptions {
     pub alloc: AllocMode,
     /// The GPU filled first; None picks the fastest.
     pub main_gpu: Option<i32>,
-    /// What the RAM cannot hold is read from the model file on disk
-    /// (`--disk-offload`, see disk.rs) instead of failing to pin.
-    pub disk_offload: bool,
+    /// What the RAM cannot hold is read from the model file on disk (see
+    /// disk.rs) instead of failing to pin: None turns it on only when the
+    /// RAM is short, Some(true) is `--disk-offload` (which also sizes a dense
+    /// model's MTP buffers for disk), Some(false) `--no-disk-offload`.
+    pub disk_offload: Option<bool>,
     /// RAM left free when deciding what may be pinned (`--ram-reserve`);
     /// None: disk::default_ram_reserve.
     pub ram_reserve: Option<u64>,
@@ -146,7 +148,7 @@ impl Default for LoadOptions {
             slots: 1,
             alloc: AllocMode::Auto,
             main_gpu: None,
-            disk_offload: false,
+            disk_offload: None,
             ram_reserve: None,
             prefer: Prefer::default(),
         }
@@ -306,7 +308,7 @@ pub fn load(
     // With --disk-offload the head's buffers are sized for
     // DISK_DEFAULT_DRAFT; if no layer ends up on disk the runtime drafts
     // DEFAULT_DRAFT within them (see set_draft below).
-    let disk_draft = opts.draft.is_none() && opts.disk_offload && config.moe.is_none();
+    let disk_draft = opts.draft.is_none() && opts.disk_offload == Some(true) && config.moe.is_none();
     let mut draft = match opts.draft {
         Some(d) => d,
         None if config.moe.is_some() => MOE_DEFAULT_DRAFT,
@@ -486,12 +488,17 @@ pub fn load(
     // The RAM that may be pinned: what is free now, less the reserve.
     let ram_budget = crate::disk::available_ram().map(|a| a.saturating_sub(
         opts.ram_reserve.unwrap_or_else(crate::disk::default_ram_reserve)));
-    if opts.disk_offload && opts.alloc == AllocMode::Gpu {
+    if opts.disk_offload == Some(true) && opts.alloc == AllocMode::Gpu {
         eprintln!("note: --disk-offload does nothing with --alloc gpu, which keeps every weight in VRAM; \
                    use --alloc auto or memory");
     }
-    // Experts mapped in pinned RAM that the RAM cannot hold: with
-    // --disk-offload they are read from the file on each miss instead.
+    // Experts mapped in pinned RAM that the RAM cannot hold: unless
+    // --no-disk-offload, they are read from the file on each miss instead.
+    // Pinning them anyway failed partway through the load (Qwen4 Flash-Next
+    // IQ3_S on 32 GB: 26.9 GiB of experts, 16 GiB free).
+    let disk_offload = opts.disk_offload != Some(false);
+    let disk_why = if opts.disk_offload == Some(true) { "--disk-offload" }
+        else { "automatic when the RAM is short; --no-disk-offload pins them anyway" };
     let mut mapped_expert_bytes = 0u64;
     if let (Some(slots), Some(moe)) = (&expert_slots, config.moe.as_ref()) {
         if crate::model::experts_mapped() {
@@ -502,8 +509,11 @@ pub fn load(
                     }
                 }
             }
-            if let Some(budget) = ram_budget.filter(|&b| mapped_expert_bytes > b) {
-                if opts.disk_offload {
+            // Windows refused to pin past ~43% of the RAM here, so past that
+            // the experts are read from the file too.
+            let pinnable = crate::disk::total_ram().map_or(u64::MAX, |t| t / 5 * 2);
+            if let Some(budget) = ram_budget.filter(|&b| mapped_expert_bytes > b.min(pinnable)) {
+                if disk_offload {
                     crate::model::stream_experts();
                     // A pinned RAM tier between the VRAM slots and the file
                     // (expert_ram.rs) only when it can hold nearly all of what
@@ -519,8 +529,6 @@ pub fn load(
                     // sets the tier's size whatever this says.
                     const EXPERT_RAM_SPARE: u64 = 3 << 29;
                     const EXPERT_RAM_COVER: f64 = 0.85;
-                    // Windows refused to pin past ~43% of the RAM here.
-                    let pinnable = crate::disk::total_ram().map_or(u64::MAX, |t| t / 5 * 2);
                     let fits = budget.saturating_sub(EXPERT_RAM_SPARE).min(pinnable);
                     let worth = fits as f64 >= EXPERT_RAM_COVER * mapped_expert_bytes as f64;
                     crate::model::set_expert_ram(if worth { fits } else { 0 });
@@ -528,20 +536,20 @@ pub fn load(
                     if tier > 0 {
                         eprintln!("note: the experts that do not fit in VRAM need {} of RAM, {} is free past the \
                                    reserve: up to {} of the most routed stay pinned in RAM and the rest are read \
-                                   from the model file as they are routed (--disk-offload)",
+                                   from the model file as they are routed ({disk_why})",
                             airun_cuda::human_bytes(mapped_expert_bytes), airun_cuda::human_bytes(budget),
                             airun_cuda::human_bytes(tier));
                     } else {
                         eprintln!("note: the experts that do not fit in VRAM need {} of RAM, {} is free past the \
-                                   reserve: they are read from the model file as they are routed (--disk-offload). \
+                                   reserve: they are read from the model file as they are routed ({disk_why}). \
                                    More free RAM, or a smaller quantization, is what makes this model faster here",
                             airun_cuda::human_bytes(mapped_expert_bytes), airun_cuda::human_bytes(budget));
                     }
                     mapped_expert_bytes = tier;
                 } else {
                     eprintln!("note: the experts that do not fit in VRAM need {} of pinned RAM, and only {} is \
-                               free past the reserve; if loading fails or the system starts paging, pass \
-                               --disk-offload to read them from the SSD",
+                               free past the reserve; if loading fails or the system starts paging, drop \
+                               --no-disk-offload to read them from the SSD",
                         airun_cuda::human_bytes(mapped_expert_bytes), airun_cuda::human_bytes(budget));
                 }
             }
@@ -620,7 +628,7 @@ pub fn load(
         if opts.kv_type != airun_cuda::ops::KvType::F16 {
             placement.notes.push(format!("KV cache {}", opts.kv_type.name()));
         }
-        place_on_disk(&mut placement, &sizes, &gguf, &config, ram_budget, mapped_expert_bytes, opts.disk_offload);
+        place_on_disk(&mut placement, &sizes, &gguf, &config, ram_budget, mapped_expert_bytes, disk_offload);
         split_ffn_plan(&mut placement, &gguf, &config, batch);
         // AIRUN_SHOW_PLAN=1: the memory plan as `bench` prints it, from any command.
         if std::env::var("AIRUN_SHOW_PLAN").is_ok_and(|v| v.trim() == "1") {
@@ -821,13 +829,13 @@ fn split_ffn_plan(placement: &mut Placement, gguf: &GgufFile, config: &Config, b
 
 /// Of the weights the plan keeps in RAM, moves what `ram_budget` (free RAM
 /// past the reserve) cannot pin, after the other pinned buffers, to the disk
-/// when `disk_offload` is on; without it, only warns.
+/// unless `--no-disk-offload` turned `disk_offload` off; then it only warns.
 fn place_on_disk(placement: &mut Placement, sizes: &WeightSizes, gguf: &GgufFile, config: &Config,
                  ram_budget: Option<u64>, mapped_expert_bytes: u64, disk_offload: bool) {
     let weights = crate::plan::ram_weight_bytes(placement);
     let Some(free) = ram_budget else {
         if disk_offload && weights > 0 {
-            placement.notes.push("--disk-offload: free RAM could not be read on this system, so every \
+            placement.notes.push("disk offload: free RAM could not be read on this system, so every \
                 layer in RAM stays pinned".into());
         }
         return;
@@ -848,13 +856,14 @@ fn place_on_disk(placement: &mut Placement, sizes: &WeightSizes, gguf: &GgufFile
     if disk_offload {
         let moved = crate::plan::spill_to_disk(placement, sizes, budget);
         placement.notes.push(format!(
-            "--disk-offload: {} of RAM is free past the reserve for {} of layers, so {} is read from the \
-             model file as it runs; keep the model on an SSD/NVMe, a hard disk makes this very slow",
+            "disk offload: {} of RAM is free past the reserve for {} of layers, so {} is read from the \
+             model file as it runs (automatic when the RAM is short; --no-disk-offload pins it all); keep the \
+             model on an SSD/NVMe, a hard disk makes this very slow",
             airun_cuda::human_bytes(budget), airun_cuda::human_bytes(weights), airun_cuda::human_bytes(moved)));
     } else {
         placement.notes.push(format!(
             "layers kept in RAM need {} pinned but only {} is free past the reserve; if loading fails or the \
-             system starts paging, pass --disk-offload to read the rest from the SSD, or lower --ram-reserve",
+             system starts paging, drop --no-disk-offload to read the rest from the SSD, or lower --ram-reserve",
             airun_cuda::human_bytes(weights), airun_cuda::human_bytes(budget)));
     }
 }

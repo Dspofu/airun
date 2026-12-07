@@ -24,16 +24,21 @@ pub struct AllocArgs {
     #[arg(long)]
     pub main_gpu: Option<i32>,
 
-    /// When neither VRAM nor RAM is left, read the remaining layers (or MoE
-    /// experts) straight from the model file on disk as they run, instead of
-    /// failing to load. Keep the .gguf on an SSD/NVMe: every token reads
-    /// those layers again, so it is far slower than RAM, and on a hard disk
-    /// unusable.
-    #[arg(long)]
+    /// Read the layers (or MoE experts) that neither VRAM nor RAM holds
+    /// straight from the model file on disk as they run. On by default when
+    /// the RAM is short; this flag also sizes a dense model's MTP drafts for
+    /// disk. Keep the .gguf on an SSD/NVMe: every token reads those layers
+    /// again, so it is far slower than RAM, and on a hard disk unusable.
+    #[arg(long, conflicts_with = "no_disk_offload")]
     pub disk_offload: bool,
 
+    /// Never read weights from disk: pin everything the GPUs do not hold,
+    /// even past the free RAM (the load may fail or the system page).
+    #[arg(long)]
+    pub no_disk_offload: bool,
+
     /// MiB of RAM left free for the system and other programs when deciding
-    /// what weights may pin; the rest goes to disk with --disk-offload.
+    /// what weights may pin; the rest is read from disk.
     /// Default: a tenth of the installed RAM, between 2 and 8 GiB.
     #[arg(long, value_name = "MiB")]
     pub ram_reserve: Option<u64>,
@@ -296,7 +301,8 @@ impl RunArgs {
             slots: 1,
             alloc: self.alloc.alloc,
             main_gpu: self.alloc.main_gpu,
-            disk_offload: self.alloc.disk_offload,
+            disk_offload: if self.alloc.disk_offload { Some(true) }
+                else if self.alloc.no_disk_offload { Some(false) } else { None },
             ram_reserve: self.alloc.ram_reserve.map(|m| m << 20),
             prefer: self.alloc.prefer,
         }

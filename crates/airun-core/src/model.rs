@@ -1898,7 +1898,8 @@ fn load_cached(
         }
         let mut host = airun_cuda::PinnedBuffer::<u8>::new((n_experts - slots) * expert_stride).map_err(|e|
             CoreError::Other(format!("cannot pin {} of host memory for the experts that do not fit in VRAM ({e}); \
-                free RAM, or set AIRUN_EXPERTS=stream to read them from the file instead",
+                raise --ram-reserve (in MiB) so they are read from the model file as they are routed, drop \
+                --no-disk-offload if given, or free RAM",
                 airun_cuda::human_bytes(((n_experts - slots) * expert_stride) as u64))))?;
         for (i, &e) in order[slots..].iter().enumerate() {
             host.as_mut_slice()[i * expert_stride..(i + 1) * expert_stride].copy_from_slice(expert(e));
@@ -1965,8 +1966,9 @@ fn load_ram(gguf: &Arc<GgufFile>, name: &str, device: i32, config: &Config, stag
     }
     let bytes = gguf.tensor_bytes(info)?;
     let mut host = airun_cuda::PinnedBuffer::<u8>::new(bytes.len()).map_err(|e| CoreError::Other(format!(
-        "cannot pin {} of RAM for {name} ({e}); free RAM, lower --ctx-size so fewer layers stay in RAM, \
-         pass --disk-offload to read what the RAM cannot hold from the SSD, or use --alloc gpu",
+        "cannot pin {} of RAM for {name} ({e}); free RAM, raise --ram-reserve (in MiB) so more is read from \
+         the SSD instead, drop --no-disk-offload if given, lower --ctx-size so fewer layers stay in RAM, or use \
+         --alloc gpu",
         airun_cuda::human_bytes(bytes.len() as u64))))?;
     host.as_mut_slice().copy_from_slice(bytes);
     // As load_cached does on the GPU: ggml reads a 0x7F NVFP4 run scale as
