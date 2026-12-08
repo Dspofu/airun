@@ -22,6 +22,9 @@ pub enum SplitMode {
     Auto,
     /// Contiguous layer ranges in the given proportions, one entry per GPU.
     Manual(Vec<f32>),
+    /// Layers per GPU chosen by the MoE expert planner (`plan_experts`);
+    /// laid out like `Manual`, without its `--tensor-split` note.
+    Experts(Vec<f32>),
     /// Everything on one device.
     Single(i32),
 }
@@ -826,7 +829,7 @@ fn try_place(
                 vec![(dev.ordinal, n_layers)]
             }
         }
-        SplitMode::Manual(fractions) => {
+        SplitMode::Manual(fractions) | SplitMode::Experts(fractions) => {
             if fractions.len() != ordered.len() {
                 return Err(Shortfall {
                     needed: total_needed,
@@ -844,7 +847,9 @@ fn try_place(
                     detail: "--tensor-split values must add up to more than zero".into(),
                 });
             }
-            notes.push("layer split taken from --tensor-split".to_string());
+            if matches!(req.split, SplitMode::Manual(_)) {
+                notes.push("layer split taken from --tensor-split".to_string());
+            }
             split_by_fraction(ordered, fractions, sum, n_layers)
         }
         SplitMode::Auto => {

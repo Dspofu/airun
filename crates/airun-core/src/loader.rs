@@ -434,7 +434,7 @@ pub fn load(
         None => match plan_experts(&gguf, &config, &sizes, &devices, opts) {
             Some(p) => {
                 if let (Some(counts), SplitMode::Auto) = (p.counts, &opts.split) {
-                    split = SplitMode::Manual(counts);
+                    split = SplitMode::Experts(counts);
                     device_order = p.order;
                 }
                 expert_note = Some(p.note);
