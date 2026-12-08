@@ -2045,15 +2045,16 @@ static int mmq_splits(int blocks, int per_sm, int chunks) {
     return best;
 }
 
-// Per-device scratch for the split partials, grown on demand. Prefill is never
-// captured into a CUDA graph (decode is), so allocating here is allowed.
-static float* mmq_scratch(size_t floats) {
+// Per-device scratch for the split partials, grown on demand. Not during a
+// graph capture, which an allocation would end: one split instead.
+static float* mmq_scratch(size_t floats, cudaStream_t stream) {
     static float* buf[16] = {};
     static size_t cap[16] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) return nullptr;
     if (cap[dev] < floats) {
+        if (stream_is_capturing(stream)) return nullptr;
         if (buf[dev]) cudaFree(buf[dev]);
         buf[dev] = nullptr;
         cap[dev] = 0;
@@ -2076,10 +2077,21 @@ static bool mmq_streamk_disabled() {
     return cached == 1;
 }
 
+// Set on the capturing thread while it records a graph that is launched once,
+// right after, and never replayed (a prompt chunk, queue_forward_graphed):
+// stream-K may go into it, since its launches still run in the order their
+// epochs were drawn. A replayed graph would reuse a stale epoch.
+static thread_local bool capture_once = false;
+
+extern "C" void airun_capture_once(int32_t on) {
+    capture_once = on != 0;
+}
+
 // Plans a stream-K launch of `kernel` over `tiles` tiles (see MmqStreamK):
 // whole waves as whole tiles, the leftover tiles shared by one wave of blocks.
 // False when the tiles already make whole waves, or the launch cannot use it:
-// a stream being captured into a graph would freeze the flag epoch into it.
+// a stream being captured into a graph that is replayed would freeze the flag
+// epoch into it (capture_once), and a capture cannot allocate the slots.
 //
 // Not below MMQ_ALWAYS_TOKENS (32) either: those batches (one token tile, so
 // a tile is cut across several blocks that wait on each other) took the GPU
@@ -2092,11 +2104,8 @@ static bool mmq_streamk_disabled() {
 static bool mmq_streamk_plan(const void* kernel, size_t smem, int tiles, int tok_tiles, int n_tokens,
                              size_t slot_floats, cudaStream_t stream, MmqStreamK& sk) {
     if (mmq_streamk_disabled() || n_tokens < MMQ_ALWAYS_TOKENS) return false;
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
-        capture != cudaStreamCaptureStatusNone) {
-        return false;
-    }
+    const bool capturing = stream_is_capturing(stream);
+    if (capturing && !capture_once) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) return false;
@@ -2117,6 +2126,9 @@ static bool mmq_streamk_plan(const void* kernel, size_t smem, int tiles, int tok
     static int flags_cap[16] = {};
     static unsigned epoch[16] = {};
     const size_t need = (size_t)wave * slot_floats;
+    // A capture cannot allocate: the slots and flags come from an earlier,
+    // uncaptured batch of the same shape, or the capture takes whole tiles.
+    if (capturing && (slots_cap[dev] < need || flags_cap[dev] < wave)) return false;
     if (slots_cap[dev] < need) {
         if (slots[dev]) cudaFree(slots[dev]);
         slots[dev] = nullptr;
@@ -2186,7 +2198,7 @@ static void launch_mmq_tc(const void* w, const void* xq, void* y, int k, int n_r
     int splits = mmq_splits(tiles, async ? 1 : 2, chunks);
     float* partial = nullptr;
     if (splits > 1) {
-        partial = mmq_scratch((size_t)splits * n_rows * n_tokens);
+        partial = mmq_scratch((size_t)splits * n_rows * n_tokens, stream);
         if (!partial) splits = 1;
     }
     const dim3 grid(tok_tiles, (n_rows + MMQ_TR - 1) / MMQ_TR, splits);

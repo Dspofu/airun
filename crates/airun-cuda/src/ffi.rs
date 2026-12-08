@@ -85,6 +85,7 @@ unsafe extern "C" {
     pub fn airun_capture_end(stream: Stream, exec_out: *mut *mut c_void) -> Status;
     pub fn airun_graph_launch(exec: *mut c_void, stream: Stream) -> Status;
     pub fn airun_graph_destroy(exec: *mut c_void);
+    pub fn airun_capture_once(on: i32);
 
     pub fn airun_stream_create(ordinal: i32, out: *mut Stream) -> Status;
     pub fn airun_stream_destroy(stream: Stream) -> Status;
@@ -164,6 +165,8 @@ mod stub {
     pub unsafe extern "C" fn airun_memcpy_peer(_: *mut c_void, _: i32, _: *const c_void, _: i32, _: u64, _: Stream) -> Status { NO_CUDA }
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn airun_graph_destroy(_: *mut c_void) {}
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn airun_capture_once(_: i32) {}
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn airun_clear_error() {}
 

@@ -19,6 +19,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Prompts on a split over GPUs: each GPU's part of a chunk captured into a CUDA graph and launched once, so the GPUs overlap chunks instead of taking turns (the host blocked on a full launch queue)
+  - Qwen4-35B-A3B NVFP4, 3 GPUs, serve --parallel 4: 16.5k tokens 2085 -> 3304 tok/s, 28.5k 2070 -> ~3050, 130k 1613 -> 2252; logprobs identical to launch by launch; 27B split over 2 GPUs even, off on one GPU; selftest 430/430 and cargo test pass.
+
 [X] - commit `3c8e581` | `Dspofu` - `Claude` | Qwen4-35B-A3B `serve --parallel 4`: batched MTP (one draft a row) on by default for qwen4exp, its delta-net commit captured as a graph per GPU, and decode-sized PLE gathers (up to 256 rows) read on 64 handles
   - 3 GPUs, temp 0.7, summed: 2 streams 120 -> 153 tok/s, 3 streams 157 -> 180, 4 streams 188 -> 199; 4 x 30k tokens about even; commit 4.3 -> 0.16 ms host a step; graphed and launch-by-launch commits give identical text; with f32 paths the batched verify's greedy text equals one request at a time; selftest 430/430 and cargo test pass.
 

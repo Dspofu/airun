@@ -304,8 +304,10 @@ Every one of these has already produced a wrong conclusion here.
   deadlock. **Only from 32 tokens**: on smaller batches it brought a 5070 Ti
   down ("GPU is lost", TDR) every few runs, cause not found. If a card is lost
   again, try `AIRUN_NO_MMQ_STREAMK=1` first.
-- **Do not capture MMQ stream-K in a CUDA graph:** the flags' `epoch` would
-  freeze (`mmq_streamk_plan` refuses on a capturing stream).
+- **Do not capture MMQ stream-K in a CUDA graph that is replayed:** the
+  flags' `epoch` would freeze. `mmq_streamk_plan` refuses on a capturing
+  stream unless the capture is one-shot (`Graph::begin_capture_once`, a prompt
+  chunk), and never allocates its slots during a capture.
 - Prefill gate+up+SwiGLU is one launch (`GLU=true`), stream-K included.
 - Q5_K/Q6_K superblocks are copied once for two chunks (`BLOCK2`), with two
   superblock buffers up to 64-token tiles (`mmq_async_sb2`). Q6_K's rows are
@@ -408,6 +410,15 @@ Every one of these has already produced a wrong conclusion here.
   wait for the previous upload of it (PLE has the `uploaded` event).
 - Qwen4's decode graph is cut in pieces (`decode_pieces`,
   `AIRUN_GRAPH_LAYERS`) so the host prepares PLE rows while the GPU runs.
+- **Prompt chunks on a split go as one graph per shard**
+  (`queue_forward_graphed`), captured for each chunk and launched once. A
+  stream holds about 1020 pending launches and a shard's part of a 2048-token
+  chunk can be more (~1300 on 19 layers of Qwen4-35B-A3B): launched one by
+  one, the host blocked on that GPU's queue, the first GPU got the next chunk
+  late, and the GPUs took turns (Qwen4 on 3 GPUs, 16k-130k-token prompts:
+  +40-60% with the graphs). Kernels must not allocate during a capture
+  (`stream_is_capturing`); a chunk whose capture fails runs uncaptured, which
+  grows the scratch. Off on one GPU, where it only costs (~2%).
 
 ### Kernel pitfalls
 
@@ -948,6 +959,9 @@ built for it work unchanged:
 
 Measured; do not repeat without a new reason.
 
+- With prompt chunks graphed: reading the next chunk's PLE rows on a thread
+  while the GPUs run (within noise, the GPUs set the pace), and uploading
+  each chunk's graph on the side stream before its launch (no change).
 - L2 prefetch on a second stream; process GPU priority
   (`D3DKMTSetProcessSchedulingPriorityClass`); 1–2 rows per warp in the decode
   GLU; a double K/V buffer in decode attention; `cp.async` tiles in decode

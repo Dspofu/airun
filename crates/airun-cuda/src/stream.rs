@@ -169,8 +169,20 @@ impl Graph {
         ffi::check(unsafe { ffi::airun_capture_begin(stream.raw()) })
     }
 
+    /// [`Self::begin_capture`] for a graph that is launched once, right after
+    /// [`Self::end_capture`], and never replayed: kernels whose launches carry
+    /// a per-launch counter (stream-K matmuls) may then go into it.
+    pub fn begin_capture_once(stream: &Stream) -> Result<()> {
+        Self::begin_capture(stream)?;
+        // SAFETY: only sets a flag of the calling thread.
+        unsafe { ffi::airun_capture_once(1) };
+        Ok(())
+    }
+
     /// Stops recording and returns the executable graph.
     pub fn end_capture(stream: &Stream) -> Result<Self> {
+        // SAFETY: only clears a flag of the calling thread.
+        unsafe { ffi::airun_capture_once(0) };
         let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: `raw` is a valid out-parameter; the stream is capturing.
         ffi::check(unsafe { ffi::airun_capture_end(stream.raw(), &mut raw) })?;

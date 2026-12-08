@@ -705,6 +705,13 @@ fn host_timing() -> bool {
     *ON.get_or_init(|| std::env::var("AIRUN_HOST_TIMING").is_ok_and(|v| v.trim() != "0"))
 }
 
+/// Prompt chunks from this many tokens go through queue_forward_graphed.
+const PREFILL_GRAPH_MIN: usize = 128;
+
+/// Failed prompt-chunk captures after which they are not tried again. Each
+/// failure is a kernel growing its scratch, which happens a few times at most.
+const PREFILL_GRAPH_TRIES: usize = 8;
+
 /// Whether AIRUN_NO_GRAPH=1 turned off decode graph capture, or some
 /// layer's matmuls run on the CPU or read the model file, which a graph
 /// cannot hold.
@@ -939,6 +946,13 @@ pub struct Runtime {
     mixed_graphs: Option<MixedGraphs>,
     /// A batched step failed to capture once; they run uncaptured since.
     mixed_graph_off: bool,
+    /// Per shard, the last prompt chunks' graphs (queue_forward_graphed),
+    /// each with an event recorded after its launch, kept until it has run.
+    prefill_graphs: Vec<std::collections::VecDeque<(airun_cuda::Graph, airun_cuda::Event)>>,
+    /// Prompt chunks failed to capture PREFILL_GRAPH_TRIES times; they are
+    /// launched kernel by kernel since.
+    prefill_graph_off: bool,
+    prefill_graph_fails: usize,
     /// Hybrids only: the recurrent state at the last turn boundary prefilled.
     turn_snap: Option<TurnSnapshot>,
     /// Where the active slot's turn snapshot sits in VRAM, per shard (the
@@ -1433,6 +1447,9 @@ impl Runtime {
             rows_topk: None,
             rows_last: 0,
             mixed_graph_off: false,
+            prefill_graphs: Vec::new(),
+            prefill_graph_off: false,
+            prefill_graph_fails: 0,
             turn_snap: None,
             snap_dev: None,
             snap_dev_off: false,
@@ -2229,7 +2246,11 @@ impl Runtime {
         let positions: Vec<i32> = (0..n).map(|i| (self.n_past + i) as i32).collect();
         let token_ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let issued = host_timing().then(std::time::Instant::now);
-        self.queue_forward(&token_ids, &positions)?;
+        if n >= PREFILL_GRAPH_MIN && self.prefill_graphable() {
+            self.queue_forward_graphed(&token_ids, &positions)?;
+        } else {
+            self.queue_forward(&token_ids, &positions)?;
+        }
         if let Some(t) = issued {
             eprintln!("host: {n} tokens queued in {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         }
@@ -2842,6 +2863,121 @@ impl Runtime {
             self.queue_shard(si, token_ids, positions, upload, true, true)?;
             if let Some(t) = t {
                 eprintln!("host:   shard {si} queued in {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a prompt chunk can go through [`Self::queue_forward_graphed`]:
+    /// a split over GPUs, graphs on, and no shard reads experts from host
+    /// memory (that path waits on the router's picks from the host). On one
+    /// GPU nothing overlaps, and capturing each chunk only costs (8B Q4_K,
+    /// 10k tokens: 2.05 s against 2.01 s). A 27B split 8 + 56 layers over
+    /// two GPUs comes out even; Qwen4-35B-A3B over three, +45-60%.
+    fn prefill_graphable(&self) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_PREFILL_GRAPH").is_ok_and(|v| v.trim() != "0"));
+        self.states.len() > 1 && !off && !self.prefill_graph_off && !graphs_disabled() && !self.defer && self.mixed.is_none()
+            && !self.states.iter().any(|s| s.moe.as_ref().is_some_and(|m| m.upload.is_some() || m.cpu.is_some()))
+            && !self.model.layers.iter().any(|l| !l.ram_copies.is_empty())
+    }
+
+    /// [`Self::queue_forward`] for a prompt chunk, each shard's part captured
+    /// into a CUDA graph and launched as one operation.
+    ///
+    /// Launched kernel by kernel, a 2048-token chunk is more operations than a
+    /// stream holds pending (about 1020): ~1300 on the 19 layers one GPU had
+    /// of Qwen4-35B-A3B. The host then blocked on that GPU's queue until it
+    /// had nearly run its part, so the first GPU got the next chunk only once
+    /// the others were done, and the GPUs took turns where the handoff lets
+    /// them pipeline (three GPUs: each busy 17-50% of a prefill). The tokens,
+    /// positions and PLE rows are queued ahead of the graph, from the host.
+    /// A chunk whose capture fails is launched kernel by kernel.
+    fn queue_forward_graphed(&mut self, token_ids: &[i32], positions: &[i32]) -> Result<()> {
+        let upto = positions.iter().max().map_or(0, |&p| p.max(0) as usize + 1);
+        self.kv_loan_guard(upto)?;
+        // As in queue_forward_with: the previous batch's PLE upload must have
+        // read the pinned rows refilled below.
+        for st in &self.states {
+            if let Some(ps) = st.hc.as_ref().and_then(|h| h.ple.as_ref()) {
+                ps.uploaded.synchronize()?;
+            }
+        }
+        let cfg = self.model.config.clone();
+        let n = token_ids.len();
+        if self.prefill_graphs.len() != self.states.len() {
+            self.prefill_graphs = (0..self.states.len()).map(|_| Default::default()).collect();
+        }
+        for si in 0..self.states.len() {
+            let t = host_timing().then(std::time::Instant::now);
+            if si > 0 {
+                self.handoff(si, n)?;
+            }
+            device::set_device(self.states[si].device)?;
+            {
+                let st = &self.states[si];
+                if si == 0 {
+                    st.tokens.copy_from_host_at(0, token_ids, &st.stream)?;
+                }
+                st.positions.copy_from_host_at(0, positions, &st.stream)?;
+            }
+            self.shard_ple(si, token_ids, true, true)?;
+            let last = si + 1 == self.states.len();
+            let mut graphed = !self.prefill_graph_off;
+            if graphed {
+                // SAFETY of the capture: everything the shard's work touches
+                // lives in `self`, which outlives the graph.
+                airun_cuda::Graph::begin_capture_once(&self.states[si].stream)?;
+                let mut queued = self.shard_input(si, token_ids, positions, false, false, false, false, &cfg);
+                if queued.is_ok() {
+                    queued = self.shard_layers(si, 0..self.states[si].layers.len(), n, &cfg);
+                }
+                if queued.is_ok() && last {
+                    queued = self.shard_output(n, &cfg);
+                }
+                let ended = airun_cuda::Graph::end_capture(&self.states[si].stream);
+                match queued.and_then(|_| Ok(ended?)) {
+                    Ok(g) => {
+                        let st = &self.states[si];
+                        g.launch(&st.stream)?;
+                        let ran = airun_cuda::Event::new()?;
+                        ran.record(&st.stream)?;
+                        let kept = &mut self.prefill_graphs[si];
+                        kept.push_back((g, ran));
+                        // A graph is destroyed once it has run; the host is
+                        // rarely more than a chunk ahead of a GPU.
+                        while kept.len() > 3 {
+                            let (g, ran) = kept.pop_front().expect("longer than 3");
+                            ran.synchronize()?;
+                            drop(g);
+                        }
+                    }
+                    Err(e) => {
+                        // SAFETY: only reads and resets the runtime's last-error slot.
+                        unsafe { airun_cuda::ffi::airun_clear_error() };
+                        // Kernels grow their scratch the first time a batch needs
+                        // more, which a capture cannot (delta_chunk refuses): this
+                        // chunk runs uncaptured and grows it, the next captures.
+                        self.prefill_graph_fails += 1;
+                        if self.prefill_graph_fails >= PREFILL_GRAPH_TRIES {
+                            eprintln!("note: prompt chunks failed to capture into CUDA graphs {} times (last: {e}); \
+                                       they are queued kernel by kernel from now on, which overlaps the GPUs less \
+                                       (AIRUN_NO_PREFILL_GRAPH=1 skips the attempts)", self.prefill_graph_fails);
+                            self.prefill_graph_off = true;
+                        }
+                        graphed = false;
+                    }
+                }
+            }
+            if !graphed {
+                self.shard_input(si, token_ids, positions, false, false, false, false, &cfg)?;
+                self.shard_layers(si, 0..self.states[si].layers.len(), n, &cfg)?;
+                if last {
+                    self.shard_output(n, &cfg)?;
+                }
+            }
+            if let Some(t) = t {
+                eprintln!("host:   shard {si} queued in {:.2} ms (graph: {graphed})", t.elapsed().as_secs_f64() * 1000.0);
             }
         }
         Ok(())

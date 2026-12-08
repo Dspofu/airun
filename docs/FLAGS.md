@@ -727,6 +727,7 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_NO_FUSED_NORMS=1` | Residual add and the next RMSNorm in two launches. |
 | `AIRUN_NO_GRAPH=1` | Decode launches the kernels one by one instead of replaying a captured CUDA graph. |
 | `AIRUN_NO_ROWS_GRAPH=1` | The `serve --parallel` batched step (`decode_rows`) launches the kernels one by one. By default it is one graph per slot list: 4 requests on the 27B from 59 to 70 tok/s summed. |
+| `AIRUN_NO_PREFILL_GRAPH=1` | On a split over GPUs, prompt chunks launch the kernels one by one instead of one captured graph per GPU, which lets the GPUs take turns instead of overlapping (Qwen4-35B-A3B on 3 GPUs: 30-40% slower prompts). |
 | `AIRUN_NO_ROWS_BATCH=1` | In the batched step, attention, delta-net and convolution run one kernel per row instead of one for all (same result; 4 requests on the 4B: 300 against 370 tok/s). |
 | `AIRUN_NO_TALLK_TOKENS=1` | Narrow matrices (fewer than 512 rows, like the delta-net gates) with 2 to 16 tokens go back to the tiled kernel. By default they stay on the one-block-per-row-and-token one: MTP verify on the 27B +7%. |
 | `AIRUN_NO_HALF_MATVEC=1` | BF16/F16 matrices with 1 to 8 tokens (the output head of several GGUFs) go back to the per-group kernels. |

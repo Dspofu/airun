@@ -336,7 +336,9 @@ int32_t airun_delta_chunk_ok(int32_t n_tokens, int32_t head_k_dim, int32_t head_
 airun_status airun_delta_chunk(void* state, const void* q, const void* k, const void* v, const void* decay,
                                const void* beta, void* out, int32_t n_tokens, int32_t n_k_heads,
                                int32_t n_v_heads, cudaStream_t stream) {
-    // Scratch per device, grown as needed: prompts run outside graph capture.
+    // Scratch per device, grown as needed. A prompt chunk being captured
+    // (queue_forward_graphed) cannot allocate: it fails here when the scratch
+    // must grow, and runs uncaptured, which grows it.
     static void* buf[64] = {};
     static size_t cap[64] = {};
     int dev = 0;
@@ -345,6 +347,9 @@ airun_status airun_delta_chunk(void* state, const void* q, const void* k, const 
     const int n_chunks = (n_tokens + DC_C - 1) / DC_C;
     const size_t need = (size_t)n_v_heads * n_chunks * (DC_PER * sizeof(bf16) + sizeof(float));
     if (need > cap[dev]) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+            return (airun_status)cudaErrorStreamCaptureUnsupported;
         if (buf[dev]) cudaFree(buf[dev]);
         buf[dev] = nullptr;
         cap[dev] = 0;
