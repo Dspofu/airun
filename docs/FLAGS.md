@@ -409,8 +409,10 @@ llama-server's slots:
   drafts for 2, 3, 4... requests.
 - Each slot keeps its own turn snapshot (hybrids), so two alternating
   conversations each reuse their own history.
-- `qwen4exp` models advance their requests together too, without drafts
-  (they have no MTP head).
+- `qwen4exp` models (Qwen4-35B-A3B, Flash-Next) draft one token per request
+  in the batch (default `1,1,1`). Qwen4-35B-A3B NVFP4 on three GPUs, tok/s
+  summed: 2 requests 120 -> 153, 3 requests 157 -> 180, 4 requests 188 -> 199;
+  four conversations of 30k tokens each about even.
 
 ### Prompt cache
 
@@ -748,7 +750,7 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_LAYERED_TOKENS=<n>` | Prompt tokens that pass together through each disk layer (default 8192). Each token costs 8 bytes × model width of temporary memory. |
 | `AIRUN_CPU_MAX_TOKENS=<n>` | Passes of up to n tokens multiply the RAM layers on the CPU; larger ones copy to the GPU (default 64). |
 | `AIRUN_NO_ROWS_SPEC=1` | With `serve --parallel`, batched steps run without MTP drafts (only the lone request drafts). |
-| `AIRUN_ROWS_DRAFT=<k2,k3,...>` | Drafts per request in a batched step of 2, 3... requests (default `2,1,1`; 0 = no draft). |
+| `AIRUN_ROWS_DRAFT=<k2,k3,...>` | Drafts per request in a batched step of 2, 3... requests (default `2,1,1`, `1,1,1` on `qwen4exp`; 0 = no draft). |
 | `AIRUN_NO_SPLIT_FEW=1` | 2 to 16 tokens on a type without a multi-token kernel (IQ4_XS, for example) go to the tiled kernel instead of one call per token. |
 | `AIRUN_NO_PARALLEL_SOLO=1` | With `serve --parallel`, a lone request also goes through the batched step (no MTP, logits copied to the host). |
 | `AIRUN_NO_GPU_ARGMAX=1` | Greedy decoding copies the logits to the host and picks there. |

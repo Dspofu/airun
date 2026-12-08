@@ -64,6 +64,9 @@ pub(super) struct Spec {
     /// The delta-net commit of a model split across GPUs, one graph per
     /// device and accepted count - 1 ([`Runtime::commit_graphed`]).
     pub(super) cgraphs: Vec<Vec<Option<airun_cuda::Graph>>>,
+    /// [`Runtime::commit_rows`]' graphs per device, keyed by what they bake
+    /// in: the rows' token count, accepted counts and state addresses.
+    pub(super) rows_cgraphs: Vec<Vec<(Vec<u64>, airun_cuda::Graph)>>,
     /// The draft's extra head rows ([`Runtime::draft_extend`]), when the
     /// draft vocabulary is a prefix of the head.
     extra: Option<DraftExtra>,
@@ -128,6 +131,10 @@ pub(super) struct SlotHead {
     pending: DeviceBuffer<f32>,
     synced: bool,
 }
+
+/// [`Runtime::commit_rows`] graphs kept per device (accepted-count patterns
+/// times row orders; the oldest goes first).
+const ROWS_COMMIT_GRAPHS: usize = 64;
 
 /// What a batched verify ran, for [`Runtime::accept_rows`]: each row's slot
 /// and tokens (the newest, then its drafts), all of `t` tokens.
@@ -359,6 +366,13 @@ fn draft_vocab(vocab: usize) -> usize {
 /// 1, 81 with 2 [82]; 4 rows 117 with 1, 98 with 2 [106].
 const ROWS_DRAFT: &[usize] = &[2, 1, 1];
 
+/// [`ROWS_DRAFT`] for qwen4exp (PLE, hyper-connections). Qwen4-35B-A3B NVFP4
+/// on 5070 Ti + 2x 5060 Ti, --draft 6, temperature 0.7, tok/s summed (plain
+/// batching in brackets): 2 rows 153 [120], 3 rows 180 [157], 4 rows 199
+/// [188]; [2, 1, 1] was no better. Before the batched commit was a graph its
+/// launches cost more than the drafts saved.
+const ROWS_DRAFT_PLE: &[usize] = &[1, 1, 1];
+
 /// AIRUN_NO_VERIFY_SHARD_GRAPHS=1 issues a split verify launch by launch.
 fn shard_graphs_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -520,6 +534,7 @@ impl Runtime {
             parked: Vec::new(),
             tuner: DraftTuner::new(k),
             cgraphs: Vec::new(),
+            rows_cgraphs: Vec::new(),
             extra: None,
             rows_hsel: DeviceBuffer::new(dev, self.slots.len().max(1) * cfg.head_width())?,
             rows_osel: DeviceBuffer::new(dev, self.slots.len().max(1) * cfg.n_embd)?,
@@ -724,10 +739,7 @@ impl Runtime {
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()));
         let k = match table {
             Some(t) => t.get(rows - 2).or(t.last()).copied().unwrap_or(0),
-            // qwen4exp (PLE, hyper-connections): its batched verify costs
-            // more than the drafts save, so plain batched steps unless
-            // AIRUN_ROWS_DRAFT asks.
-            None if self.model.config.ple.is_some() => 0,
+            None if self.model.config.ple.is_some() => ROWS_DRAFT_PLE.get(rows - 2).copied().unwrap_or(0),
             None => ROWS_DRAFT.get(rows - 2).copied().unwrap_or(0),
         };
         let k = k.min(self.draft);
@@ -1102,14 +1114,103 @@ impl Runtime {
     }
 
     /// Pushes row b's first `accept[b].0` verified tokens into its slot's
-    /// delta-net states (the batched [`Self::commit`]).
-    fn commit_rows(&self, rows: &[(usize, Vec<u32>)], t: usize, accept: &[(usize, u32)]) -> Result<()> {
+    /// delta-net states (the batched [`Self::commit`]), as one graph per
+    /// device. Issued launch by launch, its copy, convolution and recurrence
+    /// per linear layer and row were ~360 launches a step at 4 rows on
+    /// Qwen4-35B-A3B: ~4.3 ms of host time, more than the drafts saved.
+    fn commit_rows(&mut self, rows: &[(usize, Vec<u32>)], t: usize, accept: &[(usize, u32)]) -> Result<()> {
+        if graphs_disabled() || mixed_graphs_disabled() {
+            for si in 0..self.states.len() {
+                self.commit_rows_device(si, rows, t, accept)?;
+            }
+            return Ok(());
+        }
+        let n = self.states.len();
+        {
+            let sp = self.spec.as_mut().expect("set up by spec_init");
+            if sp.rows_cgraphs.len() < n {
+                sp.rows_cgraphs.resize_with(n, Vec::new);
+            }
+        }
+        for si in 0..n {
+            let key = self.commit_rows_key(si, rows, t, accept)?;
+            device::set_device(self.states[si].device)?;
+            let found = self.sp().rows_cgraphs[si].iter().position(|(k, _)| *k == key);
+            let g = match found {
+                Some(i) => self.spec.as_mut().expect("set up by spec_init").rows_cgraphs[si].remove(i).1,
+                None => {
+                    // SAFETY of the capture: it reads the stash and writes the
+                    // states at the addresses in `key`; a graph is replayed
+                    // only for the same addresses.
+                    let stream = &self.states[si].stream;
+                    airun_cuda::Graph::begin_capture(stream)?;
+                    let queued = self.commit_rows_device(si, rows, t, accept);
+                    let ended = airun_cuda::Graph::end_capture(stream);
+                    queued?;
+                    ended?
+                }
+            };
+            let launched = g.launch(&self.states[si].stream);
+            let list = &mut self.spec.as_mut().expect("set up by spec_init").rows_cgraphs[si];
+            if list.len() >= ROWS_COMMIT_GRAPHS {
+                list.remove(0);
+            }
+            list.push((key, g));
+            launched?;
+        }
+        Ok(())
+    }
+
+    /// What a [`Self::commit_rows`] graph of shard `si` depends on: the
+    /// rows' token count, each row's accepted count and the addresses of the
+    /// states it writes (a slot's buffers move when slots swap).
+    fn commit_rows_key(&self, si: usize, rows: &[(usize, Vec<u32>)], t: usize, accept: &[(usize, u32)])
+        -> Result<Vec<u64>> {
+        let cfg = &self.model.config;
+        let st = &self.states[si];
+        let mut key = vec![t as u64];
+        key.extend(accept.iter().map(|&(m, _)| m as u64));
+        if let Some(pc) = &cfg.ple {
+            if cfg.hc.is_some() && st.layers.contains(&pc.layer) {
+                let ps = st.hc.as_ref().and_then(|h| h.ple.as_ref())
+                    .ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
+                for (slot, _) in rows {
+                    key.push(if *slot == self.active_slot { ps.hist.as_ptr() as u64 } else {
+                        self.slots[*slot].ple_hist.as_ref().ok_or_else(|| CoreError::Other(
+                            format!("slot {slot} has no PLE history")))?.as_ptr() as u64
+                    });
+                }
+            }
+        }
+        if let Some(stash) = self.sp().ple_stash.as_ref() {
+            key.push(stash.as_ptr() as u64);
+        }
+        for (local, sh) in st.stash.iter().enumerate() {
+            let Some(sh) = sh else { continue };
+            if !matches!(self.model.layers[st.layers[local]].block, Block::Linear(_)) {
+                continue;
+            }
+            key.push(sh.raw.as_ptr() as u64);
+            for (slot, _) in rows {
+                if let LayerState::Delta { state, conv } = self.slot_state(*slot, si, local) {
+                    key.push(state.as_ptr() as u64);
+                    key.push(conv.as_ptr() as u64);
+                }
+            }
+        }
+        Ok(key)
+    }
+
+    /// [`Self::commit_rows`] on shard `si` alone, on its stream.
+    fn commit_rows_device(&self, si: usize, rows: &[(usize, Vec<u32>)], t: usize, accept: &[(usize, u32)])
+        -> Result<()> {
         let cfg = &self.model.config;
         let ssm = cfg.ssm.as_ref().expect("speculation runs on hybrids");
         let silu = std::env::var("AIRUN_SSM_NO_CONV_SILU").is_err();
         let reverse = std::env::var("AIRUN_SSM_CONV_REVERSE").is_ok();
         let (qd, kd, vd, nv) = (ssm.qkv_dim(), ssm.k_dim(), ssm.v_dim(), ssm.n_v_heads);
-        for (si, st) in self.states.iter().enumerate() {
+        {
+            let st = &self.states[si];
             device::set_device(st.device)?;
             // Each slot's PLE convolution history, over its accepted rows only
             // (the verify left them as they were; see run_ple).

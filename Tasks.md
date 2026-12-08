@@ -19,6 +19,11 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B `serve --parallel 4`: batched MTP (one draft a row) on by default for qwen4exp, its delta-net commit captured as a graph per GPU, and decode-sized PLE gathers (up to 256 rows) read on 64 handles
+  - 3 GPUs, temp 0.7, summed: 2 streams 120 -> 153 tok/s, 3 streams 157 -> 180, 4 streams 188 -> 199; 4 x 30k tokens about even; commit 4.3 -> 0.16 ms host a step; graphed and launch-by-launch commits give identical text; with f32 paths the batched verify's greedy text equals one request at a time; selftest 430/430 and cargo test pass.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | The load printed "layer split taken from --tensor-split" when the MoE expert planner chose the split (`SplitMode::Experts`), with no --tensor-split given
+
 [X] - commit `6f4780a` | `Dspofu` - `Claude` | `/v1/chat/completions` with `stream: true` sent `tool_calls` in one chunk at the end; XML-form calls now stream as OpenAI does (id and name first, then `function.arguments` in pieces)
   - Arguments match the non-stream parse (unit tests feed replies byte by byte: long strings, numbers, objects, null/"nada", trailing newlines, several calls, JSON form between XML, cuts by length); live: 131-146 tool chunks for a ~550-character argument. Non-stream, Responses and Messages unchanged.
 

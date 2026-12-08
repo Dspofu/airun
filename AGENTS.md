@@ -30,7 +30,7 @@ airun is built for the **Qwen family**. Architectures (`general.architecture`):
 |---|---|---|
 | `qwen35` | Dense hybrid Qwen3.5 / Qwen3.8 (e.g. 27B) | main focus: MTP, vision, `--parallel`, NVFP4 |
 | `qwen35moe` | Qwen3.5 / Qwen3.8 MoE (e.g. 35B-A3B) | complete |
-| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete; `--parallel` batches rows; MTP in single-stream decode |
+| `qwen4exp` | Qwen4 Flash-Next, Qwen4-35B-A3B (hyper-connections, PLE, QSA) | complete; `--parallel` batches rows; MTP alone and in batched rows |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | same hybrid block |
 | `qwen3` | Dense Qwen3 | complete |
 | `qwen2`, `llama` | same block layout | works, lightly tested |
@@ -537,7 +537,11 @@ Every one of these has already produced a wrong conclusion here.
   runs: by default each fault read 128 KiB around its row, ~1 GiB of drive
   reads per 512-token chunk (`AIRUN_NO_PLE_ADVICE=1` restores that). Cold,
   prefill then follows the drive's random reads (a SATA SSD tops out at ~10k
-  a second, ~750 tok/s). When free RAM holds the table besides
+  a second, ~750 tok/s). Gathers of up to `PLE_READ_ROWS` (256: a decode
+  step, a verify, batched rows) are positional reads on `PLE_READ_THREADS`
+  (64) handles instead: on a DRAM-less NVMe 64 rows cost ~0.8 ms of every
+  4-row step (GPU idle), 128 rows of a batched verify ~1.35 (~1.7 through the
+  mapping). When free RAM holds the table besides
   `--ram-reserve`, `PleTable::warm` copies it into the process's memory in
   the background after load and gathers read the copied prefix
   (`AIRUN_NO_PLE_WARM=1` skips it). Free RAM (`disk::available_ram`) is the
@@ -767,10 +771,16 @@ Every one of these has already produced a wrong conclusion here.
   slot's tokens (refilled before every graph replay). Qwen4-35B-A3B, 4
   streams: 62 -> ~133 tok/s summed (with the slow-link plan below). A batched
   verify runs there too (PLE convolution and QSA per row over the row's
-  tokens, the PLE history advanced at the commit), but it costs more than the
-  drafts save (3 rows x 2 tokens ~43 ms against a ~20 ms plain step at 63-74%
-  acceptance), so on PLE models `rows_draft` is 0 unless `AIRUN_ROWS_DRAFT`
-  sets it, and MTP runs when a request decodes alone.
+  tokens, the PLE history advanced at the commit), one draft a row
+  (`ROWS_DRAFT_PLE`; `AIRUN_ROWS_DRAFT` overrides). Its delta-net commit
+  (`commit_rows`) is a graph per GPU keyed by the accepted counts and the
+  state addresses: launch by launch it was ~4.3 ms of host time a 4-row step
+  and the drafts lost. Qwen4-35B-A3B, 3 GPUs, temperature 0.7, summed: 2 rows
+  120 -> 153 tok/s, 3 rows 157 -> 180, 4 rows 188 -> 199 (4-row verify ~29 ms
+  against a ~20 ms plain step, ~80% of drafts kept); 4 conversations at 30k
+  tokens about even. With `AIRUN_MATVEC_F32=1 AIRUN_MOE_F32=1` its greedy text
+  matched one request at a time over 300 tokens (4 prompts), where plain
+  batched steps flip near-ties within ~150 characters.
   `AIRUN_NO_HC_ROWS=1` goes back to turns of `TURN_DECODE` (200 ms) solo
   (`take_turn`). Several rows compute their activations in int8 where one row
   stays f32, so a row's logits differ from one at a time (up to ~6 on Qwen4,

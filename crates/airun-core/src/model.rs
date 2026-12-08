@@ -600,8 +600,14 @@ impl PleRamCopy {
 }
 
 /// Rows a gather reads with `PleTable::reader`; more go through the mapping
-/// with the page prefetch.
-const PLE_READ_ROWS: usize = 64;
+/// with the page prefetch. A batched verify of 4 rows x 2 tokens gathers 128:
+/// through the mapping ~1.7 ms, with the reader ~1.35 (Qwen4-35B-A3B, table
+/// on a DRAM-less NVMe).
+const PLE_READ_ROWS: usize = 256;
+
+/// The reader's threads, each with a handle of its own: the reads it has in
+/// flight. 64 rows on 16 threads took ~0.95 ms, on 64 ~0.8.
+const PLE_READ_THREADS: usize = 64;
 
 /// Rows the gather threads keep in flight. More only contended on the
 /// working-set lock their page faults take (128 measured slower than 32).
@@ -1017,7 +1023,7 @@ impl Model {
                 let row_bytes = p.head_dim / layout.elements as usize * layout.bytes as usize;
                 // AIRUN_PLE_MAP=1 reads every gather through the mapping.
                 let reader = (!std::env::var("AIRUN_PLE_MAP").is_ok_and(|v| v.trim() == "1"))
-                    .then(|| crate::expert_reader::ExpertReader::new(&gguf.shard_paths(), 16).ok()).flatten();
+                    .then(|| crate::expert_reader::ExpertReader::new(&gguf.shard_paths(), PLE_READ_THREADS).ok()).flatten();
                 advise_random(gguf.tensor_bytes(&info)?);
                 let scale = global_scale_of(gguf, "per_layer_token_embd.weight");
                 Some(PleTable { file: Arc::clone(gguf), info, row_bytes, head_dim: p.head_dim, scale,
