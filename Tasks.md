@@ -19,10 +19,10 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4 QSA layers: block scores of a prompt chunk tiled in shared memory, and attention through each token's selected cells on the tensor cores (decode, MTP verify, short messages, prompt chunks deep in a conversation) instead of the masked kernels that walk the whole context
+[X] - commit `289fb96` | `Dspofu` - `Claude` | Qwen4 QSA layers: block scores of a prompt chunk tiled in shared memory, and attention through each token's selected cells on the tensor cores (decode, MTP verify, short messages, prompt chunks deep in a conversation) instead of the masked kernels that walk the whole context
   - 3 GPUs, serve --draft 6 --parallel 4: prompts of 32.9k/116k tokens ~6100/~4470 -> ~7130/~7490 tok/s; greedy decode with 32.9k/116k tokens of context ~139/~108 -> ~162/~145 (AIRUN_NO_QSA_SPARSE=1 against default); next-token logprobs as close to the FP32 kernel as the masked fp16 path; selftest 459/459 and cargo test pass.
 
-[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B NVFP4 on 3 GPUs: faster prefill and decode (twin GPUs share the layers the fast one leaves; the prompt handoff goes through pinned RAM on streams of its own, each chunk's graph uploaded ahead and the next chunk's inputs queued before the copy out; staged prompt embeddings; int8 grouped kernels for NVFP4 experts; the MTP head's BF16 experts as Q8_0; short and few-row kernels for decode, verify and batched steps)
+[X] - commit `289fb96` | `Dspofu` - `Claude` | Qwen4-35B-A3B NVFP4 on 3 GPUs: faster prefill and decode (twin GPUs share the layers the fast one leaves; the prompt handoff goes through pinned RAM on streams of its own, each chunk's graph uploaded ahead and the next chunk's inputs queued before the copy out; staged prompt embeddings; int8 grouped kernels for NVFP4 experts; the MTP head's BF16 experts as Q8_0; short and few-row kernels for decode, verify and batched steps)
   - serve --draft 6 --parallel 4, prompts of 13.8k/32.9k/14k tokens: 2685/3444/3500 -> ~4200/~6100/~5900 tok/s; one stream 151 -> 182 tok/s, four summed ~193 (unchanged); greedy text identical with the new prompt paths on and off, perplexity 2.13 -> 2.12; selftest 447/447 and cargo test pass.
 
 [X] - commit `7c7b1f8` | `Dspofu` - `Claude` | Prompts on a split over GPUs: each GPU's part of a chunk captured into a CUDA graph and launched once, so the GPUs overlap chunks instead of taking turns (the host blocked on a full launch queue)
