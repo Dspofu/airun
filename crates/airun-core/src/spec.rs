@@ -1302,7 +1302,7 @@ impl Runtime {
     /// rows already in `spec.h`. Leaves the head's normed output rows in xb of
     /// the output device and returns the greedy pick after the last row.
     fn mtp_run(&mut self, tokens: &[u32], pos0: usize) -> Result<u32> {
-        if tokens.len() == 1 && !graphs_disabled() {
+        if tokens.len() == 1 && !graphs_disabled() && !self.uploads_experts() {
             return self.mtp_run_graphed(tokens[0], pos0);
         }
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -1864,7 +1864,7 @@ impl Runtime {
         self.kv_loan_guard(self.n_past + tokens.len())?;
         let n = tokens.len();
         self.kick_cpu_experts(n);
-        let full = n == self.draft_now() + 1 && !graphs_disabled();
+        let full = n == self.draft_now() + 1 && !graphs_disabled() && !self.uploads_experts();
         // Graphed, in pieces (AIRUN_NO_VERIFY_SHARD_GRAPHS=1 issues a verify
         // split across GPUs launch by launch).
         if full && (self.states.len() == 1 || !shard_graphs_disabled()) {
@@ -2255,7 +2255,7 @@ impl Runtime {
                     k = self.draft_now();
                 }
                 let room = k.min(self.ctx.saturating_sub(p + committed + 1));
-                if ended.is_none() && room == k && k > 0 && !graphs_disabled() {
+                if ended.is_none() && room == k && k > 0 && !graphs_disabled() && !self.uploads_experts() {
                     let mut toks = input[1..committed].to_vec();
                     toks.push(next);
                     drafts = self.advance_graphed(&toks, p + 1, t)?;

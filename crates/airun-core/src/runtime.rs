@@ -2139,6 +2139,14 @@ impl Runtime {
     /// Whether greedy decode can run as a [`ChainGraph`]: where the graphed
     /// step runs, and not on a hybrid, whose recurrent state would absorb a
     /// speculative step that the end of a generation then throws away.
+    /// Whether a MoE layer uploads its missed experts from the host (the
+    /// expert cache with experts read from the file): it reads the routing
+    /// back mid-pass, which a captured graph cannot hold (the capture fails
+    /// with cudaErrorStreamCaptureInvalidated).
+    pub(crate) fn uploads_experts(&self) -> bool {
+        self.states.iter().any(|s| s.moe.as_ref().is_some_and(|m| m.upload.is_some()))
+    }
+
     fn chain_eligible(&self) -> bool {
         self.states.len() == 1
             && !graphs_disabled()
