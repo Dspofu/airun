@@ -231,6 +231,12 @@ impl QsaCache {
 const QSA_RING: usize = 64;
 /// Queries scored and selected per launch in a batch, bounding the scores.
 const QSA_GROUP: usize = 64;
+/// QSA batches of fewer tokens (a verify, a short message) attend through
+/// each query's cell list (qsa::attention) at any depth, so a captured verify
+/// replays at every position; larger ones once the context before them is
+/// twice the budget, below which the masked flash kernel (which walks the
+/// whole context) is the faster.
+const QSA_LIST_MIN_TOKENS: usize = 64;
 
 /// Indexer scratch for the sparse attention layers of one device.
 struct QsaScratch {
@@ -240,9 +246,11 @@ struct QsaScratch {
     /// Block scores, [QSA_GROUP][max_blocks].
     scores: DeviceBuffer<f32>,
     max_blocks: usize,
-    /// Decode: [count - 1, cells...], what attention_split_sel reads.
+    /// Decode: [count - 1, cells...], what qsa::attention (or
+    /// attention_split_sel) reads.
     list: DeviceBuffer<i32>,
-    /// Batches: [b][words] bits of the cells each query sees.
+    /// Batches: [b][words] bits of the cells each query sees, or each
+    /// query's cell list as for `list` (qsa::attention).
     mask: DeviceBuffer<u32>,
     words: usize,
 }
@@ -539,6 +547,108 @@ struct QAct {
     fp4_valid: std::cell::Cell<bool>,
 }
 
+/// A prompt chunk's residual on its way between GPUs (Runtime::handoff_staged).
+/// Without peer access cudaMemcpyPeerAsync stages the copy through RAM itself,
+/// and the driver held the next launch on the receiving stream (a whole shard's
+/// graph) until the sender had finished the chunk: the host thread waited in
+/// cudaGraphLaunch, so it queued the GPUs one at a time and a 3-GPU prefill ran
+/// them in turn, each idle two thirds of the time. Here the sender copies its
+/// rows out of x on its stream and goes on; a stream of its own takes them to
+/// RAM; one on the receiver brings them in beside its work on the chunk before.
+/// The host never waits.
+struct Handoff {
+    /// The rows this GPU passes on (not on the last GPU).
+    out: Option<DeviceBuffer<f32>>,
+    /// Their copy in RAM and the stream that makes it, when the next GPU has
+    /// no peer access to this one.
+    host: Option<(airun_cuda::PinnedBuffer<f32>, Stream)>,
+    /// The rows it receives, and the stream that copies them in (on a GPU in
+    /// the middle; the last receives on its own stream, straight into x).
+    inp: Option<(DeviceBuffer<f32>, Stream)>,
+    /// `out` holds this chunk's rows.
+    ready: airun_cuda::Event,
+    /// `host` holds them, and the copy has read `out`.
+    in_host: airun_cuda::Event,
+    /// The copy from the GPU before landed, and has read its `out` or `host`.
+    landed: airun_cuda::Event,
+    /// `inp` went into x.
+    taken: airun_cuda::Event,
+    /// Uploads a prompt chunk's graph while the GPU's stream is still busy
+    /// (see Runtime::queue_forward_graphed).
+    graph_up: Stream,
+    /// On the GPU that embeds the prompt: where its chunk inputs land first.
+    early: Option<EarlyInputs>,
+}
+
+/// A prompt chunk's embedding and PLE rows, uploaded on a stream of their own
+/// while the GPU still runs the chunk before, then copied into place on its
+/// stream right before the chunk. Queued behind that chunk on the GPU's
+/// stream, the 25 MB of a 2048-token chunk waited for the link it shares with
+/// the handoff to the next GPU: ~50 ms a chunk, the GPU idle, on PCIe x1.
+struct EarlyInputs {
+    stream: Stream,
+    /// Each buffer, and an event the GPU's stream records once it has copied
+    /// the last rows out, so the next chunk's may land.
+    embed: Option<(DeviceBuffer<u8>, airun_cuda::Event)>,
+    ple: Option<(DeviceBuffer<f32>, airun_cuda::Event)>,
+}
+
+impl Handoff {
+    /// The buffers of shard `si` of `devices` (the placement's GPUs in order)
+    /// for chunks of up to `rows` x `width`; None if RAM cannot be pinned for
+    /// them, and the chunks take the decode path.
+    /// `embed_bytes` and `ple_floats` size [`EarlyInputs`] on a GPU that
+    /// stages them (0: none).
+    fn new(devices: &[i32], si: usize, rows: usize, width: usize, embed_bytes: usize, ple_floats: usize)
+        -> Result<Option<Self>> {
+        let dev = devices[si];
+        let next = devices.get(si + 1).copied();
+        let peer = next.is_some_and(|n| device::can_access_peer(dev, n).unwrap_or(false)
+            && device::can_access_peer(n, dev).unwrap_or(false));
+        let host = match next {
+            Some(_) if !peer => match airun_cuda::PinnedBuffer::new(rows * width) {
+                Ok(h) => Some((h, Stream::new(dev)?)),
+                Err(_) => return Ok(None),
+            },
+            _ => None,
+        };
+        Ok(Some(Self {
+            out: if next.is_some() { Some(DeviceBuffer::new(dev, rows * width)?) } else { None },
+            host,
+            inp: if si > 0 && next.is_some() {
+                Some((DeviceBuffer::new(dev, rows * width)?, Stream::new(dev)?))
+            } else {
+                None
+            },
+            ready: airun_cuda::Event::new()?,
+            in_host: airun_cuda::Event::new()?,
+            landed: airun_cuda::Event::new()?,
+            taken: airun_cuda::Event::new()?,
+            graph_up: Stream::new(dev)?,
+            early: if embed_bytes + ple_floats > 0 {
+                Some(EarlyInputs {
+                    stream: Stream::new(dev)?,
+                    embed: if embed_bytes > 0 {
+                        Some((DeviceBuffer::new(dev, embed_bytes)?, airun_cuda::Event::new()?))
+                    } else {
+                        None
+                    },
+                    ple: if ple_floats > 0 {
+                        Some((DeviceBuffer::new(dev, ple_floats)?, airun_cuda::Event::new()?))
+                    } else {
+                        None
+                    },
+                })
+            } else {
+                None
+            },
+        }))
+    }
+}
+
+/// Rows from which a handoff goes through [`Handoff`]: prompt chunks.
+const HANDOFF_STAGE_MIN: usize = 256;
+
 /// Everything that lives on one GPU.
 struct DeviceState {
     device: i32,
@@ -557,6 +667,8 @@ struct DeviceState {
     /// rows it passes on, and the rows it received have been copied in.
     sent: airun_cuda::Event,
     copied: airun_cuda::Event,
+    /// Prompt chunks' handoffs, on a split (see [`Handoff`]).
+    hand: Option<Handoff>,
 
     x: DeviceBuffer<f32>,
     xb: DeviceBuffer<f32>,
@@ -607,6 +719,75 @@ struct DeviceState {
     /// Per layer, parallel to `states`; allocated for delta-net layers once
     /// speculative decoding starts.
     stash: Vec<Option<DeltaStash>>,
+    /// On the embedding's GPU, with the table in RAM: a prompt chunk's rows.
+    embed_stage: Option<EmbedStage>,
+}
+
+/// A prompt chunk's embedding rows, gathered on the host from the pinned
+/// table and uploaded in one copy (see [`Runtime::embed_stage`]). Read row by
+/// row through the mapping, 2048 BF16 rows took the embedding kernel ~24 ms a
+/// chunk on a GPU behind PCIe x1; one copy of the same 8 MiB is ~2.5 ms.
+struct EmbedStage {
+    host: std::cell::RefCell<airun_cuda::PinnedBuffer<u8>>,
+    dev: DeviceBuffer<u8>,
+    /// 0, 1, ..., b - 1: the staged rows' ids in `dev`.
+    iota: DeviceBuffer<i32>,
+    /// Recorded after the copy, so the host does not refill `host` while the
+    /// previous chunk's upload is still queued.
+    uploaded: airun_cuda::Event,
+    /// How many rows are staged for the next embedding, 0 for none.
+    staged: std::cell::Cell<usize>,
+}
+
+/// Prompt chunks from this many tokens stage their embedding rows (see
+/// [`EmbedStage`]); smaller passes (a decode step, an MTP verify, batched
+/// rows) read the few rows they need through the mapping, also from graphs.
+const EMBED_STAGE_MIN: usize = 64;
+
+/// AIRUN_NO_HANDOFF_STAGE=1 queues a prompt chunk's copy between GPUs on the
+/// receiver's stream, as for a decode step (see [`Handoff`]).
+fn handoff_stage_on() -> bool {
+    std::env::var("AIRUN_NO_HANDOFF_STAGE").map_or(true, |v| v.trim() == "0")
+}
+
+/// AIRUN_HANDOFF_DMA=1 copies a prompt chunk's rows to RAM on the GPU's copy
+/// engine rather than with a kernel (see ops::copy_to_mapped).
+fn handoff_dma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AIRUN_HANDOFF_DMA").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// AIRUN_NO_EARLY_INPUTS=1 uploads a prompt chunk's embedding and PLE rows on
+/// the first GPU's stream, ahead of its part, rather than beside the previous
+/// chunk's (see [`EarlyInputs`]).
+fn early_inputs_on() -> bool {
+    std::env::var("AIRUN_NO_EARLY_INPUTS").map_or(true, |v| v.trim() == "0")
+}
+
+/// Experiment: AIRUN_GRAPH_UPDATE=1 updates the previous prompt chunk's graph
+/// rather than instantiating each chunk's anew (Graph::end_capture_into),
+/// which skips the new graph's upload. Same text, speed within noise: off.
+fn graph_update_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AIRUN_GRAPH_UPDATE").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// AIRUN_PIPE_TRACE=1 prints, after each prompt split over GPUs, when each
+/// GPU ran its part of each chunk and each handoff copy, from CUDA events (a
+/// profiler changes how the host gets ahead of the GPUs).
+fn pipe_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AIRUN_PIPE_TRACE").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// What [`pipe_trace_on`] collects.
+#[derive(Default)]
+struct PipeTrace {
+    /// Per device, an event recorded on an idle stream when the trace began.
+    origin: Vec<(i32, airun_cuda::Event)>,
+    /// Chunk, what, device, and the events around it.
+    marks: Vec<(usize, &'static str, i32, airun_cuda::Event, airun_cuda::Event)>,
+    chunk: usize,
 }
 
 /// A layer-by-layer prompt pass's VRAM copies of host-side experts, on one
@@ -949,6 +1130,18 @@ pub struct Runtime {
     /// Per shard, the last prompt chunks' graphs (queue_forward_graphed),
     /// each with an event recorded after its launch, kept until it has run.
     prefill_graphs: Vec<std::collections::VecDeque<(airun_cuda::Graph, airun_cuda::Event)>>,
+    /// The prompt chunk slot_begin queues after the current one, so that
+    /// queue_forward_graphed stages its inputs early ([`Self::prefetch_inputs`]).
+    pub(crate) next_chunk: Option<Vec<i32>>,
+    /// The tokens whose embedding and PLE rows (the flags) prefetch_inputs put
+    /// in the first GPU's EarlyInputs, and the position they go at: only the
+    /// step right after may use them.
+    prefetched: Option<(Vec<i32>, bool, bool, usize)>,
+    /// The chunk being queued had the next one's inputs prefetched: the first
+    /// GPU's copy out then goes on its copy engine (see handoff_staged).
+    dma_out: std::cell::Cell<bool>,
+    /// AIRUN_PIPE_TRACE's events.
+    pipe: std::cell::RefCell<PipeTrace>,
     /// Prompt chunks failed to capture PREFILL_GRAPH_TRIES times; they are
     /// launched kernel by kernel since.
     prefill_graph_off: bool,
@@ -1335,14 +1528,16 @@ impl Runtime {
             let qsa_scratch = match (&cfg.indexer, shard.layers.iter().filter_map(|&l| qsa_ratio(cfg, l, ctx)).min()) {
                 (Some(ix), Some(ratio)) => {
                     let max_blocks = ctx / ratio;
-                    let words = ctx.div_ceil(32);
+                    let width = shard.layers.iter().filter_map(|&l| qsa_ratio(cfg, l, ctx)).map(|r| ix.width(r))
+                        .max().unwrap_or(0);
+                    // A row also holds a batch query's cell list (qsa::attention).
+                    let words = ctx.div_ceil(32).max(1 + width);
                     Some(QsaScratch {
                         q: DeviceBuffer::new(dev, b * ix.heads * ix.dim)?,
                         k: DeviceBuffer::new(dev, b * ix.dim)?,
                         scores: DeviceBuffer::new(dev, QSA_GROUP.min(b) * max_blocks)?,
                         max_blocks,
-                        list: DeviceBuffer::new(dev, 1 + shard.layers.iter()
-                            .filter_map(|&l| qsa_ratio(cfg, l, ctx)).map(|r| ix.width(r)).max().unwrap_or(0))?,
+                        list: DeviceBuffer::new(dev, 1 + width)?,
                         mask: DeviceBuffer::new(dev, b * words)?,
                         words,
                     })
@@ -1363,9 +1558,29 @@ impl Runtime {
             } else {
                 None
             };
+            let embed_stage = match &model.token_embd_host {
+                Some(_) if shard.hosts_embedding && b >= EMBED_STAGE_MIN
+                    && std::env::var("AIRUN_NO_EMBED_STAGE").map_or(true, |v| v.trim() == "0") => {
+                    let rb = model.token_embd.row_bytes;
+                    let iota: Vec<i32> = (0..b as i32).collect();
+                    let ids = DeviceBuffer::new(dev, b)?;
+                    ids.copy_from_host_at(0, &iota, &stream)?;
+                    stream.synchronize()?;
+                    Some(EmbedStage {
+                        host: std::cell::RefCell::new(airun_cuda::PinnedBuffer::new(b * rb)?),
+                        dev: DeviceBuffer::new(dev, b * rb)?,
+                        iota: ids,
+                        uploaded: airun_cuda::Event::new()?,
+                        staged: std::cell::Cell::new(0),
+                    })
+                }
+                _ => None,
+            };
+            let embed_bytes = if embed_stage.is_some() { b * model.token_embd.row_bytes } else { 0 };
             states.push(DeviceState {
                 device: dev,
                 staged: None,
+                embed_stage,
                 ffn_cpu,
                 stream,
                 side: Stream::new(dev)?,
@@ -1373,6 +1588,17 @@ impl Runtime {
                 join: airun_cuda::Event::new()?,
                 sent: airun_cuda::Event::new()?,
                 copied: airun_cuda::Event::new()?,
+                hand: if placement.shards.len() > 1 && b >= HANDOFF_STAGE_MIN && handoff_stage_on() {
+                    let devices: Vec<i32> = placement.shards.iter().map(|s| s.device).collect();
+                    let ple_floats = match &cfg.ple {
+                        Some(p) if shard.layers.contains(&p.layer) => b * p.n_heads() * p.head_dim,
+                        _ => 0,
+                    };
+                    let (embed_bytes, ple_floats) = if early_inputs_on() { (embed_bytes, ple_floats) } else { (0, 0) };
+                    Handoff::new(&devices, states.len(), b, hc_width, embed_bytes, ple_floats)?
+                } else {
+                    None
+                },
                 x: DeviceBuffer::new(dev, b * hc_width)?,
                 xb: DeviceBuffer::new(dev, b * cfg.n_embd)?,
                 xb2: DeviceBuffer::new(dev, b * cfg.n_embd)?,
@@ -1448,6 +1674,10 @@ impl Runtime {
             rows_last: 0,
             mixed_graph_off: false,
             prefill_graphs: Vec::new(),
+            next_chunk: None,
+            prefetched: None,
+            dma_out: std::cell::Cell::new(false),
+            pipe: Default::default(),
             prefill_graph_off: false,
             prefill_graph_fails: 0,
             turn_snap: None,
@@ -1753,7 +1983,7 @@ impl Runtime {
         let n = tokens.len();
         if n > self.max_batch || self.n_past + n > self.ctx {
             return Err(CoreError::Other(format!(
-                "{n} tokens at position {} do not fit a batch of {} and a context of {};                  raise --batch-size or --ctx-size", self.n_past, self.max_batch, self.ctx)));
+                "{n} tokens at position {} do not fit a batch of {} and a context of {}; raise --batch-size or --ctx-size", self.n_past, self.max_batch, self.ctx)));
         }
         if let Some(sp) = self.spec.as_mut() {
             sp.synced = false;
@@ -2237,6 +2467,9 @@ impl Runtime {
         // Decode goes through a captured CUDA graph where possible: a step is
         // hundreds of tiny launches, and issuing them one by one measured
         // ~40% of a decode step as GPU idle time on a 1.7B.
+        if tokens.len() < PREFILL_GRAPH_MIN {
+            self.pipe_flush()?;
+        }
         if tokens.len() == 1 && !graphs_disabled()
             && !self.states.iter().any(|s| s.moe.as_ref().is_some_and(|m| m.upload.is_some())) {
             return self.forward_decode_graphed(tokens[0]);
@@ -2246,8 +2479,12 @@ impl Runtime {
         let positions: Vec<i32> = (0..n).map(|i| (self.n_past + i) as i32).collect();
         let token_ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let issued = host_timing().then(std::time::Instant::now);
+        // Rows prefetched for these tokens serve only this step.
+        let pre = self.prefetched.take().filter(|p| p.0 == token_ids && p.3 == self.n_past)
+            .map_or((false, false), |p| (p.1, p.2));
         if n >= PREFILL_GRAPH_MIN && self.prefill_graphable() {
-            self.queue_forward_graphed(&token_ids, &positions)?;
+            self.queue_forward_graphed(&token_ids, &positions, pre)?;
+            self.pipe.borrow_mut().chunk += 1;
         } else {
             self.queue_forward(&token_ids, &positions)?;
         }
@@ -2893,12 +3130,15 @@ impl Runtime {
     /// them pipeline (three GPUs: each busy 17-50% of a prefill). The tokens,
     /// positions and PLE rows are queued ahead of the graph, from the host.
     /// A chunk whose capture fails is launched kernel by kernel.
-    fn queue_forward_graphed(&mut self, token_ids: &[i32], positions: &[i32]) -> Result<()> {
+    /// `pre`: the embedding and PLE rows of these tokens are already in the
+    /// first GPU's EarlyInputs ([`Self::prefetch_inputs`]).
+    fn queue_forward_graphed(&mut self, token_ids: &[i32], positions: &[i32], pre: (bool, bool)) -> Result<()> {
         let upto = positions.iter().max().map_or(0, |&p| p.max(0) as usize + 1);
         self.kv_loan_guard(upto)?;
+        let next = self.next_chunk.take();
         // As in queue_forward_with: the previous batch's PLE upload must have
-        // read the pinned rows refilled below.
-        for st in &self.states {
+        // read the pinned rows refilled below (prefetched rows are not).
+        for st in self.states.iter().filter(|_| !pre.1) {
             if let Some(ps) = st.hc.as_ref().and_then(|h| h.ple.as_ref()) {
                 ps.uploaded.synchronize()?;
             }
@@ -2921,7 +3161,20 @@ impl Runtime {
                 }
                 st.positions.copy_from_host_at(0, positions, &st.stream)?;
             }
-            self.shard_ple(si, token_ids, true, true)?;
+            let up0 = if si == 0 { self.pipe_mark(self.states[0].device, &self.states[0].stream)? } else { None };
+            if si == 0 {
+                self.take_inputs(token_ids.len(), pre)?;
+                if !pre.0 {
+                    self.embed_stage(token_ids)?;
+                }
+            }
+            if !(si == 0 && pre.1) {
+                self.shard_ple(si, token_ids, true, true)?;
+            }
+            if si == 0 {
+                let up1 = self.pipe_mark(self.states[0].device, &self.states[0].stream)?;
+                self.pipe_span("upload", self.states[0].device, up0, up1);
+            }
             let last = si + 1 == self.states.len();
             let mut graphed = !self.prefill_graph_off;
             if graphed {
@@ -2935,17 +3188,34 @@ impl Runtime {
                 if queued.is_ok() && last {
                     queued = self.shard_output(n, &cfg);
                 }
-                let ended = airun_cuda::Graph::end_capture(&self.states[si].stream);
+                // The newest graph of the shard takes this chunk's work when
+                // it has the same shape, so a chunk usually has nothing to
+                // instantiate or upload (see airun_capture_end_update).
+                let ended = match self.prefill_graphs[si].back().filter(|_| graph_update_on()) {
+                    Some((prev, _)) => airun_cuda::Graph::end_capture_into(&self.states[si].stream, prev),
+                    None => airun_cuda::Graph::end_capture(&self.states[si].stream).map(Some),
+                };
                 match queued.and_then(|_| Ok(ended?)) {
-                    Ok(g) => {
+                    Ok(fresh) => {
                         let st = &self.states[si];
+                        if let (Some(g), Some(h)) = (fresh.as_ref(), st.hand.as_ref()) {
+                            let u0 = self.pipe_mark(st.device, &h.graph_up)?;
+                            g.upload(&h.graph_up)?;
+                            let u1 = self.pipe_mark(st.device, &h.graph_up)?;
+                            self.pipe_span("gup", st.device, u0, u1);
+                        }
+                        if let Some(g) = fresh {
+                            self.prefill_graphs[si].push_back((g, airun_cuda::Event::new()?));
+                        }
+                        let (g, ran) = self.prefill_graphs[si].back().expect("pushed above or updated");
+                        let a = self.pipe_mark(st.device, &st.stream)?;
                         g.launch(&st.stream)?;
-                        let ran = airun_cuda::Event::new()?;
+                        let b = self.pipe_mark(st.device, &st.stream)?;
+                        self.pipe_span("graph", st.device, a, b);
                         ran.record(&st.stream)?;
-                        let kept = &mut self.prefill_graphs[si];
-                        kept.push_back((g, ran));
                         // A graph is destroyed once it has run; the host is
                         // rarely more than a chunk ahead of a GPU.
+                        let kept = &mut self.prefill_graphs[si];
                         while kept.len() > 3 {
                             let (g, ran) = kept.pop_front().expect("longer than 3");
                             ran.synchronize()?;
@@ -2976,9 +3246,94 @@ impl Runtime {
                     self.shard_output(n, &cfg)?;
                 }
             }
+            if si == 0 {
+                // Before this chunk's copy out is queued (handoff of shard 1).
+                let fetched = match next.as_deref() {
+                    Some(nx) if self.states.len() > 1 => self.prefetch_inputs(token_ids, nx)?,
+                    _ => false,
+                };
+                self.dma_out.set(fetched);
+            }
             if let Some(t) = t {
                 eprintln!("host:   shard {si} queued in {:.2} ms (graph: {graphed})", t.elapsed().as_secs_f64() * 1000.0);
             }
+        }
+        Ok(())
+    }
+
+    /// Queues the next prompt chunk's embedding and PLE rows into the first
+    /// GPU's EarlyInputs while it runs this chunk, ahead of this chunk's copy
+    /// out: a GPU's copy engine takes copies in the order they were queued,
+    /// and queued behind that copy (~83 ms over a PCIe x1 link) they held the
+    /// next chunk back. Returns whether anything was staged; the next step
+    /// takes the rows with [`Self::take_inputs`] when its tokens are `next`.
+    fn prefetch_inputs(&mut self, this: &[i32], next: &[i32]) -> Result<bool> {
+        let n = next.len();
+        if n < HANDOFF_STAGE_MIN || n > self.max_batch || self.embeds_ready {
+            return Ok(false);
+        }
+        let st = &self.states[0];
+        let Some(e) = st.hand.as_ref().and_then(|h| h.early.as_ref()) else { return Ok(false) };
+        let mut embed = false;
+        if let (Some(es), Some(table), Some((buf, free))) = (&st.embed_stage, &self.model.token_embd_host, e.embed.as_ref()) {
+            let (rb, rows) = (self.model.token_embd.row_bytes, self.model.token_embd.rows);
+            // This chunk's rows have left the pinned buffer.
+            es.uploaded.synchronize()?;
+            {
+                let mut host = es.host.borrow_mut();
+                let (dst, src) = (host.as_mut_slice(), table.as_slice());
+                for (i, &t) in next.iter().enumerate() {
+                    // As the kernel: an id past the table reads row 0.
+                    let t = if t < 0 || t as usize >= rows { 0 } else { t as usize };
+                    dst[i * rb..(i + 1) * rb].copy_from_slice(&src[t * rb..(t + 1) * rb]);
+                }
+            }
+            device::set_device(st.device)?;
+            e.stream.wait_for(free)?;
+            buf.copy_from_host_at(0, &es.host.borrow().as_slice()[..n * rb], &e.stream)?;
+            es.uploaded.record(&e.stream)?;
+            embed = true;
+        }
+        let mut ple = false;
+        if let Some(pc) = self.model.config.ple.as_ref().filter(|p| st.layers.contains(&p.layer)) {
+            if let (Some(ps), Some((buf, free))) = (st.hc.as_ref().and_then(|h| h.ple.as_ref()), e.ple.as_ref()) {
+                ps.uploaded.synchronize()?;
+                // The history does not have this chunk yet.
+                let before: Vec<u32> = this.iter().map(|&t| t as u32).collect();
+                self.ple_fill_after(&before, next)?;
+                device::set_device(st.device)?;
+                let floats = n * pc.n_heads() * pc.head_dim;
+                e.stream.wait_for(free)?;
+                buf.copy_from_host_at(0, &ps.emb_host.borrow().as_slice()[..floats], &e.stream)?;
+                ps.uploaded.record(&e.stream)?;
+                ple = true;
+            }
+        }
+        if embed || ple {
+            self.prefetched = Some((next.to_vec(), embed, ple, self.n_past + this.len()));
+        }
+        Ok(embed || ple)
+    }
+
+    /// The first GPU's stream takes the `n` rows [`Self::prefetch_inputs`]
+    /// staged (embedding with `pre.0`, PLE with `pre.1`) into the buffers the
+    /// chunk's work reads, as embed_stage and ple_upload do with theirs.
+    fn take_inputs(&self, n: usize, pre: (bool, bool)) -> Result<()> {
+        let st = &self.states[0];
+        let Some(e) = st.hand.as_ref().and_then(|h| h.early.as_ref()) else { return Ok(()) };
+        device::set_device(st.device)?;
+        if let (true, Some(es), Some((buf, free))) = (pre.0, &st.embed_stage, e.embed.as_ref()) {
+            st.stream.wait_for(&es.uploaded)?;
+            airun_cuda::copy_d2d(es.dev.as_mut_ptr(), buf.as_ptr(), n * self.model.token_embd.row_bytes, &st.stream)?;
+            free.record(&st.stream)?;
+            es.staged.set(n);
+        }
+        if let (true, Some(pc), Some(ps), Some((buf, free))) =
+            (pre.1, &self.model.config.ple, st.hc.as_ref().and_then(|h| h.ple.as_ref()), e.ple.as_ref()) {
+            st.stream.wait_for(&ps.uploaded)?;
+            let bytes = n * pc.n_heads() * pc.head_dim * std::mem::size_of::<f32>();
+            airun_cuda::copy_d2d(ps.emb.as_mut_ptr(), buf.as_ptr(), bytes, &st.stream)?;
+            free.record(&st.stream)?;
         }
         Ok(())
     }
@@ -2993,7 +3348,65 @@ impl Runtime {
     /// sender from the host, which ran the GPUs strictly in turn: split over
     /// a 5070 Ti and a 5060 Ti (half the SMs), a 4k prompt fell from 3653 to
     /// 2501 tok/s where llama.cpp's pipelined split kept 3514.
+    /// An AIRUN_PIPE_TRACE event on `stream` of `dev`, when tracing.
+    fn pipe_mark(&self, dev: i32, stream: &Stream) -> Result<Option<airun_cuda::Event>> {
+        if !pipe_trace_on() {
+            return Ok(None);
+        }
+        device::set_device(dev)?;
+        let mut pt = self.pipe.borrow_mut();
+        if pt.origin.is_empty() {
+            for st in &self.states {
+                if let Some(h) = st.hand.as_ref() {
+                    device::set_device(st.device)?;
+                    let e = airun_cuda::Event::new()?;
+                    e.record(&h.graph_up)?;
+                    pt.origin.push((st.device, e));
+                }
+            }
+            device::set_device(dev)?;
+        }
+        let e = airun_cuda::Event::new()?;
+        e.record(stream)?;
+        Ok(Some(e))
+    }
+
+    /// Keeps a traced span of the current chunk (see [`Self::pipe_mark`]).
+    fn pipe_span(&self, what: &'static str, dev: i32, a: Option<airun_cuda::Event>, b: Option<airun_cuda::Event>) {
+        if let (Some(a), Some(b)) = (a, b) {
+            let mut pt = self.pipe.borrow_mut();
+            let c = pt.chunk;
+            pt.marks.push((c, what, dev, a, b));
+        }
+    }
+
+    /// Prints and clears the trace once its spans have run.
+    fn pipe_flush(&self) -> Result<()> {
+        let mut pt = self.pipe.borrow_mut();
+        if pt.marks.is_empty() {
+            return Ok(());
+        }
+        let mut rows = Vec::new();
+        for (c, what, dev, a, b) in &pt.marks {
+            b.synchronize()?;
+            let Some((_, o)) = pt.origin.iter().find(|(d, _)| d == dev) else { continue };
+            let at = airun_cuda::Event::elapsed_ms(o, a)?;
+            let len = airun_cuda::Event::elapsed_ms(a, b)?;
+            rows.push((at, *c, *what, *dev, len));
+        }
+        rows.sort_by(|x, y| x.0.total_cmp(&y.0));
+        eprintln!("pipe trace (ms from the first chunk):");
+        for (at, c, what, dev, len) in rows {
+            eprintln!("  {at:9.1}  chunk {c:3}  GPU {dev} {what:6} {len:8.1}");
+        }
+        *pt = PipeTrace::default();
+        Ok(())
+    }
+
     fn handoff(&self, si: usize, n: usize) -> Result<()> {
+        if n >= HANDOFF_STAGE_MIN && self.handoff_staged(si, n)? {
+            return Ok(());
+        }
         let (src, dst) = (&self.states[si - 1], &self.states[si]);
         device::set_device(src.device)?;
         src.sent.record(&src.stream)?;
@@ -3007,6 +3420,75 @@ impl Runtime {
         src.stream.wait_for(&dst.copied)?;
         device::set_device(dst.device)?;
         Ok(())
+    }
+
+    /// [`Self::handoff`] for a prompt chunk, through [`Handoff`]: the sender
+    /// copies its rows into `out` (once the copy of the chunk before has read
+    /// them) and goes on; without peer access its `host` stream takes them to
+    /// RAM. A GPU in the middle copies them into `inp` on a stream of its own,
+    /// beside its work on the chunk before, then into x in stream order; the
+    /// last GPU copies them straight into x. Whether it applied.
+    fn handoff_staged(&self, si: usize, n: usize) -> Result<bool> {
+        let (src, dst) = (&self.states[si - 1], &self.states[si]);
+        let (Some(hs), Some(hd)) = (src.hand.as_ref(), dst.hand.as_ref()) else { return Ok(false) };
+        let Some(out) = hs.out.as_ref() else { return Ok(false) };
+        let width = self.model.config.hc.map_or(1, |h| h.count) * self.model.config.n_embd;
+        if n * width > out.len() {
+            return Ok(false);
+        }
+        let bytes = n * width * std::mem::size_of::<f32>();
+        device::set_device(src.device)?;
+        src.stream.wait_for(if hs.host.is_some() { &hs.in_host } else { &hd.landed })?;
+        airun_cuda::copy_d2d(out.as_mut_ptr(), src.x.as_ptr(), bytes, &src.stream)?;
+        hs.ready.record(&src.stream)?;
+        if let Some((host, send)) = &hs.host {
+            send.wait_for(&hs.ready)?;
+            send.wait_for(&hd.landed)?;
+            let a = self.pipe_mark(src.device, send)?;
+            device::set_device(src.device)?;
+            let dma = handoff_dma() || (si == 1 && self.dma_out.get());
+            if dma {
+                airun_cuda::copy_d2h(host.as_raw(), out.as_ptr(), bytes, send)?;
+            } else {
+                ops::copy_to_mapped(host.device_ptr(src.device)? as *mut std::ffi::c_void, out.as_ptr(), bytes, send)?;
+            }
+            let b = self.pipe_mark(src.device, send)?;
+            self.pipe_span(if dma { "d2h dma" } else { "d2h" }, src.device, a, b);
+            device::set_device(src.device)?;
+            hs.in_host.record(send)?;
+        }
+        device::set_device(dst.device)?;
+        // The rows' copy to bring in, and the event that says it is there.
+        let avail = if hs.host.is_some() { &hs.in_host } else { &hs.ready };
+        let bring = |to: *mut std::ffi::c_void, stream: &Stream| match &hs.host {
+            Some((host, _)) => airun_cuda::copy_h2d(to, host.as_raw(), bytes, stream),
+            None => airun_cuda::copy_peer(to, dst.device, out.as_ptr(), src.device, bytes, stream),
+        };
+        match &hd.inp {
+            Some((inp, copy)) => {
+                copy.wait_for(avail)?;
+                copy.wait_for(&hd.taken)?;
+                let a = self.pipe_mark(dst.device, copy)?;
+                bring(inp.as_mut_ptr(), copy)?;
+                let b = self.pipe_mark(dst.device, copy)?;
+                self.pipe_span("h2d", dst.device, a, b);
+                device::set_device(dst.device)?;
+                hd.landed.record(copy)?;
+                dst.stream.wait_for(&hd.landed)?;
+                airun_cuda::copy_d2d(dst.x.as_mut_ptr(), inp.as_ptr(), bytes, &dst.stream)?;
+                hd.taken.record(&dst.stream)?;
+            }
+            None => {
+                dst.stream.wait_for(avail)?;
+                let a = self.pipe_mark(dst.device, &dst.stream)?;
+                bring(dst.x.as_mut_ptr(), &dst.stream)?;
+                let b = self.pipe_mark(dst.device, &dst.stream)?;
+                self.pipe_span("h2d", dst.device, a, b);
+                device::set_device(dst.device)?;
+                hd.landed.record(&dst.stream)?;
+            }
+        }
+        Ok(true)
     }
 
     /// One shard's part of the forward pass on its stream: the embedding on
@@ -3036,20 +3518,30 @@ impl Runtime {
 
         // --- embedding, on the shard that holds the table ---
         if si == 0 {
-            let st = &self.states[0];
             if upload {
+                let st = &self.states[0];
                 st.tokens.copy_from_host_at(0, token_ids, &st.stream)?;
                 st.positions.copy_from_host_at(0, positions, &st.stream)?;
+                self.embed_stage(token_ids)?;
             }
+            let st = &self.states[0];
             let embd = &self.model.token_embd;
             // With hyper-connections the embedding lands in xb and is copied
             // into every stream.
             let dst = if cfg.hc.is_some() { st.xb.as_mut_ptr() } else { st.x.as_mut_ptr() };
+            // Rows staged for this chunk (embed_stage) are read as rows 0..n.
+            let (table, ids) = match &st.embed_stage {
+                Some(es) if es.staged.get() == n => {
+                    es.staged.set(0);
+                    (es.dev.as_ptr() as *const std::ffi::c_void, es.iota.as_ptr())
+                }
+                _ => (self.model.embedding_ptr(st.device)?, st.tokens.as_ptr()),
+            };
             if !self.embeds_ready { ops::embed(
                 embd.kernel_type(),
                 dst,
-                self.model.embedding_ptr(st.device)?,
-                st.tokens.as_ptr(),
+                table,
+                ids,
                 n,
                 cfg.n_embd,
                 embd.row_bytes,
@@ -3071,6 +3563,49 @@ impl Runtime {
         if with_ple {
             self.shard_ple(si, token_ids, fill_ple, record_ple_event)?;
         }
+        Ok(())
+    }
+
+    /// For a prompt chunk on a model whose embedding table stays in RAM: its
+    /// tokens' rows, gathered on the host into the staging buffer and queued
+    /// for upload on the first shard's stream; the next embedding reads them
+    /// (see [`EmbedStage`]). Not from inside a capture: a replayed graph
+    /// would upload whatever the buffer holds then.
+    fn embed_stage(&self, token_ids: &[i32]) -> Result<()> {
+        let n = token_ids.len();
+        let st = &self.states[0];
+        let (Some(es), Some(table)) = (&st.embed_stage, &self.model.token_embd_host) else { return Ok(()) };
+        if n < EMBED_STAGE_MIN || self.embeds_ready {
+            return Ok(());
+        }
+        let (rb, rows) = (self.model.token_embd.row_bytes, self.model.token_embd.rows);
+        // The previous chunk's upload has read the buffer.
+        es.uploaded.synchronize()?;
+        {
+            let mut host = es.host.borrow_mut();
+            let (dst, src) = (host.as_mut_slice(), table.as_slice());
+            for (i, &t) in token_ids.iter().enumerate() {
+                // As the kernel: an id past the table reads row 0.
+                let t = if t < 0 || t as usize >= rows { 0 } else { t as usize };
+                dst[i * rb..(i + 1) * rb].copy_from_slice(&src[t * rb..(t + 1) * rb]);
+            }
+        }
+        device::set_device(st.device)?;
+        match st.hand.as_ref().and_then(|h| h.early.as_ref()).and_then(|e| e.embed.as_ref().map(|b| (e, b))) {
+            Some((e, (next, free))) if n >= HANDOFF_STAGE_MIN => {
+                e.stream.wait_for(free)?;
+                next.copy_from_host_at(0, &es.host.borrow().as_slice()[..n * rb], &e.stream)?;
+                es.uploaded.record(&e.stream)?;
+                st.stream.wait_for(&es.uploaded)?;
+                airun_cuda::copy_d2d(es.dev.as_mut_ptr(), next.as_ptr(), n * rb, &st.stream)?;
+                free.record(&st.stream)?;
+            }
+            _ => {
+                es.dev.copy_from_host_at(0, &es.host.borrow().as_slice()[..n * rb], &st.stream)?;
+                es.uploaded.record(&st.stream)?;
+            }
+        }
+        es.staged.set(n);
         Ok(())
     }
 
@@ -3515,6 +4050,8 @@ impl Runtime {
         if s >= self.slots.len() {
             return Err(CoreError::Other(format!("slot {s} does not exist ({} slots)", self.slots.len())));
         }
+        // Rows prefetched for the slot being left follow its history.
+        self.prefetched = None;
         let a = self.active_slot;
         for si in 0..self.states.len() {
             let cur = std::mem::take(&mut self.states[si].states);
@@ -3676,7 +4213,16 @@ impl Runtime {
             let pos0 = self.n_past;
             done += take;
             if done < prompt.len() {
-                self.step(chunk)?;
+                // The next chunk as this loop will cut it: a split over GPUs
+                // stages its inputs while this one runs (prefetch_inputs).
+                let mut next = (prompt.len() - done).min(self.max_batch);
+                if let Some(p) = snap_at.filter(|&p| p > done) {
+                    next = next.min(p - done);
+                }
+                self.next_chunk = Some(prompt[done..done + next].iter().map(|&t| t as i32).collect());
+                let stepped = self.step(chunk);
+                self.next_chunk = None;
+                stepped?;
             } else {
                 logits = self.forward_pinned(chunk)?.to_vec();
             }
@@ -4695,7 +5241,19 @@ impl Runtime {
         let ps = st.hc.as_ref().and_then(|h| h.ple.as_ref())
             .ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
         let host = ps.emb_host.borrow();
-        ps.emb.copy_from_host_at(0, &host.as_slice()[..n * pc.n_heads() * pc.head_dim], &st.stream)?;
+        let floats = n * pc.n_heads() * pc.head_dim;
+        // A prompt chunk's rows through EarlyInputs, guarded by `uploaded` too.
+        if let Some((e, (next, free))) = st.hand.as_ref().and_then(|h| h.early.as_ref())
+            .and_then(|e| e.ple.as_ref().map(|b| (e, b))).filter(|_| record_event && n >= HANDOFF_STAGE_MIN) {
+            e.stream.wait_for(free)?;
+            next.copy_from_host_at(0, &host.as_slice()[..floats], &e.stream)?;
+            ps.uploaded.record(&e.stream)?;
+            st.stream.wait_for(&ps.uploaded)?;
+            airun_cuda::copy_d2d(ps.emb.as_mut_ptr(), next.as_ptr(), floats * std::mem::size_of::<f32>(), &st.stream)?;
+            free.record(&st.stream)?;
+            return Ok(());
+        }
+        ps.emb.copy_from_host_at(0, &host.as_slice()[..floats], &st.stream)?;
         // The staging guard is a CUDA event the batch path host-synchronizes
         // on before refilling the pinned rows. Recording it inside the decode
         // graph capture leaves the event graph-owned, and the next batch
@@ -4725,7 +5283,8 @@ impl Runtime {
 
     /// The QSA indexer of one sparse attention layer for the batch's n tokens:
     /// updates the layer's key cache, then selects the cells every query sees
-    /// into `qs.list` (one token) or `qs.mask` (a batch).
+    /// into `qs.list` (one token) or the rows of `qs.mask`: bits, or with
+    /// `lists` each query's cell list.
     #[allow(clippy::too_many_arguments)]
     fn qsa_select(
         &self,
@@ -4737,6 +5296,7 @@ impl Runtime {
         n: usize,
         rope_dim: usize,
         cfg: &Config,
+        lists: bool,
     ) -> Result<()> {
         let stream = &st.stream;
         let pos = st.positions.as_ptr();
@@ -4757,13 +5317,15 @@ impl Runtime {
             let g = QSA_GROUP.min(n - t0);
             qsa::score(qs.scores.as_mut_ptr(), qs.max_blocks, qs.q.as_ptr(), qc.pooled.as_ptr(), pos, t0, g,
                 ix.heads, ix.dim, qc.ratio, width, max_blocks, stream)?;
-            let (list, mask) = if n == 1 {
-                (qs.list.as_mut_ptr(), std::ptr::null_mut())
+            let (list, list_stride, mask) = if n == 1 {
+                (qs.list.as_mut_ptr(), 0, std::ptr::null_mut())
+            } else if lists {
+                (qs.mask.offset_ptr(t0 * qs.words), qs.words, std::ptr::null_mut())
             } else {
-                (std::ptr::null_mut(), qs.mask.as_mut_ptr())
+                (std::ptr::null_mut(), 0, qs.mask.as_mut_ptr())
             };
-            qsa::select(qs.scores.as_ptr(), qs.max_blocks, pos, t0, g, qc.ratio, width, list, mask, qs.words,
-                stream)?;
+            qsa::select(qs.scores.as_ptr(), qs.max_blocks, pos, t0, g, qc.ratio, width, list, list_stride, mask,
+                qs.words, stream)?;
         }
         Ok(())
     }
@@ -4960,9 +5522,10 @@ impl Runtime {
                 )?;
                 self.kv_stage_out(st, kc, vc, pos, t)?;
                 // This row's QSA cells, as in qsa_select: a list for one
-                // token, mask rows (at the row's queries) for a verify's t.
-                // Keys of drafts the verify rejects sit in the ring until the
-                // accepted tokens' keys overwrite them, as in a lone verify.
+                // token, a list a query (or mask rows) at the row's queries for
+                // a verify's t. Keys of drafts the verify rejects sit in the
+                // ring until the accepted tokens' keys overwrite them, as in a
+                // lone verify.
                 let list = match (indexer, row_qsa) {
                     (Some((iw, qs, ix)), Some(qc)) => {
                         let width = ix.width(qc.ratio);
@@ -4973,13 +5536,29 @@ impl Runtime {
                         qsa::score(qs.scores.as_mut_ptr(), qs.max_blocks, qs.q.as_ptr(), qc.pooled.as_ptr(),
                             st.positions.as_ptr(), at, t, ix.heads, ix.dim, qc.ratio, width, self.ctx / qc.ratio,
                             stream)?;
+                        let sparse_ok = window == 0
+                            && qsa::attention_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.kv_type);
                         if t == 1 {
                             qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, 1, qc.ratio,
-                                width, qs.list.as_mut_ptr(), std::ptr::null_mut(), qs.words, stream)?;
+                                width, qs.list.as_mut_ptr(), 0, std::ptr::null_mut(), qs.words, stream)?;
+                            if sparse_ok {
+                                qsa::attention(st.attn.offset_ptr(at * qw), st.q.offset_ptr(at * qw), kp, vp,
+                                    qs.list.as_ptr(), qs.list.len(), 1, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
+                                    self.ctx, cfg.attn_scale(), cfg.kv_type, Some(&st.attn_partial), stream)?;
+                                continue;
+                            }
                             qs.list.as_ptr()
+                        } else if sparse_ok {
+                            let lists = qs.mask.offset_ptr(at * qs.words);
+                            qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, t, qc.ratio,
+                                width, lists, qs.words, std::ptr::null_mut(), qs.words, stream)?;
+                            qsa::attention(st.attn.offset_ptr(at * qw), st.q.offset_ptr(at * qw), kp, vp, lists,
+                                qs.words, t, cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(),
+                                cfg.kv_type, Some(&st.attn_partial), stream)?;
+                            continue;
                         } else {
                             qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, t, qc.ratio,
-                                width, std::ptr::null_mut(), qs.mask.as_mut_ptr(), qs.words, stream)?;
+                                width, std::ptr::null_mut(), 0, qs.mask.as_mut_ptr(), qs.words, stream)?;
                             ops::attention_masked(st.attn.offset_ptr(at * qw), st.q.offset_ptr(at * qw), kp, vp, pos,
                                 t, cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(), window,
                                 cfg.kv_type, Some((qs.mask.offset_ptr(at * qs.words) as *const _, qs.words)),
@@ -5101,24 +5680,39 @@ impl Runtime {
 
             self.kv_stage_out(st, kc, vc, st.positions.as_ptr(), n)?;
 
-            // QSA: the cells each query attends to, as a list for decode and a
-            // mask for batches; None attends densely.
+            let window = std::env::var("AIRUN_ATTN_WINDOW").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(cfg.sliding_window);
+            // QSA: the cells each query attends to, as a list for decode and
+            // for qsa::attention, else a mask; None attends densely. Batches
+            // take lists below QSA_LIST_MIN_TOKENS, and from it once the
+            // context before them outgrows the budget.
             let sparse = match (qsa_cache, &a.indexer, &st.qsa, &cfg.indexer) {
                 (Some(qc), Some(iw), Some(qs), Some(ix)) => {
-                    self.qsa_select(st, qc, iw, qs, ix, n, cfg.rope_dim, cfg)?;
-                    Some(qs)
+                    let lists = n > 1 && (n < QSA_LIST_MIN_TOKENS || self.n_past >= 2 * ix.width(qc.ratio))
+                        && window == 0 && qsa::attention_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.kv_type);
+                    self.qsa_select(st, qc, iw, qs, ix, n, cfg.rope_dim, cfg, lists)?;
+                    Some((qs, lists))
                 }
                 _ => None,
             };
-
-            let window = std::env::var("AIRUN_ATTN_WINDOW").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(cfg.sliding_window);
-            if n == 1 && std::env::var("AIRUN_NO_SPLIT_ATTN").is_err() {
+            let one_sparse = sparse.filter(|_| n == 1 && window == 0
+                && qsa::attention_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.kv_type));
+            if let Some((qs, _)) = one_sparse {
+                // One token's cells on the tensor cores, shared among warps;
+                // attention_split_sel's gathered rows go the scalar way.
+                qsa::attention(st.attn.as_mut_ptr(), st.q.as_ptr(), kp, vp, qs.list.as_ptr(), qs.list.len(), 1,
+                    cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(), cfg.kv_type,
+                    Some(&st.attn_partial), stream)?;
+            } else if n == 1 && std::env::var("AIRUN_NO_SPLIT_ATTN").is_err() {
                 ops::attention_split_sel(st.attn.as_mut_ptr(), &st.attn_partial,
                     st.q.as_ptr(), kp, vp, st.positions.as_ptr(),
                     cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(),
                     window, ops::attention_splits(self.ctx), cfg.kv_type,
-                    sparse.map_or(std::ptr::null(), |qs| qs.list.as_ptr()), stream)?;
+                    sparse.map_or(std::ptr::null(), |(qs, _)| qs.list.as_ptr()), stream)?;
+            } else if let Some((qs, true)) = sparse {
+                qsa::attention(st.attn.as_mut_ptr(), st.q.as_ptr(), kp, vp, qs.mask.as_ptr(), qs.words, n,
+                    cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(), cfg.kv_type,
+                    Some(&st.attn_partial), stream)?;
             } else if let Some(partial) = split_verify(st, n, cfg, self.ctx, window).filter(|_| sparse.is_none()) {
                 ops::attention_split_multi(st.attn.as_mut_ptr(), partial, st.q.as_ptr(), kp, vp,
                     st.positions.as_ptr(), cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(),
@@ -5126,16 +5720,16 @@ impl Runtime {
             } else {
                 // A single query without the split kernel reads the mask too.
                 if n == 1 {
-                    if let (Some(qs), Some(qc)) = (sparse, qsa_cache) {
+                    if let (Some((qs, _)), Some(qc)) = (sparse, qsa_cache) {
                         qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), 0, 1, qc.ratio,
-                            cfg.indexer.as_ref().map_or(0, |ix| ix.width(qc.ratio)), std::ptr::null_mut(),
+                            cfg.indexer.as_ref().map_or(0, |ix| ix.width(qc.ratio)), std::ptr::null_mut(), 0,
                             qs.mask.as_mut_ptr(), qs.words, stream)?;
                     }
                 }
                 ops::attention_masked(st.attn.as_mut_ptr(), st.q.as_ptr(), kp, vp,
                     st.positions.as_ptr(), n, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
                     self.ctx, cfg.attn_scale(), window, cfg.kv_type,
-                    sparse.map(|qs| (qs.mask.as_ptr(), qs.words)), self.n_past + n, stream)?;
+                    sparse.map(|(qs, _)| (qs.mask.as_ptr(), qs.words)), self.n_past + n, stream)?;
             }
         }
         // AIRUN_ATTN_NO_GATE=1 drops the gate entirely, which says whether the
@@ -5587,9 +6181,11 @@ impl Runtime {
         // Experts in VRAM of a type the integer kernels take go expert-major
         // from MOE_MMQ_MIN tokens (hybrid::moe_mmq); the others from
         // GROUPED_MIN, as before.
+        // Scaled stacks too: the gate's scales and up's global one go into
+        // the kernels as with the fp16 ones, the rest is on the routing
+        // weights above.
         let (g, u, d) = (ew(gate_exps), ew(up_exps), ew(down_exps));
-        let unscaled = [gate_exps, up_exps, down_exps].iter().all(|t| !t.scaled());
-        let mmq = n >= MOE_MMQ_MIN && m.mmq_hq.is_some() && unscaled
+        let mmq = n >= MOE_MMQ_MIN && m.mmq_hq.is_some()
             && hybrid::moe_mmq_supported(&g, &u, &d, cfg.n_embd, moe.expert_ff);
         let grouped = m.grouped.is_some() && (n >= GROUPED_MIN || mmq) && m.upload.is_none();
 
@@ -6081,6 +6677,16 @@ impl Runtime {
             let chunk = &prompt[prompt_done..prompt_done + take];
             prompt_done += take;
             let last = prompt_done == prompt.len();
+            // The next chunk, as this loop cuts it without a mid-chunk
+            // snapshot: a split over GPUs stages its inputs while this one
+            // runs (prefetch_inputs; a different next chunk just misses).
+            self.next_chunk = (!last).then(|| {
+                let mut next = (prompt.len() - prompt_done).min(self.max_batch);
+                if let Some(p) = snap_at.filter(|&p| p > prompt_done) {
+                    next = next.min(p - prompt_done);
+                }
+                prompt[prompt_done..prompt_done + next].iter().map(|&t| t as i32).collect()
+            });
             let pass = |rt: &mut Self| -> Result<Option<u32>> {
                 if !last {
                     rt.step(chunk)?;
@@ -6092,9 +6698,11 @@ impl Runtime {
                 }
             };
             let pick = match mid {
-                Some(p) => self.with_mid_snapshot(from, p, false, pass)?,
-                None => pass(self)?,
+                Some(p) => self.with_mid_snapshot(from, p, false, pass),
+                None => pass(self),
             };
+            self.next_chunk = None;
+            let pick = pick?;
             if last {
                 next = pick;
             } else if snap_at == Some(prompt_done) {

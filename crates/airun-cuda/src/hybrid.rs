@@ -208,7 +208,7 @@ unsafe extern "C" {
         down_w: *const c_void, gate_stride: u64, down_stride: u64, gate_row_bytes: u64, down_row_bytes: u64,
         x: *const c_void, xq: *mut c_void, perm: *const c_void, offsets: *const c_void, h: *mut c_void,
         hq: *mut c_void, ypair: *mut c_void, k: i32, ff: i32, n_tokens: i32, top_k: i32, n_experts: i32,
-        stream: ffi::Stream) -> Status;
+        gate_escale: *const c_void, gate_scale: f32, up_scale: f32, stream: ffi::Stream) -> Status;
 
     fn airun_sigmoid_scale_rows(
         x: *mut c_void,
@@ -1029,16 +1029,21 @@ pub fn moe_mmq_scratch_bytes(k: usize, ff: usize, top_k: usize) -> (usize, usize
 /// down writes `ypair` (pairs x k) -- rows indexed by pair id, as
 /// [`moe_grouped`] leaves them for its combine. `perm` and `offsets` are
 /// [`moe_sort`]'s; `xq` and `hq` hold [`moe_mmq_scratch_bytes`] per token.
+/// The gate's scales (`scale`, `escale`) and up's `scale` are applied before
+/// the SwiGLU, as in [`moe_grouped`]; the caller folds up's `escale` and
+/// down's scales into the routing weights.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_mmq(gate: &ExpertWeights, up: &ExpertWeights, down: &ExpertWeights, x: *const c_void, xq: *mut c_void,
     perm: *const c_void, offsets: *const c_void, h: *mut c_void, hq: *mut c_void, ypair: *mut c_void, k: usize,
     ff: usize, n_tokens: usize, top_k: usize, n_experts: usize, stream: &Stream) -> Result<()> {
     #[cfg(airun_cuda)]
-    // SAFETY: sizes as documented; base + e * stride is one expert of each tensor.
+    // SAFETY: sizes as documented; base + e * stride is one expert of each tensor, and the gate's
+    // escale, when set, holds one f32 per expert.
     unsafe {
         ffi::check(airun_moe_mmq(gate.ty.0, down.ty.0, gate.base, up.base, down.base, gate.stride as u64,
             down.stride as u64, gate.row_bytes as u64, down.row_bytes as u64, x, xq, perm, offsets, h, hq, ypair,
-            k as i32, ff as i32, n_tokens as i32, top_k as i32, n_experts as i32, stream.raw()))
+            k as i32, ff as i32, n_tokens as i32, top_k as i32, n_experts as i32, gate.escale, gate.scale, up.scale,
+            stream.raw()))
     }
     #[cfg(not(airun_cuda))]
     needs_cuda!(gate.ty, up.ty, down.ty, x, xq, perm, offsets, h, hq, ypair, k, ff, n_tokens, top_k, n_experts, stream)

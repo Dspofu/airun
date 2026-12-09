@@ -2618,6 +2618,257 @@ __global__ __launch_bounds__(32 * F2_WARPS, 1) void flash2_attention_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// QSA attention of a batch over each query's own cells. A QSA query sees
+// `width` cells (2051 on qwen4exp) however long its context, but
+// flash2_attention_kernel walks the whole context through the mask: 50k tokens
+// in, a 2048-token chunk took ~26 ms a layer on a 5060 Ti, most of it on keys
+// the mask then dropped. Here a warp takes one token and one KV head and
+// gathers only the token's cells (qsa_select's list), QA_KT rows at a time:
+// the raw rows by cp.async, two stages, decoded to an fp16 tile in the warp's
+// shared memory. The KV head's 8 query heads are the MMA's n8 and the keys
+// its m16 (S^T = K Q^T), so no row is padding. movmatrix turns the C fragment
+// of S^T (a key per gid) into P.V's B fragment (a head per gid), and V^T's A
+// fragment comes from the fp16 tile by ldmatrix.trans.
+//
+// SPLIT: a few queries (a speculative verify, a short message deep in a
+// conversation) are too few warps for the card, so `splits` warps share a
+// query's list, each writing its heads' running max, sum and unnormalized
+// output to `out` as [n_tokens][n_heads][splits][D + 2] for
+// qsa_attention_merge_kernel. The masked kernel walks every key of the
+// context: ~150 us a layer for a 7-token verify 116k tokens in.
+// ---------------------------------------------------------------------------
+#define QA_KT 16
+#define QA_G 8
+template <int KV> struct QaWarps { static constexpr int N = KV == KV_Q4_0 ? 4 : KV == KV_Q8_0 ? 3 : 2; };
+
+// A warp's shared memory: two raw stages of K and V rows, one fp16 tile.
+template <int D, int KV>
+__host__ __device__ constexpr size_t qa_warp_smem() {
+    return 4 * (size_t)QA_KT * gqa_row_bytes<D, KV>() + (size_t)QA_KT * (D + 8) * 2;
+}
+
+__device__ __forceinline__ uint32_t qa_movt(uint32_t x) {
+#if __CUDA_ARCH__ >= 800
+    uint32_t y;
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(y) : "r"(x));
+    return y;
+#else
+    return x;   // sub-sm_80 never launch qsa_attention_kernel
+#endif
+}
+
+// Elements 8c..8c+7 of a raw cache row as fp16.
+template <int KV>
+__device__ __forceinline__ uint4 qa_piece(const uint8_t* row, int c) {
+    if constexpr (KV == KV_F16) return *(const uint4*)(row + 16 * c);
+    else return kv_piece<KV>(row, c);
+}
+
+template <int D, int KV, bool SPLIT>
+__global__ __launch_bounds__(32 * QaWarps<KV>::N) void qsa_attention_kernel(
+    float* __restrict__ out,              // [n_tokens][n_heads][D], SPLIT: partials as above
+    const float* __restrict__ q,          // [n_tokens][n_heads][D]
+    const uint8_t* __restrict__ k_cache,  // [n_kv_heads][max_seq][row of KV]
+    const uint8_t* __restrict__ v_cache,
+    const int32_t* __restrict__ lists,    // [n_tokens][list_stride]: count - 1, cells ascending
+    const int list_stride,
+    const int n_tokens,
+    const int n_heads,
+    const int n_kv_heads,
+    const int max_seq,
+    const float scale,
+    const int splits) {                   // 1 unless SPLIT
+#if __CUDA_ARCH__ >= 800
+    constexpr int W = QaWarps<KV>::N;
+    constexpr int RB = gqa_row_bytes<D, KV>();
+    constexpr int UPR = RB / 16;          // 16-byte units a row
+    constexpr int LD = D + 8;             // halves; conflict-free ldmatrix
+    constexpr int PIECES = D / 8;
+    constexpr int NC = D / 16;            // k16 steps of K Q^T, m16 tiles of V^T P^T
+    extern __shared__ __align__(16) unsigned char qa_smem[];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int unit = blockIdx.x * W + warp;
+    if (unit >= n_tokens * n_kv_heads * splits) return;
+    const int sp = unit % splits;
+    const int t = unit / splits / n_kv_heads, kvh = unit / splits % n_kv_heads;
+    unsigned char* mine = qa_smem + (size_t)warp * qa_warp_smem<D, KV>();
+    uint8_t* raw = mine;                                    // [stage][K, V][QA_KT * RB]
+    half* tile = (half*)(mine + 4 * (size_t)QA_KT * RB);    // [QA_KT][LD]
+    const int32_t* lst = lists + (size_t)t * list_stride;
+    const int count = lst[0] + 1;
+    const int32_t* cells = lst + 1;
+    const uint8_t* kbase = k_cache + (size_t)kvh * max_seq * RB;
+    const uint8_t* vbase = v_cache + (size_t)kvh * max_seq * RB;
+
+    // Q^T as B fragments: dims 16c + 2tig.. of head gid, scaled for exp2.
+    const float qs = scale * 1.4426950408889634f;
+    uint32_t qb[NC][2];
+    {
+        const float* qr = q + ((size_t)t * n_heads + kvh * QA_G + gid) * D;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float2 a = *(const float2*)(qr + 16 * c + 2 * tig);
+            const float2 b = *(const float2*)(qr + 16 * c + 2 * tig + 8);
+            qb[c][0] = f2_pack(a.x * qs, a.y * qs);
+            qb[c][1] = f2_pack(b.x * qs, b.y * qs);
+        }
+    }
+    // O^T: dims 16m + gid (+ 8) of heads 2tig (a) and 2tig + 1 (b).
+    float o[NC][4];
+#pragma unroll
+    for (int m = 0; m < NC; ++m) o[m][0] = o[m][1] = o[m][2] = o[m][3] = 0.0f;
+    float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
+
+    // The raw K and V rows of tile `tl` into stage `st`; zeros past the list.
+    auto stage = [&](int tl, int st) {
+        uint8_t* kd = raw + (size_t)st * 2 * QA_KT * RB;
+        uint8_t* vd = kd + (size_t)QA_KT * RB;
+        for (int u = lane; u < QA_KT * UPR; u += 32) {
+            const int r = u / UPR, w = u % UPR;
+            const int i = tl * QA_KT + r;
+            const bool ok = i < count;
+            const size_t off = (size_t)(ok ? cells[i] : 0) * RB + (size_t)w * 16;
+            f2_cp16(kd + (size_t)r * RB + w * 16, kbase + off, ok);
+            f2_cp16(vd + (size_t)r * RB + w * 16, vbase + off, ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    // This warp's tiles of the list: all of them, or its split's share.
+    const int ntiles = (count + QA_KT - 1) / QA_KT;
+    const int tl0 = SPLIT ? ntiles * sp / splits : 0;
+    const int tl1 = SPLIT ? ntiles * (sp + 1) / splits : ntiles;
+    if (tl0 < tl1) stage(tl0, 0);
+    for (int tl = tl0; tl < tl1; ++tl) {
+        const int st = (tl - tl0) & 1;
+        if (tl + 1 < tl1) {
+            stage(tl + 1, st ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncwarp();
+        const uint8_t* kr = raw + (size_t)st * 2 * QA_KT * RB;
+        const uint8_t* vr = kr + (size_t)QA_KT * RB;
+        for (int i = lane; i < QA_KT * PIECES; i += 32) {
+            const int r = i / PIECES, c = i % PIECES;
+            *(uint4*)(tile + r * LD + 8 * c) = qa_piece<KV>(kr + (size_t)r * RB, c);
+        }
+        __syncwarp();
+
+        // S^T = K Q^T: keys gid and gid + 8 of the tile against heads a and b.
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            uint32_t a[4];
+            f2_ldsm(a, tile + ((lane & 7) + ((lane >> 3) & 1) * 8) * LD + 16 * c + (lane >> 4) * 8);
+            f2_mma(s, a, qb[c][0], qb[c][1]);
+        }
+        if (tl * QA_KT + gid >= count) { s[0] = -INFINITY; s[1] = -INFINITY; }
+        if (tl * QA_KT + gid + 8 >= count) { s[2] = -INFINITY; s[3] = -INFINITY; }
+
+        // Online softmax down each head's column: the lanes of one tig.
+        float ta = fmaxf(s[0], s[2]), tb = fmaxf(s[1], s[3]);
+#pragma unroll
+        for (int x = 4; x < 32; x <<= 1) {
+            ta = fmaxf(ta, __shfl_xor_sync(0xffffffffu, ta, x));
+            tb = fmaxf(tb, __shfl_xor_sync(0xffffffffu, tb, x));
+        }
+        const float na = fmaxf(ma, ta), nb = fmaxf(mb, tb);
+        // A head with nothing visible yet keeps -inf; exp2(-inf - -inf) is NaN.
+        const float ca = na == -INFINITY ? 1.0f : exp2f(ma - na);
+        const float cb = nb == -INFINITY ? 1.0f : exp2f(mb - nb);
+        const float p0 = s[0] == -INFINITY ? 0.0f : exp2f(s[0] - na);
+        const float p1 = s[1] == -INFINITY ? 0.0f : exp2f(s[1] - nb);
+        const float p2 = s[2] == -INFINITY ? 0.0f : exp2f(s[2] - na);
+        const float p3 = s[3] == -INFINITY ? 0.0f : exp2f(s[3] - nb);
+        float ra = p0 + p2, rb = p1 + p3;
+#pragma unroll
+        for (int x = 4; x < 32; x <<= 1) {
+            ra += __shfl_xor_sync(0xffffffffu, ra, x);
+            rb += __shfl_xor_sync(0xffffffffu, rb, x);
+        }
+        la = la * ca + ra;
+        lb = lb * cb + rb;
+        ma = na;
+        mb = nb;
+        if (__any_sync(0xffffffffu, ca != 1.0f || cb != 1.0f)) {
+#pragma unroll
+            for (int m = 0; m < NC; ++m) { o[m][0] *= ca; o[m][1] *= cb; o[m][2] *= ca; o[m][3] *= cb; }
+        }
+        // P^T as P.V's B fragment: keys 2tig, 2tig + 1 (+ 8) of head gid.
+        const uint32_t pb0 = qa_movt(f2_pack(p0, p1));
+        const uint32_t pb1 = qa_movt(f2_pack(p2, p3));
+
+        __syncwarp();   // every lane is done with the K tile
+        for (int i = lane; i < QA_KT * PIECES; i += 32) {
+            const int r = i / PIECES, c = i % PIECES;
+            *(uint4*)(tile + r * LD + 8 * c) = qa_piece<KV>(vr + (size_t)r * RB, c);
+        }
+        __syncwarp();
+        // O^T += V^T P^T, 16 dims at a time.
+#pragma unroll
+        for (int m = 0; m < NC; ++m) {
+            uint32_t a[4];
+            f2_ldsm_t(a, tile + ((lane & 7) + ((lane >> 4) & 1) * 8) * LD + 16 * m + ((lane >> 3) & 1) * 8);
+            f2_mma(o[m], a, pb0, pb1);
+        }
+        __syncwarp();   // the tile and this stage are refilled next
+    }
+    if constexpr (SPLIT) {
+        // An empty split leaves max -inf and sum 0, which the merge skips.
+        float* pa = out + (((size_t)t * n_heads + kvh * QA_G + 2 * tig) * splits + sp) * (D + 2);
+        float* pb = pa + (size_t)splits * (D + 2);
+        if (gid == 0) { pa[0] = ma; pa[1] = la; pb[0] = mb; pb[1] = lb; }
+        pa += 2;
+        pb += 2;
+#pragma unroll
+        for (int m = 0; m < NC; ++m) {
+            pa[16 * m + gid] = o[m][0];
+            pb[16 * m + gid] = o[m][1];
+            pa[16 * m + gid + 8] = o[m][2];
+            pb[16 * m + gid + 8] = o[m][3];
+        }
+    } else {
+        const float ia = la > 0.0f ? 1.0f / la : 0.0f, ib = lb > 0.0f ? 1.0f / lb : 0.0f;
+        float* oa = out + ((size_t)t * n_heads + kvh * QA_G + 2 * tig) * D;
+        float* ob = oa + D;
+#pragma unroll
+        for (int m = 0; m < NC; ++m) {
+            oa[16 * m + gid] = o[m][0] * ia;
+            ob[16 * m + gid] = o[m][1] * ib;
+            oa[16 * m + gid + 8] = o[m][2] * ia;
+            ob[16 * m + gid + 8] = o[m][3] * ib;
+        }
+    }
+#else
+    (void)out; (void)q; (void)k_cache; (void)v_cache; (void)lists; (void)list_stride; (void)n_tokens;
+    (void)n_heads; (void)n_kv_heads; (void)max_seq; (void)scale; (void)splits;   // sm_80+ only
+#endif
+}
+
+// The splits of qsa_attention_kernel<SPLIT> into `out` ([n_tokens][n_heads][D]):
+// a block per token and head, a thread per dimension. Maxima are in exp2 units.
+template <int D>
+__global__ __launch_bounds__(D) void qsa_attention_merge_kernel(float* __restrict__ out,
+    const float* __restrict__ part, const int splits) {
+    const float* p = part + (size_t)blockIdx.x * splits * (D + 2);
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, p[(size_t)s * (D + 2)]);
+    float sum = 0.0f, acc = 0.0f;
+    if (mx != -INFINITY) {
+        for (int s = 0; s < splits; ++s) {
+            const float* ps = p + (size_t)s * (D + 2);
+            if (ps[0] == -INFINITY) continue;
+            const float w = exp2f(ps[0] - mx);
+            sum += w * ps[1];
+            acc += w * ps[2 + threadIdx.x];
+        }
+    }
+    out[(size_t)blockIdx.x * D + threadIdx.x] = sum > 0.0f ? acc / sum : 0.0f;
+}
+
 // AIRUN_ATTN_PV_F32=1 accumulates P.V in fp32 throughout, to measure the
 // per-tile fp16 sums against.
 static bool pv_f32() {
@@ -2758,6 +3009,19 @@ static void kv_stage_launch(void* dst, const void* src, const int32_t* positions
         const dim3 grid(n_tokens, n_kv_heads);
         kv_unstage_kernel<W><<<grid, 64, 0, stream>>>((W*)dst, (const W*)src, positions, max_seq, row_words);
     }
+}
+
+// Device-to-host copy by the SMs into mapped pinned memory: a prompt chunk's
+// residual on its way to a GPU without peer access (Runtime::handoff_staged).
+// A copy-engine D2H held the next chunk's uploads queued behind it (the driver
+// ran a GPU's copies one at a time): ~80 ms a 2048-token chunk on PCIe x1, the
+// GPU idle before its next graph. A few blocks are enough to fill the link and
+// leave the SMs to that graph.
+__global__ void copy_to_mapped_kernel(float4* __restrict__ dst, const float4* __restrict__ src, size_t n) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+    __threadfence_system();
 }
 
 extern "C" {
@@ -3081,6 +3345,84 @@ airun_status airun_qk_norm_rope_store(
 #undef QK_LAUNCH
     AIRUN_CHECK_LAUNCH();
 }
+// AIRUN_NO_QSA_SPARSE=1 keeps QSA batches on the masked flash kernel.
+static bool qsa_sparse_disabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("AIRUN_NO_QSA_SPARSE");
+        cached = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+int32_t airun_attention_qsa_ok(int32_t n_heads, int32_t n_kv_heads, int32_t head_dim, int32_t kv_type) {
+    if (qsa_sparse_disabled() || head_dim != 256 || n_kv_heads <= 0 || n_heads != QA_G * n_kv_heads ||
+        kv_type < KV_F16 || kv_type > KV_Q4_0) return 0;
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    return major >= 8 ? 1 : 0;
+}
+
+static int qa_sm_count() {
+    static int sms[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) dev = 0;
+    if (sms[dev] == 0) {
+        int n = 0;
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = n > 0 ? n : 1;
+    }
+    return sms[dev];
+}
+
+// max_splits > 1: `partial` holds n_tokens * n_heads * max_splits * (head_dim + 2)
+// floats, and a batch of fewer warps than the card runs at once (one block an
+// SM: the stages take most of its shared memory) shares each token's cells
+// among up to max_splits warps.
+airun_status airun_attention_qsa(void* out, const void* q, const void* k_cache, const void* v_cache,
+                                 const void* lists, int32_t list_stride, int32_t n_tokens, int32_t n_heads,
+                                 int32_t n_kv_heads, int32_t head_dim, int32_t max_seq, float scale,
+                                 int32_t kv_type, int32_t max_splits, void* partial, cudaStream_t stream) {
+    if (n_tokens <= 0) return AIRUN_OK;
+    if (!airun_attention_qsa_ok(n_heads, n_kv_heads, head_dim, kv_type) || list_stride <= 0 || max_splits <= 0 ||
+        (max_splits > 1 && !partial))
+        return AIRUN_ERR_BAD_ARG;
+    const int w = kv_type == KV_Q4_0 ? QaWarps<KV_Q4_0>::N : kv_type == KV_Q8_0 ? QaWarps<KV_Q8_0>::N
+                                                                                : QaWarps<KV_F16>::N;
+    const int splits = max(1, min(max_splits, qa_sm_count() * w / (n_tokens * n_kv_heads)));
+    const int units = n_tokens * n_kv_heads * splits;
+#define QA_LAUNCH(KVT, SPL, DST)                                                                    \
+    do {                                                                                           \
+        constexpr int W = QaWarps<KVT>::N;                                                         \
+        const size_t smem = W * qa_warp_smem<256, KVT>();                                          \
+        cudaFuncSetAttribute(qsa_attention_kernel<256, KVT, SPL>,                                  \
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);              \
+        qsa_attention_kernel<256, KVT, SPL><<<(units + W - 1) / W, 32 * W, smem, stream>>>(         \
+            (float*)(DST), (const float*)q, (const uint8_t*)k_cache, (const uint8_t*)v_cache,      \
+            (const int32_t*)lists, list_stride, n_tokens, n_heads, n_kv_heads, max_seq, scale,     \
+            splits);                                                                               \
+    } while (0)
+#define QA_KV(SPL, DST)                                                                             \
+    switch (kv_type) {                                                                             \
+        case KV_Q8_0: QA_LAUNCH(KV_Q8_0, SPL, DST); break;                                         \
+        case KV_Q4_0: QA_LAUNCH(KV_Q4_0, SPL, DST); break;                                         \
+        default:      QA_LAUNCH(KV_F16, SPL, DST); break;                                          \
+    }
+    if (splits > 1) {
+        QA_KV(true, partial);
+        AIRUN_TRY(cudaGetLastError());
+        qsa_attention_merge_kernel<256><<<n_tokens * n_heads, 256, 0, stream>>>((float*)out,
+                                                                                (const float*)partial, splits);
+    } else {
+        QA_KV(false, out);
+    }
+#undef QA_KV
+#undef QA_LAUNCH
+    AIRUN_CHECK_LAUNCH();
+}
+
 airun_status airun_attention(
     void* out, const void* q, const void* k_cache, const void* v_cache,
     const void* positions,
@@ -3144,6 +3486,17 @@ airun_status airun_attention(
 #undef LAUNCH_KV
 #undef LAUNCH_ATTENTION
 
+    AIRUN_CHECK_LAUNCH();
+}
+
+// `bytes` (a multiple of 16, both ends 16-byte aligned) from device memory
+// to mapped pinned host memory, written by the SMs (see copy_to_mapped_kernel).
+airun_status airun_copy_to_mapped(void* dst, const void* src, uint64_t bytes, cudaStream_t stream) {
+    if (bytes % 16 != 0 || ((uintptr_t)dst & 15) != 0 || ((uintptr_t)src & 15) != 0) {
+        return (airun_status)cudaErrorInvalidValue;
+    }
+    if (bytes == 0) return AIRUN_OK;
+    copy_to_mapped_kernel<<<8, 256, 0, stream>>>((float4*)dst, (const float4*)src, (size_t)(bytes / 16));
     AIRUN_CHECK_LAUNCH();
 }
 

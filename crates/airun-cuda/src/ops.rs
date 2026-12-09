@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn airun_matmul_nvfp4(w: *const c_void, row_bytes: u64, xq: *const c_void, y: *mut c_void,
         k: i32, n_rows: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
     fn airun_nvfp4_sanitize(w: *mut c_void, n_blocks: i64, stream: ffi::Stream) -> Status;
+    fn airun_copy_to_mapped(dst: *mut c_void, src: *const c_void, bytes: u64, stream: ffi::Stream) -> Status;
     fn airun_argmax(x: *const c_void, n: i32, out: *mut c_void, scratch: *mut c_void,
         bump: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_argmax_map(x: *const c_void, n: i32, out: *mut c_void, scratch: *mut c_void,
@@ -614,6 +615,23 @@ pub fn matmul_nvfp4_glu(wg: *const c_void, wu: *const c_void, row_bytes: usize, 
     }
 }
 
+/// Copies `bytes` (a multiple of 16, both addresses 16-byte aligned) of
+/// device memory to mapped pinned memory, `dst` being its device address, with
+/// a kernel: the GPU's copy engine stays free for uploads meanwhile.
+pub fn copy_to_mapped(dst: *mut c_void, src: *const c_void, bytes: usize, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: the caller guarantees `bytes` lie in device memory at `src` and
+    // mapped pinned memory at `dst`; the shim checks size and alignment.
+    unsafe {
+        ffi::check(airun_copy_to_mapped(dst, src, bytes as u64, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (dst, src, bytes, stream);
+        Err(CudaError::NotBuiltWithCuda)
+    }
+}
+
 /// Rewrites NVFP4 run scales of 0x7F -- ggml's "zero", the hardware's NaN --
 /// to 0, over `n_blocks` blocks in place. Same weights to the int8 decoders.
 pub fn nvfp4_sanitize(w: *mut c_void, n_blocks: usize, stream: &Stream) -> Result<()> {
@@ -1047,7 +1065,7 @@ impl KvType {
     }
 
     #[cfg_attr(not(airun_cuda), allow(dead_code))]
-    fn id(self) -> i32 {
+    pub(crate) fn id(self) -> i32 {
         match self {
             Self::F16 => 0,
             Self::Q8_0 => 1,

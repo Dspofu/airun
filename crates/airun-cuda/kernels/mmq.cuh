@@ -727,6 +727,12 @@ struct MmqGroups {
     const int32_t* perm;      // [pairs] pair ids, expert-major
     int x_div;                // activation row of a pair: perm[pos] / x_div
     size_t expert_stride;     // bytes from one expert's matrix to the next
+    // GLU only, before the SwiGLU: the gate's scale per expert (null for
+    // none) and the gate's and up's global scales (NVFP4 stacks; up's
+    // per-expert and down's scales ride on the routing weights instead).
+    const float* gse = nullptr;
+    float sg = 1.0f;
+    float su = 1.0f;
 };
 
 // GLU: the tile's rows 0..63 are rows of w (a gate projection) and rows
@@ -987,10 +993,16 @@ __global__ __launch_bounds__(256, 1) void matvec_mmq_async_kernel(
             }
             __syncthreads();
             if (!(warp & 1)) {
+                // A grouped launch's expert scales; 1 (exact) otherwise.
+                float gs = 1.0f, us = 1.0f;
+                if constexpr (GROUPED) {
+                    gs = grp.gse ? grp.sg * grp.gse[blockIdx.y] : grp.sg;
+                    us = grp.su;
+                }
 #pragma unroll
                 for (int e = 0; e < E; ++e) {
-                    const float g = a[e];
-                    a[e] = (g / (1.0f + __expf(-g))) * ex[e * 32 + lane];   // as swiglu_kernel
+                    const float g = a[e] * gs;
+                    a[e] = (g / (1.0f + __expf(-g))) * (ex[e * 32 + lane] * us);   // as swiglu_kernel
                 }
                 mmq_store<TC>(out, acc, row0, tok0, 0, wc, lane, n_rows, n_tokens,
                               GROUPED ? grp.perm + p0 : nullptr);

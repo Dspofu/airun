@@ -189,6 +189,29 @@ impl Graph {
         Ok(Self { raw })
     }
 
+    /// [`Self::end_capture`] into `prev`, an earlier instantiation, when the
+    /// captured work has its shape: `prev` runs the new work at its next
+    /// launch, with nothing to instantiate or upload, and None comes back.
+    /// Otherwise a new graph comes back and `prev` is unchanged.
+    pub fn end_capture_into(stream: &Stream, prev: &Graph) -> Result<Option<Self>> {
+        // SAFETY: only clears a flag of the calling thread.
+        unsafe { ffi::airun_capture_once(0) };
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut updated = 0i32;
+        // SAFETY: the out-parameters are valid; the stream is capturing and
+        // `prev.raw` came from a successful instantiation.
+        ffi::check(unsafe { ffi::airun_capture_end_update(stream.raw(), prev.raw, &mut raw, &mut updated) })?;
+        // Not then_some: a Graph built for an update would destroy `prev`.
+        Ok((updated == 0).then(|| Self { raw }))
+    }
+
+    /// Uploads the graph's work to the device in `stream`'s order, ahead of
+    /// a launch on another (busy) stream.
+    pub fn upload(&self, stream: &Stream) -> Result<()> {
+        // SAFETY: `raw` came from a successful instantiation.
+        ffi::check(unsafe { ffi::airun_graph_upload(self.raw, stream.raw()) })
+    }
+
     /// Replays the recorded work on `stream`.
     pub fn launch(&self, stream: &Stream) -> Result<()> {
         // SAFETY: `raw` came from a successful instantiation.

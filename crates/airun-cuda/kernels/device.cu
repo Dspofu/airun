@@ -290,8 +290,44 @@ airun_status airun_capture_end(cudaStream_t stream, void** exec_out) {
     return AIRUN_OK;
 }
 
+// airun_capture_end into `exec`, an earlier instantiation, when the captured
+// work has its shape (cudaGraphExecUpdate): it then runs the new work at its
+// next launch, with nothing new to allocate or upload. A graph instantiated
+// for each prompt chunk was uploaded whole each time, and under WDDM that
+// upload waited for the GPU to go idle. *updated is 0 when the shape
+// differed: *exec_out is then a new instantiation and `exec` is unchanged.
+airun_status airun_capture_end_update(cudaStream_t stream, void* exec, void** exec_out,
+                                      int32_t* updated) {
+    cudaGraph_t graph = nullptr;
+    *updated = 0;
+    AIRUN_TRY(cudaStreamEndCapture(stream, &graph));
+    if (exec) {
+        cudaGraphExecUpdateResultInfo info = {};
+        if (cudaGraphExecUpdate((cudaGraphExec_t)exec, graph, &info) == cudaSuccess) {
+            cudaGraphDestroy(graph);
+            *exec_out = exec;
+            *updated = 1;
+            return AIRUN_OK;
+        }
+        cudaGetLastError();   // not sticky: the fresh instantiation below
+    }
+    cudaGraphExec_t fresh = nullptr;
+    cudaError_t err = cudaGraphInstantiate(&fresh, graph, 0);
+    cudaGraphDestroy(graph);
+    if (err != cudaSuccess) return (airun_status)err;
+    *exec_out = (void*)fresh;
+    return AIRUN_OK;
+}
+
 airun_status airun_graph_launch(void* exec, cudaStream_t stream) {
     return (airun_status)cudaGraphLaunch((cudaGraphExec_t)exec, stream);
+}
+
+// Puts an executable graph's work on the device ahead of its launch, in
+// `stream`'s order. A one-shot graph launched without it was uploaded at
+// the launch, which held the host until the launching stream reached it.
+airun_status airun_graph_upload(void* exec, cudaStream_t stream) {
+    return (airun_status)cudaGraphUpload((cudaGraphExec_t)exec, stream);
 }
 
 void airun_graph_destroy(void* exec) {

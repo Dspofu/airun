@@ -19,6 +19,12 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4 QSA layers: block scores of a prompt chunk tiled in shared memory, and attention through each token's selected cells on the tensor cores (decode, MTP verify, short messages, prompt chunks deep in a conversation) instead of the masked kernels that walk the whole context
+  - 3 GPUs, serve --draft 6 --parallel 4: prompts of 32.9k/116k tokens ~6100/~4470 -> ~7130/~7490 tok/s; greedy decode with 32.9k/116k tokens of context ~139/~108 -> ~162/~145 (AIRUN_NO_QSA_SPARSE=1 against default); next-token logprobs as close to the FP32 kernel as the masked fp16 path; selftest 459/459 and cargo test pass.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B NVFP4 on 3 GPUs: faster prefill and decode (twin GPUs share the layers the fast one leaves; the prompt handoff goes through pinned RAM on streams of its own, each chunk's graph uploaded ahead and the next chunk's inputs queued before the copy out; staged prompt embeddings; int8 grouped kernels for NVFP4 experts; the MTP head's BF16 experts as Q8_0; short and few-row kernels for decode, verify and batched steps)
+  - serve --draft 6 --parallel 4, prompts of 13.8k/32.9k/14k tokens: 2685/3444/3500 -> ~4200/~6100/~5900 tok/s; one stream 151 -> 182 tok/s, four summed ~193 (unchanged); greedy text identical with the new prompt paths on and off, perplexity 2.13 -> 2.12; selftest 447/447 and cargo test pass.
+
 [X] - commit `7c7b1f8` | `Dspofu` - `Claude` | Prompts on a split over GPUs: each GPU's part of a chunk captured into a CUDA graph and launched once, so the GPUs overlap chunks instead of taking turns (the host blocked on a full launch queue)
   - Qwen4-35B-A3B NVFP4, 3 GPUs, serve --parallel 4: 16.5k tokens 2085 -> 3304 tok/s, 28.5k 2070 -> ~3050, 130k 1613 -> 2252; logprobs identical to launch by launch; 27B split over 2 GPUs even, off on one GPU; selftest 430/430 and cargo test pass.
 
@@ -163,6 +169,9 @@ Newest first. Move an entry between sections instead of duplicating it.
   - Also documents NVFP4 on GPUs without FP4 tensor cores in the README.
 
 ## Warn
+
+- commit `-` | `Dspofu` - `Claude` | The memory plan leaves out the QSA indexer's per-batch scratch on Qwen4 GPUs: block scores (64 x ctx/4 floats) and the cell mask or lists (batch x max(ctx/32, top_k + ratio) words), ~80 MB a GPU at 248k context
+  - `plan::scratch_bytes` counts only the indexer's queries and keys and has no context argument; on a GPU planned to the last ~100 MB of its budget the load could fail. Not changed: the user's 3-GPU layout has room for it.
 
 - commit `76bf586` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S with experts streamed from disk decodes at ~3-12 tok/s, bound by the drive: ~35 experts (~70 MB) missing from VRAM per token, read at 400-800 MB/s
   - Predicting the next layers' experts and reading them ahead was slower (AGENTS.md §12). More RAM, a faster NVMe or a smaller quant is what helps.

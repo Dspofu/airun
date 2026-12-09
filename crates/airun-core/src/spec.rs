@@ -1962,10 +1962,24 @@ impl Runtime {
             }
             let chunk = prompt[prompt_done..prompt_done + take].to_vec();
             let pos0 = self.n_past;
-            match mid {
-                Some(p) => self.step_with_snapshot(&chunk, prompt_done, p, true)?,
-                None => self.step(&chunk)?,
-            }
+            // The next chunk as this loop cuts it without a mid-chunk
+            // snapshot: a split over GPUs stages its inputs while this one
+            // runs (Runtime::prefetch_inputs; a different next chunk misses).
+            let after = prompt_done + take;
+            self.next_chunk = (after < prompt.len()).then(|| {
+                let mut next = prompt[after..after + (prompt.len() - after).min(self.max_batch)]
+                    .iter().take_while(|&&t| !crate::runtime::is_image_token(t)).count();
+                if let Some(p) = snap_at.filter(|&p| p > after) {
+                    next = next.min(p - after);
+                }
+                prompt[after..after + next].iter().map(|&t| t as i32).collect()
+            });
+            let stepped = match mid {
+                Some(p) => self.step_with_snapshot(&chunk, prompt_done, p, true),
+                None => self.step(&chunk),
+            };
+            self.next_chunk = None;
+            stepped?;
             prompt_done += take;
             self.prefill_report(prompt_done, prompt.len(), cached, start);
             if prompt_done == prompt.len() {

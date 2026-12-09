@@ -88,6 +88,111 @@ __global__ void __launch_bounds__(QSA_SCORE_WARPS * 32) qsa_score_kernel(
     }
 }
 
+// The prefill form of qsa_score_kernel: a CTA scores QSA_TQ queries against a
+// tile of 8 * NB blocks (NB = 64 / HEADS), the query rows and the block keys
+// staged in shared memory QSA_TD dimensions at a time, and a thread keeps one
+// query's heads against NB blocks in registers, summing in dimension order.
+// A warp per (query, block) with a shuffle reduction per head took ~18 ms a
+// layer for a 2048-token chunk 50k tokens in on a 5060 Ti, several times its
+// FMAs' time. The same sums but for their rounding order.
+#define QSA_TQ 32
+#define QSA_TD 32
+template <int HEADS>
+__global__ void __launch_bounds__(256, 2) qsa_score_tiled_kernel(
+    float* __restrict__ scores, const int stride, const float* __restrict__ q,
+    const float* __restrict__ pooled, const int32_t* __restrict__ pos, const int t0, const int n_queries,
+    const int dim, const int ratio, const int width) {
+    constexpr int NB = 64 / HEADS;          // blocks a thread scores
+    constexpr int TB = 8 * NB;              // blocks a tile
+    constexpr int ROWS = QSA_TQ * HEADS;    // query rows a CTA
+    __shared__ float sq[ROWS][QSA_TD + 1];
+    __shared__ __align__(16) float sk[QSA_TD][TB + 4];
+    const int q0 = blockIdx.y * QSA_TQ;
+    const int nq = min(QSA_TQ, n_queries - q0);
+    // Positions rise through a call: its last query sees the most blocks.
+    const int p_last = pos[t0 + q0 + nq - 1];
+    if (p_last + 1 <= width) return;
+    const int nb_last = (p_last + 1) / ratio;
+    const int tid = threadIdx.x;
+    const int tq = tid / 8, tb = tid % 8;
+    const int my_p = tq < nq ? pos[t0 + q0 + tq] : -1;
+    const int my_nb = my_p + 1 > width ? (my_p + 1) / ratio : 0;
+    const float* qrows = q + (size_t)(t0 + q0) * HEADS * dim;
+    for (int b0 = blockIdx.x * TB; b0 < nb_last; b0 += gridDim.x * TB) {
+        float acc[HEADS][NB];
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h)
+#pragma unroll
+            for (int j = 0; j < NB; ++j) acc[h][j] = 0.0f;
+        for (int d0 = 0; d0 < dim; d0 += QSA_TD) {
+            __syncthreads();   // the previous slice has been read
+            for (int i = tid; i < ROWS * QSA_TD; i += 256) {
+                const int r = i / QSA_TD, c = i % QSA_TD;
+                sq[r][c] = r < nq * HEADS ? qrows[(size_t)r * dim + d0 + c] : 0.0f;
+            }
+            for (int i = tid; i < TB * QSA_TD; i += 256) {
+                const int b = i / QSA_TD, c = i % QSA_TD;
+                sk[c][b] = b0 + b < nb_last ? pooled[(size_t)(b0 + b) * dim + d0 + c] : 0.0f;
+            }
+            __syncthreads();
+#pragma unroll 4
+            for (int c = 0; c < QSA_TD; ++c) {
+                float qv[HEADS];
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) qv[h] = sq[tq * HEADS + h][c];
+                // A thread's blocks are 32 * g + 4 * tb + e: the warp's eight
+                // float4 of a group are one conflict-free 128-byte row.
+#pragma unroll
+                for (int g = 0; g < NB / 4; ++g) {
+                    const float4 k4 = *(const float4*)&sk[c][32 * g + 4 * tb];
+#pragma unroll
+                    for (int h = 0; h < HEADS; ++h) {
+                        acc[h][4 * g + 0] = fmaf(qv[h], k4.x, acc[h][4 * g + 0]);
+                        acc[h][4 * g + 1] = fmaf(qv[h], k4.y, acc[h][4 * g + 1]);
+                        acc[h][4 * g + 2] = fmaf(qv[h], k4.z, acc[h][4 * g + 2]);
+                        acc[h][4 * g + 3] = fmaf(qv[h], k4.w, acc[h][4 * g + 3]);
+                    }
+                }
+            }
+        }
+        if (tq < nq) {
+#pragma unroll
+            for (int j = 0; j < NB; ++j) {
+                const int b = b0 + 32 * (j / 4) + 4 * tb + j % 4;
+                if (b < my_nb) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < HEADS; ++h) s += acc[h][j] > 0.0f ? acc[h][j] : 0.0f;
+                    scores[(size_t)(q0 + tq) * stride + b] = s;
+                }
+            }
+        }
+    }
+}
+
+// AIRUN_NO_QSA_TILED=1 keeps prefill on qsa_score_kernel.
+static bool qsa_tiled_disabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("AIRUN_NO_QSA_TILED");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return v == 1;
+}
+
+static int qsa_sm_count() {
+    static int sms[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) dev = 0;
+    if (sms[dev] == 0) {
+        int n = 0;
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = n > 0 ? n : 1;
+    }
+    return sms[dev];
+}
+
 // A total order on floats as unsigned keys.
 __device__ __forceinline__ uint32_t qsa_key(float s) {
     const uint32_t b = __float_as_uint(s + 0.0f);
@@ -97,8 +202,10 @@ __device__ __forceinline__ uint32_t qsa_key(float s) {
 // The cells query t0 + qi attends to: the incomplete tail block, then the
 // best-scored complete blocks up to `width` cells. Writes `list` ([0] = count - 1,
 // then the cells in ascending order: the decode kernels' `positions` and row
-// indices) and/or a row of `mask` (bit j of word j/32: the prefill kernels').
-// Only the words up to the query's position are written.
+// indices; row qi of `list_stride` ints when that is nonzero, as
+// qsa_attention_kernel reads a batch's) and/or a row of `mask` (bit j of word
+// j/32: the masked prefill kernels'). Only the words up to the query's
+// position are written.
 //
 // One CUDA block per query. At long context a decode query is the whole grid
 // (32k blocks to rank at 128k with r = 4): the histogram passes read the
@@ -139,7 +246,7 @@ __device__ __forceinline__ int qsa_block_scan(int v, int* ws, int* total) {
 
 __global__ void __launch_bounds__(QSA_T) qsa_select_kernel(
     const float* __restrict__ scores, const int stride, const int32_t* __restrict__ pos,
-    const int t0, const int ratio, const int width, int32_t* __restrict__ list,
+    const int t0, const int ratio, const int width, int32_t* __restrict__ list, const int list_stride,
     uint32_t* __restrict__ mask, const int words) {
     __shared__ int hist[256];
     __shared__ int ws[QSA_WARPS];
@@ -148,6 +255,7 @@ __global__ void __launch_bounds__(QSA_T) qsa_select_kernel(
     const int p = pos[t];
     const int n_vis = p + 1;
     uint32_t* mrow = mask ? mask + (size_t)t * words : nullptr;
+    if (list) list += (size_t)qi * list_stride;
     if (n_vis <= width) {   // everything is visible
         if (list) {
             if (tid == 0) list[0] = p;
@@ -290,6 +398,17 @@ airun_status airun_qsa_score(void* scores, int32_t stride, const void* q, const 
                              int32_t width, int32_t max_blocks, cudaStream_t stream) {
     if (n_queries <= 0) return AIRUN_OK;
     if (heads <= 0 || dim <= 0 || ratio <= 0 || stride < max_blocks) return 1;
+    if (n_queries >= 16 && dim % QSA_TD == 0 && (heads == 2 || heads == 4 || heads == 8) && !qsa_tiled_disabled()) {
+        // Tiles beyond the last query's blocks return at once; a grid of a few
+        // CTAs an SM strides over the rest.
+        const int tb = 8 * (64 / heads);
+        const int gy = (n_queries + QSA_TQ - 1) / QSA_TQ;
+        const int gx = max(1, min((max_blocks + tb - 1) / tb, 4 * qsa_sm_count()));
+#define QSA_TILED(H) qsa_score_tiled_kernel<H><<<dim3(gx, gy), 256, 0, stream>>>((float*)scores, stride,                      (const float*)q, (const float*)pooled, (const int32_t*)pos, t0, n_queries, dim, ratio, width)
+        if (heads == 2) QSA_TILED(2); else if (heads == 4) QSA_TILED(4); else QSA_TILED(8);
+#undef QSA_TILED
+        AIRUN_CHECK_LAUNCH();
+    }
     const int gx = max(1, min(128, (max_blocks + QSA_SCORE_WARPS - 1) / QSA_SCORE_WARPS));
     qsa_score_kernel<<<dim3(gx, n_queries), QSA_SCORE_WARPS * 32, heads * dim * sizeof(float), stream>>>(
         (float*)scores, stride, (const float*)q, (const float*)pooled, (const int32_t*)pos, t0, heads, dim,
@@ -298,12 +417,13 @@ airun_status airun_qsa_score(void* scores, int32_t stride, const void* q, const 
 }
 
 airun_status airun_qsa_select(const void* scores, int32_t stride, const void* pos, int32_t t0,
-                              int32_t n_queries, int32_t ratio, int32_t width, void* list, void* mask,
-                              int32_t words, cudaStream_t stream) {
+                              int32_t n_queries, int32_t ratio, int32_t width, void* list, int32_t list_stride,
+                              void* mask, int32_t words, cudaStream_t stream) {
     if (n_queries <= 0) return AIRUN_OK;
-    if (ratio <= 0 || width < ratio || (!list && !mask) || (list && n_queries != 1)) return 1;
+    if (ratio <= 0 || width < ratio || (!list && !mask) || (list && n_queries != 1 && list_stride <= width)) return 1;
     qsa_select_kernel<<<n_queries, QSA_T, 0, stream>>>((const float*)scores, stride, (const int32_t*)pos, t0,
-                                                       ratio, width, (int32_t*)list, (uint32_t*)mask, words);
+                                                       ratio, width, (int32_t*)list, list_stride, (uint32_t*)mask,
+                                                       words);
     AIRUN_CHECK_LAUNCH();
 }
 

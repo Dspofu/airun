@@ -27,6 +27,43 @@ __global__ void rmsnorm_grouped_kernel(
     for (int i = threadIdx.x; i < d; i += blockDim.x) o[i] = xr[i] * inv * g[i];
 }
 
+// rmsnorm_grouped_kernel for rows of V * 1024 floats on 16-byte boundaries:
+// a thread keeps its V float4 in registers from the sum of squares to the
+// scaling, so the row is read once, in wide loads. A decode step has only
+// `group` rows (a block each), so the loads' latency is the kernel: the
+// scalar one took ~4.4 us for Qwen4's 4 x 2048 on a 5060 Ti, twice a layer.
+// `out` may be `x`.
+template <int V>
+__global__ __launch_bounds__(256) void rmsnorm_grouped_vec_kernel(
+    float* out, const float* x, const float* __restrict__ w, const int d, const int group, const float eps) {
+    __shared__ float red[32];
+    __shared__ float inv;
+    const int row = blockIdx.x;
+    const float4* xr = (const float4*)(x + (size_t)row * d);
+    float4* o = (float4*)(out + (size_t)row * d);
+    const float4* g = (const float4*)(w + (size_t)(row % group) * d);
+    float4 v[V];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+        v[j] = xr[threadIdx.x + j * 256];
+        ss = fmaf(v[j].x, v[j].x, ss);
+        ss = fmaf(v[j].y, v[j].y, ss);
+        ss = fmaf(v[j].z, v[j].z, ss);
+        ss = fmaf(v[j].w, v[j].w, ss);
+    }
+    ss = block_reduce_sum(ss, red);
+    if (threadIdx.x == 0) inv = rsqrtf(ss / (float)d + eps);
+    __syncthreads();
+    const float s = inv;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+        const float4 gg = g[threadIdx.x + j * 256];
+        o[threadIdx.x + j * 256] = make_float4(v[j].x * s * gg.x, v[j].y * s * gg.y, v[j].z * s * gg.z,
+                                               v[j].w * s * gg.w);
+    }
+}
+
 // out[t][i] = mean over streams of xn * sigmoid(gate).
 __global__ void hc_pre_kernel(
     float* __restrict__ out, const float* __restrict__ xn, const float* __restrict__ gate,
@@ -138,7 +175,16 @@ extern "C" {
 airun_status airun_rmsnorm_grouped(void* out, const void* x, const void* w, int32_t d, int32_t n_rows,
                                    int32_t group, float eps, cudaStream_t stream) {
     if (n_rows <= 0) return AIRUN_OK;
-    rmsnorm_grouped_kernel<<<n_rows, 256, 0, stream>>>((float*)out, (const float*)x, (const float*)w, d, group, eps);
+    const bool vec = ((uintptr_t)out & 15) == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)w & 15) == 0;
+    switch (vec && d % 1024 == 0 ? d / 1024 : 0) {
+#define VEC(V) case V: rmsnorm_grouped_vec_kernel<V><<<n_rows, 256, 0, stream>>>( \
+            (float*)out, (const float*)x, (const float*)w, d, group, eps); break;
+        VEC(1) VEC(2) VEC(3) VEC(4) VEC(5) VEC(6) VEC(8)
+#undef VEC
+        default:
+            rmsnorm_grouped_kernel<<<n_rows, 256, 0, stream>>>((float*)out, (const float*)x, (const float*)w, d,
+                                                               group, eps);
+    }
     AIRUN_CHECK_LAUNCH();
 }
 

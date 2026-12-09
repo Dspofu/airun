@@ -140,6 +140,72 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_kernel(
     matvec_rows<TYPE>(w, x, y, K, row0, n_rows, row_bytes);
 }
 
+// matvec_kernel for rows of at most 16 groups (K <= 512: Qwen4-35B-A3B's
+// rank-256 hyper-connection up projection, 8192 x 256 twice a layer). A lane
+// per group left 24 of 32 lanes idle there: 9 us for 2.2 MB on a 5060 Ti. The
+// warp's lanes form teams of L (8 or 16), a row per team at a time, as
+// matvec_q8_short_kernel does for 2..8 tokens. Each lane sums its one group
+// as matvec_rows does, and a team's reduction is the tail of warp_reduce_sum's
+// tree (the lanes it drops held zeros): the sums are matvec_kernel's to the bit.
+template <int TYPE, int L>
+__global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_short_kernel(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    const int K,
+    const int n_rows,
+    const size_t row_bytes) {
+
+    constexpr int TEAMS = 32 / L;
+    const int g = threadIdx.x % L, team = threadIdx.x / L;
+    const int groups = K / 32;
+    // The warp's rows: ROWS_PER_WARP rounds of TEAMS consecutive rows.
+    const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS_PER_WARP * TEAMS;
+    if (row0 >= n_rows) return;
+
+    float acc[ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) acc[r] = 0.0f;
+    if (g < groups) {
+        q8_0_raw raw[ROWS_PER_WARP];
+        if constexpr (TYPE == AIRUN_TYPE_Q8_0) {
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                q8_0_load(w + (size_t)min(row0 + r * TEAMS + team, n_rows - 1) * row_bytes, g, raw[r]);
+            }
+        }
+        float xv[32];
+        const float4* xg = (const float4*)x + g * 8;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xg[i];
+            xv[i * 4 + 0] = v.x;
+            xv[i * 4 + 1] = v.y;
+            xv[i * 4 + 2] = v.z;
+            xv[i * 4 + 3] = v.w;
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            float vals[32];
+            if constexpr (TYPE == AIRUN_TYPE_Q8_0) {
+                q8_0_decode(raw[r], vals);
+            } else {
+                decode_group<TYPE>(w + (size_t)min(row0 + r * TEAMS + team, n_rows - 1) * row_bytes, g, vals);
+            }
+#pragma unroll
+            for (int i = 0; i < 32; ++i) acc[r] = fmaf(vals[i], xv[i], acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        float s = acc[r];
+#pragma unroll
+        for (int off = L / 2; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        const int row = row0 + r * TEAMS + team;
+        if (g == 0 && row < n_rows) y[row] = s;
+    }
+}
+
 // Decode FFN: gate and up rows against the same x, SwiGLU applied on the way
 // out -- y = silu(gate x) * (up x) -- in one launch, as llama.cpp's fused
 // mul_mat_vec_q does. Each warp carries the same R rows of both matrices, so
@@ -2388,13 +2454,16 @@ static bool moe_mmq_type_fits(int32_t type_id, const void* base, uint64_t stride
     return type_id == TYPE && moe_mmq_fits<TYPE>(base, stride, k, n_rows, row_bytes);
 }
 
-// The types the grouped launches are built for. NVFP4 is left out: its experts
-// would need their global scale applied per expert.
+// The types the grouped launches are built for. NVFP4 stacks bring their
+// scales (MmqGroups::gse, sg, su): Qwen4-35B-A3B's ModelOpt experts went
+// through the fp16 grouped kernels, ~7 of a 5060 Ti's ~23 ms a layer per
+// 2048-token chunk.
 #define AIRUN_FOR_EACH_MOE_MMQ_TYPE(X) \
     X(AIRUN_TYPE_Q8_0)                 \
     X(AIRUN_TYPE_Q4_K)                 \
     X(AIRUN_TYPE_Q5_K)                 \
-    X(AIRUN_TYPE_Q6_K)
+    X(AIRUN_TYPE_Q6_K)                 \
+    X(AIRUN_TYPE_NVFP4)
 
 static bool moe_mmq_ok(int32_t type_id, const void* base, uint64_t stride, int k, int n_rows, uint64_t row_bytes) {
     switch (type_id) {
@@ -2444,11 +2513,14 @@ extern "C" int32_t airun_moe_mmq_supported(int32_t gate_type, int32_t down_type,
 // quantized into xq, gate and up of each pair go through the SwiGLU into h
 // (pairs x ff, f32, row = pair id), h is quantized into hq, and down writes
 // ypair (pairs x k, row = pair id). `perm` and `offsets` are moe_sort's.
+// `gate_escale` (f32 per expert, or null), `gate_scale` and `up_scale` are
+// applied before the SwiGLU, as the fp16 grouped kernels do.
 extern "C" airun_status airun_moe_mmq(
     int32_t gate_type, int32_t down_type, const void* gate_w, const void* up_w, const void* down_w,
     uint64_t gate_stride, uint64_t down_stride, uint64_t gate_row_bytes, uint64_t down_row_bytes,
     const void* x, void* xq, const void* perm, const void* offsets, void* h, void* hq, void* ypair,
-    int32_t k, int32_t ff, int32_t n_tokens, int32_t top_k, int32_t n_experts, cudaStream_t stream) {
+    int32_t k, int32_t ff, int32_t n_tokens, int32_t top_k, int32_t n_experts, const void* gate_escale,
+    float gate_scale, float up_scale, cudaStream_t stream) {
     if (n_tokens <= 0) return AIRUN_OK;
     if (!airun_moe_mmq_supported(gate_type, down_type, gate_w, up_w, down_w, gate_stride, down_stride,
                                  gate_row_bytes, down_row_bytes, k, ff)) {
@@ -2463,7 +2535,8 @@ extern "C" airun_status airun_moe_mmq(
     }
     // 64-token tiles once an expert averages that many pairs; below, 32.
     const bool wide = n_pairs >= (int64_t)48 * n_experts;
-    const MmqGroups gu{(const int32_t*)offsets, (const int32_t*)perm, top_k, (size_t)gate_stride};
+    const MmqGroups gu{(const int32_t*)offsets, (const int32_t*)perm, top_k, (size_t)gate_stride,
+                       (const float*)gate_escale, gate_scale, up_scale};
     switch (gate_type) {
 #define MOE_GLU(TYPE) case TYPE:                                                                          \
         if (wide) launch_moe_mmq_glu<TYPE, 64>(gate_w, up_w, xq, h, gu, k, ff, gate_row_bytes, \
@@ -2541,7 +2614,12 @@ airun_status airun_matvec(
         const dim3 fgrid((n_rows + F32_ROWS_RB - 1) / F32_ROWS_RB, (n_tokens + F32_ROWS_TT - 1) / F32_ROWS_TT);
         matvec_f32_rows_kernel<<<fgrid, 32 * F32_ROWS_RB, 0, stream>>>((const float*)w, (const float*)x,
                                                                        (float*)y, k, n_rows, n_tokens);
-    } else if (n_tokens > 1 && n_rows <= FEW_ROWS && !few_rows_disabled()) {
+    } else if (n_tokens > 1 && n_rows <= FEW_ROWS && !few_rows_disabled()
+               && (n_tokens > TALLK_TOKENS || tallk_tokens_disabled())) {
+        // From 17 tokens. Below, a block a warp of 4 tokens left the GPU idle:
+        // Qwen4's hyper-connection inject (4 x 8192 BF16) took ~25 us a mix at
+        // 4 to 8 tokens (two a layer, a batched or verify step); the tall-K
+        // kernel below runs a block per row and token.
 #define LAUNCH(TYPE)                                                                        \
         matvec_few_rows_kernel<TYPE><<<(n_tokens + 3) / 4, 128, 0, stream>>>(               \
             (const uint8_t*)w, (const float*)x, (float*)y, k, n_rows, n_tokens, (size_t)row_bytes);
@@ -2600,6 +2678,22 @@ airun_status airun_matvec(
         if (type_id == AIRUN_TYPE_BF16) { HALF_CASES(AIRUN_TYPE_BF16) } else { HALF_CASES(AIRUN_TYPE_F16) }
 #undef HALF_CASES
 #undef HALF_LAUNCH
+    } else if (n_tokens == 1 && k <= 512 && type_id != AIRUN_TYPE_F32 && type_id != AIRUN_TYPE_F16
+               && type_id != AIRUN_TYPE_BF16 && !narrow_disabled()) {
+        // Few columns: the warp's lanes in teams of the row's groups.
+        const int L = k / 32 <= 8 ? 8 : 16;
+        const int rows_per_block = ROWS_PER_BLOCK * ROWS_PER_WARP * (32 / L);
+        const dim3 sgrid((n_rows + rows_per_block - 1) / rows_per_block, 1);
+#define LAUNCH(TYPE)                                                                                  \
+        if (L == 8) matvec_short_kernel<TYPE, 8><<<sgrid, block, 0, stream>>>(                       \
+            (const uint8_t*)w, (const float*)x, (float*)y, k, n_rows, (size_t)row_bytes);              \
+        else matvec_short_kernel<TYPE, 16><<<sgrid, block, 0, stream>>>(                             \
+            (const uint8_t*)w, (const float*)x, (float*)y, k, n_rows, (size_t)row_bytes);
+        switch (type_id) {
+            AIRUN_FOR_EACH_TYPE(AIRUN_CASE)
+            default: return AIRUN_ERR_BAD_TYPE;
+        }
+#undef LAUNCH
     } else if (n_tokens == 1) {
         // Each warp covers ROWS_PER_WARP rows in this path.
         const int warps = (n_rows + ROWS_PER_WARP - 1) / ROWS_PER_WARP;

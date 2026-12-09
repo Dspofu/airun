@@ -528,6 +528,22 @@ pub fn scratch_bytes(cfg: &Config, batch: usize, hosts_output: bool) -> u64 {
     if let Some(ix) = &cfg.indexer {
         total += b * ((ix.heads + 1) * ix.dim) as u64 * f32_size;
     }
+    // A prompt chunk's embedding rows, staged from a table in RAM
+    // (runtime::EmbedStage; 16-bit rows at most), and their ids.
+    total += b * cfg.n_embd as u64 * 2 + b * 4;
+    // A prompt chunk's residual on its way to the next GPU (runtime::Handoff):
+    // every GPU but the output's keeps a copy of the rows it passes on, and
+    // one in the middle of a split receives into a buffer of its own. The
+    // first also lands the next chunk's embedding and PLE rows early
+    // (runtime::EarlyInputs).
+    if !hosts_output {
+        let width = cfg.hc.as_ref().map_or(1, |h| h.count) * cfg.n_embd;
+        total += 2 * b * width as u64 * f32_size;
+        total += b * cfg.n_embd as u64 * 2;
+        if let Some(p) = &cfg.ple {
+            total += b * (p.n_heads() * p.head_dim) as u64 * f32_size;
+        }
+    }
 
     total + total / 4
 }
@@ -954,7 +970,8 @@ fn try_place(
                 let fast_last = (!twins && req.main_gpu.is_none() && req.alloc != AllocMode::Memory
                     && !cfg.tied_embeddings)
                     .then(|| fill_fastest_last(ordered, &budgets, &layer_cost, sizes, cfg, batch))
-                    .flatten();
+                    .flatten()
+                    .map(|a| share_twins(a, ordered, &budgets, &layer_cost, sizes, cfg, batch));
                 let fast_last_used = fast_last.is_some();
                 match balanced.or(fast_last).or_else(|| fill_fastest_first(ordered, &budgets, &layer_cost, sizes, cfg,
                     batch, req.alloc != AllocMode::Memory)) {
@@ -1171,6 +1188,65 @@ fn fill_fastest_last(
         out.push((d.ordinal, stop - end));
     }
     None
+}
+
+/// Shares the layers a [`fill_fastest_last`] split gave the slower GPUs (every
+/// entry but the last, which holds the output head) evenly when they are twins
+/// (perf within 10%). Filled one after the other, the first of them took all
+/// it could hold and the next only the rest: Qwen4-35B-A3B on a 5070 Ti and
+/// two RTX 5060 Ti held 15, 20 and 5 layers, and a prompt went through the
+/// pipeline at the pace of the 20 (~470 ms a 2048-token chunk against ~300
+/// and ~140 on the others). Between twins a layer costs a decode step the
+/// same wherever it runs, and the GPUs in use (the handoffs) stay as the fill
+/// chose them. An odd layer goes nearer the head, away from the embedding's
+/// GPU, which also gathers the prompt's rows.
+fn share_twins(
+    a: Vec<(i32, usize)>,
+    ordered: &[&Device],
+    budgets: &BTreeMap<i32, u64>,
+    layer_cost: &[u64],
+    sizes: &WeightSizes,
+    cfg: &Config,
+    batch: usize,
+) -> Vec<(i32, usize)> {
+    let m = a.len().saturating_sub(1);
+    if m < 2 {
+        return a;
+    }
+    let perf = |o: i32| ordered.iter().find(|d| d.ordinal == o).map_or(0.0, |d| d.perf_score());
+    let (lo, hi) = a[..m].iter().fold((f64::MAX, 0.0f64), |(l, h), &(o, _)| (l.min(perf(o)), h.max(perf(o))));
+    if lo < 0.9 * hi {
+        return a;
+    }
+    let end: usize = a[..m].iter().map(|&(_, c)| c).sum();
+    if end < m {
+        return a;
+    }
+    let fits = |o: i32, from: usize, to: usize| {
+        layer_cost[from..to].iter().sum::<u64>() + scratch_bytes(cfg, batch, false)
+            + if from == 0 { sizes.embedding } else { 0 }
+            <= budgets.get(&o).copied().unwrap_or(0)
+    };
+    // The smallest largest share that fits: from the GPU before the head
+    // down, each takes as many layers as fit up to it, and the embedding's
+    // GPU the rest (at least layer 0).
+    for cap in end.div_ceil(m)..=end {
+        let mut counts = vec![0usize; m];
+        let mut top = end;
+        for j in (1..m).rev() {
+            let mut k = cap.min(top - 1);
+            while k > 0 && !fits(a[j].0, top - k, top) {
+                k -= 1;
+            }
+            counts[j] = k;
+            top -= k;
+        }
+        if top <= cap && fits(a[0].0, 0, top) {
+            counts[0] = top;
+            return a[..m].iter().zip(counts).map(|(&(o, _), c)| (o, c)).chain(std::iter::once(a[m])).collect();
+        }
+    }
+    a
 }
 
 /// Whether a layer assignment (counts per GPU, in layer order) fits
@@ -1461,6 +1537,28 @@ mod tests {
 
     fn layers(p: &Placement) -> Vec<usize> {
         p.shards.iter().map(|s| s.layers.len()).collect()
+    }
+
+    /// A fast card and two twins, the model too big for two of them: the
+    /// fast one takes the head and the last layers, and the twins share the
+    /// rest evenly instead of the first filling up (the prompt pipeline goes
+    /// at the busier one's pace).
+    #[test]
+    fn twins_behind_the_fast_gpu_share_its_leftovers() {
+        let mut cfg = config(60);
+        cfg.tied_embeddings = false;
+        let sz = sizes(60, 600); // ~35 GiB: all three cards
+        let devs = vec![device(0, 15, 70, 256), device(1, 15, 36, 128), device(2, 15, 36, 128)];
+        let p = plan(&cfg, &sz, &devs, &PlacementRequest::default()).unwrap();
+        let l = layers(&p);
+        assert_eq!(l.len(), 3, "{l:?}");
+        assert_eq!(l.iter().sum::<usize>(), 60);
+        assert_eq!(p.shards[2].device, 0, "the fast card holds the head");
+        assert!(l[0].abs_diff(l[1]) <= 1, "the twins should share evenly: {l:?}");
+        assert!(l[0] <= l[1], "the odd layer goes away from the embedding's card: {l:?}");
+        // The fast card is as full as before: one more layer would not fit.
+        let fast = &p.shards[2];
+        assert!(fast.budget_bytes - fast.total_bytes() < 600 << 20, "{l:?}");
     }
 
     /// A model that fits the fast card only at a reduced prompt batch, with a

@@ -190,6 +190,11 @@ Every one of these has already produced a wrong conclusion here.
   nsys inflates graph launches and short kernels; `matvec_bench`'s matrices
   fit the 5070 Ti's L2, so it measures arithmetic, not memory. Make a bench
   matrix larger than L2 or test in the model.
+- **A prompt split over GPUs: read its pipeline with `AIRUN_PIPE_TRACE=1`,
+  not a profiler.** Under nsys each graph launch waits for its stream, so the
+  timeline shows the GPUs taking turns whatever the code does. The trace
+  (CUDA events) costs ~10% and also changes when uploads progress: take
+  speeds from runs without it.
 - **Measure without per-step logging** (`AIRUN_SCHED_TIMING`,
   `AIRUN_SPEC_TIMING`): use the logs to see how a step splits, not its speed.
 - **Disk/streamed experts depend on the OS file cache.** The same build gave
@@ -267,7 +272,13 @@ Every one of these has already produced a wrong conclusion here.
   `AIRUN_NO_MMQ_ASYNC=1` and `AIRUN_NO_WMMA=1` turn each off. Each path has
   selftest cases with a backward error bound.
 - Small matrices against a batch have their own kernels: `matvec_tallk_kernel`
-  (narrow F32, up to 16 tokens), `matvec_few_rows_kernel` (≤ 4 rows),
+  (narrow F32, up to 16 tokens, and matrices of ≤ 4 rows at 2–16 tokens: a
+  block a warp of 4 tokens left the GPU idle, Qwen4's hyper-connection
+  inject took ~25 µs a mix at 4–8 tokens), `matvec_few_rows_kernel` (≤ 4
+  rows, from 17 tokens), `matvec_short_kernel` (one token, rows of up to
+  512 values: the warp's lanes in teams of 8 or 16, bit-identical to
+  `matvec_kernel`, whose lane per group left 24 of 32 lanes idle on Qwen4's
+  rank-256 hyper-connection projection; `AIRUN_NO_NARROW=1`),
   `matvec_f32_rows_kernel` (the router), `matvec_f32_narrow_kernel` (the
   router at 2–8 tokens, a block a row: half the rows kernel's time, a
   1-draft verify of Qwen4-35B-A3B 14.7 → 14.4 ms; `AIRUN_NO_NARROW=1`),
@@ -380,6 +391,29 @@ Every one of these has already produced a wrong conclusion here.
   coalesced histogram passes with per-warp adds (`__match_any_sync`; the
   scores share their high bytes) and warp scans, not one thread's loops; at
   ~130k tokens that took 90-150 us a layer.
+  - Scores of a batch of 16+ queries: `qsa_score_tiled_kernel`, 32 queries
+    against a tile of blocks per CTA, queries and pooled keys staged in shared
+    memory 32 dimensions at a time, a thread's query against 8-32 blocks in
+    registers (`AIRUN_NO_QSA_TILED=1`: a warp per query and block, with a
+    shuffle reduction per head, which took several times its FMAs' time).
+  - Attention through cell lists (`qsa_attention_kernel`, `qsa::attention`):
+    a warp takes a token and a KV head and reads only the token's cells,
+    16 rows at a time (raw rows by `cp.async`, two stages, decoded to an fp16
+    tile); the KV head's 8 query heads are the MMA's n8 and the keys its m16,
+    and `movmatrix` turns Sᵀ's C fragment into P·V's B fragment. The masked
+    kernels walk the whole context and skip unselected keys, which made a
+    prompt chunk's QSA attention as dense as full attention, and an MTP
+    verify's too. Decode tokens and batches of fewer than 64 tokens (verify,
+    a short message) take it at every depth, split among warps up to one
+    block an SM (`qsa_attention_merge_kernel` joins them; decode went to the
+    scalar gathered-row kernel before); prompt chunks once the context before
+    them is twice the budget. `AIRUN_NO_QSA_SPARSE=1` goes back to the
+    masked kernels and `attention_split_sel`. Head_dim 256, 8 query heads a
+    KV head, sm_80+; the selftest checks it against the CPU (f16) and the
+    masked flash kernel (q8_0, q4_0). Next-token logprobs after long prompts
+    sit as close to the FP32 masked kernel (`AIRUN_NO_FLASH=1`) as the fp16
+    masked kernels do; all of them differ from it by up to ~1 nat at near-ties
+    past 30k tokens.
 
 ### Delta-net (Qwen3.5/3.8 and Qwen3-Next hybrids)
 
@@ -419,6 +453,28 @@ Every one of these has already produced a wrong conclusion here.
   +40-60% with the graphs). Kernels must not allocate during a capture
   (`stream_is_capturing`); a chunk whose capture fails runs uncaptured, which
   grows the scratch. Off on one GPU, where it only costs (~2%).
+- **What keeps the prompt pipeline overlapped without P2P** (WDDM). Each
+  of these held a GPU back once:
+  - The residual does not go by `cudaMemcpyPeerAsync`: with it the driver
+    held each graph launch until the stream got there, so the host fed the
+    GPUs in turn. `Handoff` copies the rows out of x (the next chunk may
+    start), takes them to a pinned RAM buffer on a send stream, and the
+    receiver brings them in on a copy stream of its own (a GPU in the middle
+    into `inp`, then into x right before its part).
+  - A chunk's graph is uploaded (`cudaGraphUpload`) on a stream of its own
+    before the launch; uploaded at the launch, it held the host until the
+    stream reached it.
+  - The first GPU's next chunk inputs (embedding and PLE rows,
+    `EarlyInputs`) go up while it runs this chunk, queued **before** this
+    chunk's copy out (`prefetch_inputs`; the callers that cut a prompt set
+    `next_chunk`). A copy engine runs copies in the order they were queued:
+    queued after the copy out they waited for all of it, ~115 ms a chunk
+    behind a PCIe x1 link.
+  - That copy out then goes on the copy engine; the other GPUs' are written
+    by a kernel (`ops::copy_to_mapped`) so a copy in queued behind it does
+    not wait. A kernel writing RAM slows the GPU's work beside it while it
+    runs (behind x1 to ~20% of its pace, behind x4 ~50%), the copy engine
+    does not.
 
 ### Kernel pitfalls
 
@@ -449,7 +505,10 @@ Every one of these has already produced a wrong conclusion here.
   nearly doubles prefill.
 - Between unequal GPUs with an untied output, `fill_fastest_last` puts the
   OUTPUT head and last layers on the fastest card: the head is read whole
-  every token and every MTP draft, the embedding only by row. A model that
+  every token and every MTP draft, the embedding only by row. Slower GPUs
+  that are twins then share the layers it gave them evenly (`share_twins`;
+  filled in turn, the first took all it could hold and a prompt went at its
+  pace); an odd layer goes nearer the head. A model that
   fits the fastest GPU only at a reduced batch gives the embedding and a layer
   or two to the slower card (`edge`) and keeps the batch.
 - **Automatic context** (`auto_ctx`): bounded by a predicted decode cost
@@ -476,7 +535,9 @@ Every one of these has already produced a wrong conclusion here.
   plan whose pinned KV cells, experts and layers exceed `available_ram`
   (unchecked, a large `-c` with several slots ended the load in the OOM
   killer, not an error).
-- **Buffers allocated after the plan must be in the plan.** MTP scratch, the
+- **Buffers allocated after the plan must be in the plan.** The prompt
+  handoff's copies, the staged embedding rows and the early inputs are in
+  `scratch_bytes`. MTP scratch, the
   delta-net stash (on every GPU), batch logits and per-slot heads are counted
   (`Config::spec_rows`, `spec_stash_bytes`, `spec_scratch_bytes`) and
   allocated at maximum size in `Runtime::reserve_buffers`; so are the MoE
@@ -669,7 +730,11 @@ Every one of these has already produced a wrong conclusion here.
   stack, `GpuTensor::expert_scale`): the gate's goes into the gate/up kernels
   (`gse`, indexed by expert id; by slot in the streamed slot cache, through
   `ExpertScale::by_slot`), up's and down's onto the routing weights
-  (`airun_moe_expert_scale`). Scaled stacks skip the CPU experts and MMQ.
+  (`airun_moe_expert_scale`). Scaled stacks skip the CPU experts. Grouped
+  MMQ takes NVFP4 stacks with their scales (`MmqGroups::gse`, `sg`, `su`:
+  the gate's per-expert and global scales and up's global scale before the
+  SwiGLU); through the fp16 grouped kernels they took ~7 of ~23 ms a layer
+  of a 2048-token chunk.
 - **MTP with experts in RAM loses** (each verified token wakes its own
   experts), so MoE drafts by default only when the model fits whole
   (`MOE_DEFAULT_DRAFT` = 2).
@@ -703,6 +768,11 @@ Every one of these has already produced a wrong conclusion here.
   plain decoding over 400 tokens. Qwen4-35B-A3B NVFP4, two GPUs: first-draft
   acceptance 92% on code, 60% on a story; alone at `--draft 6` code 104 ->
   136-165 tok/s, chat 106 -> 134, a story 106 -> 114.
+- **The head's experts stored in 16/32 bits without scales go to VRAM as
+  Q8_0** (`mtp_experts_q8`, `AIRUN_NO_MTP_Q8=1`): the NVFP4 export keeps
+  them in BF16 (1.6 GB), which a prompt chunk could only run on the fp16
+  grouped kernels. The head only drafts what the model verifies, so the
+  rounding can cost an accepted draft, never a wrong token.
 - The head is block `n_run_layers()` (`block_count` counts it), or a separate
   `mtp-*.gguf` (`--mtp`). The verify runs the delta-net without writing state
   (`DeltaStash`) and `commit` pushes only the accepted tokens
@@ -960,8 +1030,16 @@ built for it work unchanged:
 Measured; do not repeat without a new reason.
 
 - With prompt chunks graphed: reading the next chunk's PLE rows on a thread
-  while the GPUs run (within noise, the GPUs set the pace), and uploading
-  each chunk's graph on the side stream before its launch (no change).
+  while the GPUs run (within noise, the GPUs set the pace).
+- A GPU's stream waiting for its chunk graph's upload: a new graph's upload
+  only progresses while the GPU is idle, and the chunk started ~90 ms late.
+  Updating the previous chunk's graph instead (`AIRUN_GRAPH_UPDATE=1`)
+  avoids the upload but measured within noise.
+- Fewer blocks (1–2 instead of 8) for the kernel that writes a chunk's rows
+  to RAM: no change.
+- Every GPU's chunk copy out on the copy engine (`AIRUN_HANDOFF_DMA=1`, the
+  next chunk's inputs prefetched): ~8% slower than the kernel copy on the
+  middle GPUs.
 - L2 prefetch on a second stream; process GPU priority
   (`D3DKMTSetProcessSchedulingPriorityClass`); 1–2 rows per warp in the decode
   GLU; a double K/V buffer in decode attention; `cp.async` tiles in decode

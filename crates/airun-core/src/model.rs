@@ -1472,7 +1472,25 @@ pub fn mtp_supported(gguf: &GgufFile, config: &Config) -> bool {
 /// head file's copies of the embedding and output are not loaded.
 pub fn mtp_head_bytes(src: &GgufFile, config: &Config) -> u64 {
     let prefix = format!("blk.{}.", config.n_run_layers());
-    src.tensors().iter().filter(|t| t.name.starts_with(&prefix)).map(|t| t.nbytes).sum()
+    // As the head goes to VRAM: FP8 matrices and 16/32-bit experts as Q8_0.
+    src.tensors().iter().filter(|t| t.name.starts_with(&prefix)).map(|t| {
+        if t.ty == airun_gguf::GgmlType::F8_E4M3 || mtp_experts_q8(src, t) { t.n_elements() / 32 * 34 } else { t.nbytes }
+    }).sum()
+}
+
+/// Whether one of the MTP head's expert stacks goes to VRAM as Q8_0: stored
+/// in 16 or 32 bits, without scales. Qwen4-35B-A3B's NVFP4 export keeps its
+/// head's experts in BF16 (1.6 GB), which a prompt chunk could only read
+/// through the fp16 grouped kernels; as Q8_0 they take the integer ones, in
+/// about half the VRAM. The head only drafts what the model then verifies,
+/// so the rounding can cost an accepted draft, never a wrong token.
+/// AIRUN_NO_MTP_Q8=1 keeps them as stored.
+pub fn mtp_experts_q8(src: &GgufFile, info: &airun_gguf::TensorInfo) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var("AIRUN_NO_MTP_Q8").is_ok_and(|v| v.trim() == "1"))
+        && matches!(info.ty, airun_gguf::GgmlType::BF16 | airun_gguf::GgmlType::F16 | airun_gguf::GgmlType::F32)
+        && info.dims.len() == 3 && info.row_size() % 32 == 0
+        && info.name.strip_suffix(".weight").is_some_and(|b| src.tensor(&format!("{b}.scale")).is_none())
 }
 
 /// VRAM speculative decoding allocates once it starts (runtime::spec), on
@@ -1551,11 +1569,23 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
             } else {
                 None
             };
+            let experts = |suffix: &str| -> Result<GpuTensor> {
+                let n = name(suffix);
+                match gguf.tensor(&n) {
+                    Some(info) if mtp_experts_q8(gguf, info) => {
+                        requantize(gguf, info, airun_gguf::GgmlType::Q8_0, 1.0, dev, stream).map_err(|_| {
+                            CoreError::Other(format!("could not requantize {n} to Q8_0; run with \
+                                AIRUN_NO_MTP_Q8=1 to keep the MTP head's experts as stored"))
+                        })
+                    }
+                    _ => load_packed(gguf, &n, dev, stream, config),
+                }
+            };
             FfnWeights::Moe {
                 router: load_packed(gguf, &name("ffn_gate_inp.weight"), dev, stream, config)?,
-                gate_exps: load_packed(gguf, &name("ffn_gate_exps.weight"), dev, stream, config)?,
-                up_exps: load_packed(gguf, &name("ffn_up_exps.weight"), dev, stream, config)?,
-                down_exps: load_packed(gguf, &name("ffn_down_exps.weight"), dev, stream, config)?,
+                gate_exps: experts("ffn_gate_exps.weight")?,
+                up_exps: experts("ffn_up_exps.weight")?,
+                down_exps: experts("ffn_down_exps.weight")?,
                 shared,
             }
         } else {
@@ -2244,11 +2274,12 @@ fn load_head_q8(gguf: &Arc<GgufFile>, device: i32, stream: &Stream, config: &Con
         "could not requantize output.weight to Q8_0; run with AIRUN_NO_HEAD_Q8=1 to keep it as stored".into()))
 }
 
-/// A matrix decoded, multiplied by `scale` and re-encoded as `ty` on the CPU
-/// threads, then uploaded.
+/// A matrix (or a stack of experts) decoded, multiplied by `scale` and
+/// re-encoded as `ty` on the CPU threads, then uploaded.
 fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_gguf::GgmlType, scale: f32,
               device: i32, stream: &Stream) -> Result<GpuTensor> {
     let (k, rows) = (info.row_size() as usize, info.n_rows() as usize);
+    let n_experts = if info.dims.len() == 3 { info.dims[2] as usize } else { 1 };
     let layout = ty.layout().ok_or_else(|| CoreError::Other(format!("{ty} has no block layout")))?;
     let row_bytes = k / layout.elements as usize * layout.bytes as usize;
     let src = gguf.tensor_bytes(info)?;
@@ -2286,6 +2317,7 @@ fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_ggu
         return Err(CoreError::Other(format!("could not requantize {} from {} to {ty}", info.name, info.ty)));
     }
     gguf.release_bytes(src);
+    let rows = rows / n_experts;
     Ok(GpuTensor {
         data: upload_packed(device, &dst, stream)?,
         host_experts: None,
@@ -2294,8 +2326,8 @@ fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_ggu
         k,
         rows,
         row_bytes,
-        expert_stride: 0,
-        n_experts: 1,
+        expert_stride: if n_experts > 1 { rows * row_bytes } else { 0 },
+        n_experts,
         device,
         global_scale: 1.0,
         expert_scale: None,

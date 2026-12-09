@@ -83,7 +83,14 @@ unsafe extern "C" {
 
     pub fn airun_capture_begin(stream: Stream) -> Status;
     pub fn airun_capture_end(stream: Stream, exec_out: *mut *mut c_void) -> Status;
+    pub fn airun_capture_end_update(
+        stream: Stream,
+        exec: *mut c_void,
+        exec_out: *mut *mut c_void,
+        updated: *mut i32,
+    ) -> Status;
     pub fn airun_graph_launch(exec: *mut c_void, stream: Stream) -> Status;
+    pub fn airun_graph_upload(exec: *mut c_void, stream: Stream) -> Status;
     pub fn airun_graph_destroy(exec: *mut c_void);
     pub fn airun_capture_once(on: i32);
 
@@ -139,7 +146,9 @@ mod stub {
         fn airun_memset(a: *mut c_void, b: i32, c: u64, d: Stream) -> Status = NO_CUDA;
         fn airun_capture_begin(a: Stream) -> Status = NO_CUDA;
         fn airun_capture_end(a: Stream, b: *mut *mut c_void) -> Status = NO_CUDA;
+        fn airun_capture_end_update(a: Stream, b: *mut c_void, c: *mut *mut c_void, d: *mut i32) -> Status = NO_CUDA;
         fn airun_graph_launch(a: *mut c_void, b: Stream) -> Status = NO_CUDA;
+        fn airun_graph_upload(a: *mut c_void, b: Stream) -> Status = NO_CUDA;
         fn airun_stream_create(a: i32, b: *mut Stream) -> Status = NO_CUDA;
         fn airun_stream_destroy(a: Stream) -> Status = NO_CUDA;
         fn airun_stream_synchronize(a: Stream) -> Status = NO_CUDA;

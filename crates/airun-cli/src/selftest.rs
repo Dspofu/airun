@@ -141,6 +141,7 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_rmsnorm(args.device, &stream, &mut report)?;
     test_swiglu(args.device, &stream, &mut report)?;
     test_rope(args.device, &stream, &mut report)?;
+    test_copy_to_mapped(args.device, &stream, &mut report)?;
 
     println!("\n== attention ==");
     test_attention(args.device, &stream, &mut report)?;
@@ -163,11 +164,13 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_kv_in_ram(args.device, &stream, &mut report)?;
     test_split_multi(args.device, &stream, &mut report)?;
     test_rmsnorm_gated(args.device, &stream, &mut report)?;
+    test_rmsnorm_grouped(args.device, &stream, &mut report)?;
     test_split_head_gate(args.device, &stream, &mut report)?;
 
     println!("\n== mixture of experts ==");
     test_moe_router(args.device, &stream, &mut report)?;
     test_moe_ffn(args.device, &stream, &mut report)?;
+    test_moe_mmq(args.device, &stream, &mut report)?;
     test_moe_decode_types(args.device, &stream, &mut report)?;
 
     println!(
@@ -1396,15 +1399,20 @@ fn test_delta_defer(device: i32, stream: &Stream, report: &mut Report) -> Result
 /// BF16/F16 matrices of 512+ rows go to matvec_half_kernel, narrow ones to
 /// matvec_half_tallk_kernel (one block per row and token), F32 ones of more
 /// than four rows with 2..8 tokens to matvec_f32_narrow_kernel, other types to
-/// matvec_tallk_kernel. Against the f64 CPU product, held to f32
-/// accumulation error.
+/// matvec_tallk_kernel. Matrices of up to four rows (Qwen4's hyper-connection
+/// inject, 4 x 8192) take the tall-K kernels up to 16 tokens and
+/// matvec_few_rows_kernel past them (20 here); quantized ones of 512+ rows of
+/// at most 512 values go to matvec_short_kernel for one token. Against the
+/// f64 CPU product, held to f32 accumulation error.
 fn test_matvec_few_tokens(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     // K 320 and 192: one token goes to matvec_half_shortk_kernel (rows of
     // fewer than 512 values, not a multiple of 256). F32 256 x 2048 is a MoE
     // router.
     for (ty, n_rows, k) in [(GgmlType::BF16, 600usize, 512usize), (GgmlType::F16, 600, 512), (GgmlType::BF16, 320, 512),
                             (GgmlType::F16, 48, 512), (GgmlType::F32, 48, 512), (GgmlType::F32, 256, 2048),
-                            (GgmlType::Q8_0, 48, 512), (GgmlType::BF16, 1030, 320), (GgmlType::F16, 700, 192)] {
+                            (GgmlType::Q8_0, 48, 512), (GgmlType::BF16, 1030, 320), (GgmlType::F16, 700, 192),
+                            (GgmlType::BF16, 4, 8192), (GgmlType::F32, 1, 2048), (GgmlType::Q8_0, 3, 1024),
+                            (GgmlType::Q8_0, 1000, 256), (GgmlType::Q8_0, 530, 384), (GgmlType::Q4_K, 600, 512)] {
         #[allow(non_snake_case)]
         let K = k;
         let layout = ty.layout().unwrap();
@@ -1421,7 +1429,7 @@ fn test_matvec_few_tokens(device: i32, stream: &Stream, report: &mut Report) -> 
         }
         let d_w = DeviceBuffer::<u8>::from_slice(device, &packed, stream)?;
         let mut worst = 0f64;
-        for n_tok in [1usize, 2, 3, 4, 5, 8] {
+        for n_tok in [1usize, 2, 3, 4, 5, 8, 20].into_iter().filter(|&t| t <= 8 || n_rows <= 4) {
             let x = rng.floats(n_tok * K);
             let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
             let d_y = DeviceBuffer::<f32>::new(device, n_tok * n_rows)?;
@@ -1828,6 +1836,59 @@ fn test_delta_rule(device: i32, stream: &Stream, report: &mut Report) -> Result<
         format!("max_abs {sabs:.3e}  max_rel {srel:.3e}"),
         sabs <= 1e-5,
     );
+    Ok(())
+}
+
+/// The hyper-connection norm: one RMSNorm per d-wide row, row r scaled by
+/// gamma r % group. 2048 and 5120 take the vector kernel (rows of 1024-float
+/// multiples), 96 the scalar one; in place too, as the PLE block calls it.
+/// A prompt chunk's rows copied into mapped pinned RAM by the SMs
+/// (ops::copy_to_mapped), as the handoff between GPUs without peer access.
+fn test_copy_to_mapped(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    let mut rng = Rng::new(0x15_9000);
+    for n in [4usize, 1000, 2048 * 4 * 64 + 4] {
+        let x = rng.floats(n);
+        let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+        let host = airun_cuda::PinnedBuffer::<f32>::new(n)?;
+        ops::copy_to_mapped(host.device_ptr(device)? as *mut std::ffi::c_void, d_x.as_ptr().cast(), n * 4, stream)?;
+        stream.synchronize()?;
+        let same = host.as_slice() == x.as_slice();
+        report.case(&format!("copy to mapped RAM, {n} floats"),
+            if same { "exact".to_string() } else { "differs".to_string() }, same);
+    }
+    Ok(())
+}
+
+fn test_rmsnorm_grouped(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    const GROUP: usize = 4;
+    const EPS: f32 = 1e-6;
+    let mut rng = Rng::new(0x15_8000);
+    for (d, rows) in [(2048usize, 4usize), (2048, 12), (5120, 8), (96, 8)] {
+        let x: Vec<f32> = rng.floats(rows * d).iter().enumerate()
+            .map(|(i, v)| v * (1.0 + (i / d) as f32)).collect();
+        let w = rng.floats(GROUP * d);
+        let mut cpu = vec![0f32; rows * d];
+        for r in 0..rows {
+            let row = &x[r * d..(r + 1) * d];
+            let ss: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let inv = 1.0 / (ss / d as f64 + f64::from(EPS)).sqrt();
+            for i in 0..d {
+                cpu[r * d + i] = (f64::from(row[i]) * inv * f64::from(w[(r % GROUP) * d + i])) as f32;
+            }
+        }
+        let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+        let d_w = DeviceBuffer::<f32>::from_slice(device, &w, stream)?;
+        let d_o = DeviceBuffer::<f32>::new(device, rows * d)?;
+        airun_cuda::hc::rmsnorm_grouped(d_o.as_mut_ptr().cast(), d_x.as_ptr().cast(), d_w.as_ptr().cast(), d, rows,
+            GROUP, EPS, stream)?;
+        let (_, rel) = compare(&cpu, &d_o.to_vec(stream)?);
+        // In place, as the PLE block normalizes its keys.
+        airun_cuda::hc::rmsnorm_grouped(d_x.as_mut_ptr().cast(), d_x.as_ptr().cast(), d_w.as_ptr().cast(), d, rows,
+            GROUP, EPS, stream)?;
+        let (_, rel_in) = compare(&cpu, &d_x.to_vec(stream)?);
+        report.case(&format!("rmsnorm grouped, {rows} rows of {d}"),
+            format!("max_rel {rel:.3e}, in place {rel_in:.3e}"), rel <= 1e-5 && rel_in <= 1e-5);
+    }
     Ok(())
 }
 
@@ -2300,6 +2361,136 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     let peak = scale_of(&a);
     report.case(&format!("moe expert-major batch vs token-major, {n2} tokens"),
         format!("max_abs {abs:.3e}, peak {peak:.3e}"), abs <= peak * 2e-3 && peak > 1e-3);
+    }
+    Ok(())
+}
+
+/// The batch's integer expert kernels (hybrid::moe_mmq, then the grouped
+/// combine) against the CPU, for Q8_0 and NVFP4 stacks with the scales a
+/// ModelOpt export brings: gate and up global ones, and one per expert on each
+/// stack (the gate's into the kernels, up's and down's on the routing
+/// weights). 96 tokens take the 32-token tiles, 320 the 64-token ones; one
+/// expert gets every token's first slot, one gets none.
+fn test_moe_mmq(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    // The integer kernels copy weights 8 groups of 32 at a time.
+    const N_EMBD: usize = 256;
+    const FF: usize = 256;
+    const N_EXPERTS: usize = 6;
+    const TOP_K: usize = 2;
+    const SG: f32 = 0.37;
+    const SU: f32 = 1.9;
+    let mut rng = Rng::new(0x17_1000);
+    for ty in [GgmlType::Q8_0, GgmlType::NVFP4] {
+        let layout = ty.layout().unwrap();
+        let elems = layout.elements as usize;
+        let gate_row_bytes = N_EMBD / elems * layout.bytes as usize;
+        let down_row_bytes = FF / elems * layout.bytes as usize;
+        let (gate_stride, down_stride) = (FF * gate_row_bytes, N_EMBD * down_row_bytes);
+        let mut stack = |n: usize| {
+            let mut b = random_blocks(&mut rng, ty, n / elems);
+            if ty == GgmlType::NVFP4 {
+                // Run scales of 2^-5..2^-1, as an export's are once its global
+                // scale is out: random bytes reach 224 and push the SwiGLU's
+                // outputs past what the int8 path's half-precision scales hold.
+                for block in b.chunks_mut(36) {
+                    for s in &mut block[..4] {
+                        *s = ((3 + rng.byte() % 5) << 3) | (rng.byte() & 7);
+                    }
+                }
+            }
+            b
+        };
+        let (gate_w, up_w, down_w) =
+            (stack(N_EXPERTS * FF * N_EMBD), stack(N_EXPERTS * FF * N_EMBD), stack(N_EXPERTS * N_EMBD * FF));
+        let deq = |packed: &[u8], n: usize| {
+            let mut out = vec![0f32; n];
+            dequant::dequantize(ty, packed, n, &mut out).unwrap();
+            out
+        };
+        let (gate_f, up_f, down_f) = (deq(&gate_w, N_EXPERTS * FF * N_EMBD), deq(&up_w, N_EXPERTS * FF * N_EMBD),
+            deq(&down_w, N_EXPERTS * N_EMBD * FF));
+        let per: Vec<[f32; 3]> = (0..N_EXPERTS).map(|e| {
+            let f = e as f32;
+            [0.45 + 0.31 * f, 1.7 - 0.23 * f, 0.6 + 0.17 * f]
+        }).collect();
+        let kt = ops::KernelType(ty.id() as i32);
+        let d_gate = DeviceBuffer::<u8>::from_slice(device, &gate_w, stream)?;
+        let d_up = DeviceBuffer::<u8>::from_slice(device, &up_w, stream)?;
+        let d_down = DeviceBuffer::<u8>::from_slice(device, &down_w, stream)?;
+        let column = |i: usize| DeviceBuffer::<f32>::from_slice(device,
+            &per.iter().map(|p| p[i]).collect::<Vec<_>>(), stream);
+        let (d_pg, d_pu, d_pd) = (column(0)?, column(1)?, column(2)?);
+        let ew = |base: *const std::ffi::c_void, stride: usize, row_bytes: usize, scale: f32,
+                  escale: *const std::ffi::c_void| airun_cuda::hybrid::ExpertWeights {
+            ty: kt, tab: std::ptr::null(), base, stride, row_bytes, resident: std::ptr::null(), scale, escale };
+        let (g, u, d) = (ew(d_gate.as_ptr(), gate_stride, gate_row_bytes, SG, d_pg.as_ptr().cast()),
+            ew(d_up.as_ptr(), gate_stride, gate_row_bytes, SU, std::ptr::null()),
+            ew(d_down.as_ptr(), down_stride, down_row_bytes, 1.0, std::ptr::null()));
+        if !airun_cuda::hybrid::moe_mmq_supported(&g, &u, &d, N_EMBD, FF) {
+            println!("  skip  moe integer expert kernels {ty}: needs sm_80 or newer");
+            continue;
+        }
+        for n in [96usize, 320] {
+            let x = rng.floats(n * N_EMBD);
+            let ids: Vec<i32> = (0..n * TOP_K)
+                .map(|i| if i % TOP_K == 0 { 0 } else { ((i / TOP_K) % (N_EXPERTS - 2) + 1) as i32 })
+                .collect();
+            let w: Vec<f32> = (0..n * TOP_K).map(|i| 0.2 + 0.05 * (i % 7) as f32).collect();
+
+            let mut cpu = vec![0f32; n * N_EMBD];
+            let mut h = vec![0f32; FF];
+            for t in 0..n {
+                let xt = &x[t * N_EMBD..(t + 1) * N_EMBD];
+                for slot in 0..TOP_K {
+                    let e = ids[t * TOP_K + slot] as usize;
+                    let [pg, pu, pd] = per[e];
+                    for (r, hr) in h.iter_mut().enumerate() {
+                        let row = (e * FF + r) * N_EMBD;
+                        let dot = |m: &[f32]| m[row..row + N_EMBD].iter().zip(xt).map(|(a, b)| a * b).sum::<f32>();
+                        let (gd, ud) = (SG * pg * dot(&gate_f), SU * pu * dot(&up_f));
+                        *hr = gd / (1.0 + (-gd).exp()) * ud;
+                    }
+                    let wt = w[t * TOP_K + slot] * pd;
+                    for c in 0..N_EMBD {
+                        let row = &down_f[(e * N_EMBD + c) * FF..(e * N_EMBD + c + 1) * FF];
+                        cpu[t * N_EMBD + c] += wt * row.iter().zip(&h).map(|(a, b)| a * b).sum::<f32>();
+                    }
+                }
+            }
+
+            let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+            let d_ids = DeviceBuffer::<i32>::from_slice(device, &ids, stream)?;
+            let d_w = DeviceBuffer::<f32>::from_slice(device, &w, stream)?;
+            airun_cuda::hybrid::moe_expert_scale(d_w.as_mut_ptr().cast(), d_ids.as_ptr().cast(),
+                d_pu.as_ptr().cast(), d_pd.as_ptr().cast(), n * TOP_K, stream)?;
+            let scratch = DeviceBuffer::<i32>::new(device, N_EXPERTS)?;
+            let offsets = DeviceBuffer::<i32>::new(device, N_EXPERTS + 1)?;
+            let perm = DeviceBuffer::<i32>::new(device, n * TOP_K)?;
+            airun_cuda::hybrid::moe_sort(d_ids.as_ptr(), n * TOP_K, N_EXPERTS, scratch.as_mut_ptr(),
+                offsets.as_mut_ptr(), perm.as_mut_ptr(), stream)?;
+            let (xq_bytes, hq_bytes) = airun_cuda::hybrid::moe_mmq_scratch_bytes(N_EMBD, FF, TOP_K);
+            let xq = DeviceBuffer::<u8>::new(device, n * xq_bytes)?;
+            let hq = DeviceBuffer::<u8>::new(device, n * hq_bytes)?;
+            let d_h = DeviceBuffer::<f32>::new(device, n * TOP_K * FF)?;
+            let ypair = DeviceBuffer::<f32>::new(device, n * TOP_K * N_EMBD)?;
+            let xh = DeviceBuffer::<u16>::new(device, n * N_EMBD)?;
+            let d_y = DeviceBuffer::<f32>::zeroed(device, n * N_EMBD, stream)?;
+            airun_cuda::hybrid::moe_mmq(&g, &u, &d, d_x.as_ptr().cast(), xq.as_mut_ptr().cast(),
+                perm.as_ptr().cast(), offsets.as_ptr().cast(), d_h.as_mut_ptr().cast(), hq.as_mut_ptr().cast(),
+                ypair.as_mut_ptr().cast(), N_EMBD, FF, n, TOP_K, N_EXPERTS, stream)?;
+            airun_cuda::hybrid::moe_grouped_phase(g, u, d, d_x.as_ptr().cast(), perm.as_ptr().cast(),
+                offsets.as_ptr().cast(), d_w.as_ptr().cast(), d_h.as_mut_ptr().cast(), ypair.as_mut_ptr().cast(),
+                d_y.as_mut_ptr().cast(), N_EMBD, FF, n, TOP_K, N_EXPERTS, xh.as_mut_ptr().cast(), None,
+                airun_cuda::hybrid::GROUPED_COMBINE, stream)?;
+            let gpu = d_y.to_vec(stream)?;
+            // Both activations go through int8 (per 32): within that rounding
+            // of the output's peak, as the decode's integer kernels.
+            let (abs, _) = compare(&cpu, &gpu);
+            let peak = scale_of(&cpu);
+            report.case(&format!("moe integer expert kernels {ty}, scaled, {n} tokens"),
+                format!("max_abs {abs:.3e} ({:.2}% of the output peak {peak:.3e})", 100.0 * abs / peak),
+                abs <= 0.02 * peak && peak > 1e-3);
+        }
     }
     Ok(())
 }
@@ -2822,7 +3013,7 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
         let g = 64.min(n - t0);
         qsa::score(d_scores.as_mut_ptr(), max_blocks, d_q.as_ptr(), d_pooled.as_ptr(), d_pos.as_ptr(), t0, g,
             HEADS, DIM, R, WIDTH, max_blocks, stream)?;
-        qsa::select(d_scores.as_ptr(), max_blocks, d_pos.as_ptr(), t0, g, R, WIDTH, std::ptr::null_mut(),
+        qsa::select(d_scores.as_ptr(), max_blocks, d_pos.as_ptr(), t0, g, R, WIDTH, std::ptr::null_mut(), 0,
             d_mask.as_mut_ptr(), words, stream)?;
         let sc = d_scores.to_vec(stream)?;
         for qi in 0..g {
@@ -2926,7 +3117,7 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
         let d_p1 = DeviceBuffer::from_slice(device, &[p], stream)?;
         qsa::score(d_scores.as_mut_ptr(), max_blocks, d_q.offset_ptr(t * HEADS * DIM), d_pooled.as_ptr(),
             d_p1.as_ptr(), 0, 1, HEADS, DIM, R, WIDTH, max_blocks, stream)?;
-        qsa::select(d_scores.as_ptr(), max_blocks, d_p1.as_ptr(), 0, 1, R, WIDTH, d_list.as_mut_ptr(),
+        qsa::select(d_scores.as_ptr(), max_blocks, d_p1.as_ptr(), 0, 1, R, WIDTH, d_list.as_mut_ptr(), 0,
             std::ptr::null_mut(), words, stream)?;
         ops::attention_split_sel(d_o.as_mut_ptr(), &partial, d_qa.offset_ptr(t * NH * HD), d_k.as_ptr(),
             d_v.as_ptr(), d_p1.as_ptr(), NH, NKV, HD, CTX, scale, 0, 16, ops::KvType::F16, d_list.as_ptr(), stream)?;
@@ -2943,7 +3134,176 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     }
     report.case("qsa decode attention through the cell list (split kernel)",
         format!("max_abs {dec_err:.3e}"), dec_err <= 1e-3 && list_ok);
-    test_qsa_select_long(device, stream, report)
+    test_qsa_select_long(device, stream, report)?;
+    test_qsa_score_long(device, stream, report)?;
+    test_qsa_attention(device, stream, report)
+}
+
+/// qsa::attention (each query's own cells) against the CPU over an f16 cache
+/// and against the masked flash kernel over q8_0 and q4_0 caches: 16 heads on
+/// 2 KV heads at head_dim 256 (qwen4exp), lists of `WIDTH` scattered cells
+/// ending in a tail, a query inside the budget and one with a single cell;
+/// whole, the first 7 queries (a verify's size) and one deep query (decode)
+/// split among warps.
+fn test_qsa_attention(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::qsa;
+    use ops::KvType;
+    const NH: usize = 16;
+    const NKV: usize = 2;
+    const HD: usize = 256;
+    const CTX: usize = 6144;
+    const WIDTH: usize = 515;
+    if !qsa::attention_ok(NH, NKV, HD, KvType::Q4_0) {
+        println!("  (qsa list attention: not on this GPU)");
+        return Ok(());
+    }
+    let mut rng = Rng::new(0x05A_0004);
+    let n = 70;
+    let mut pos: Vec<i32> = vec![0, 300];
+    pos.extend((0..n as i32 - 2).map(|i| 5000 + 7 * i));
+    let words = CTX.div_ceil(32);
+    let stride = words.max(1 + WIDTH);
+    let mut lists = vec![0i32; n * stride];
+    let mut mask = vec![0u32; n * words];
+    let mut cells_of: Vec<Vec<usize>> = Vec::new();
+    for (t, &p) in pos.iter().enumerate() {
+        let p = p as usize;
+        let cells: Vec<usize> = if p < WIDTH {
+            (0..=p).collect()
+        } else {
+            let mut set: std::collections::BTreeSet<usize> = (p - 2..=p).collect();
+            while set.len() < WIDTH {
+                set.insert((rng.next_u64() % (p as u64 - 2)) as usize);
+            }
+            set.into_iter().collect()
+        };
+        lists[t * stride] = cells.len() as i32 - 1;
+        for (i, &c) in cells.iter().enumerate() {
+            lists[t * stride + 1 + i] = c as i32;
+            mask[t * words + c / 32] |= 1 << (c % 32);
+        }
+        cells_of.push(cells);
+    }
+    let q = rng.floats(n * NH * HD);
+    let kf = rng.floats(CTX * NKV * HD);
+    let vf = rng.floats(CTX * NKV * HD);
+    let all: Vec<i32> = (0..CTX as i32).collect();
+    let d_all = DeviceBuffer::from_slice(device, &all, stream)?;
+    let d_kf = DeviceBuffer::from_slice(device, &kf, stream)?;
+    let d_vf = DeviceBuffer::from_slice(device, &vf, stream)?;
+    let d_q = DeviceBuffer::from_slice(device, &q, stream)?;
+    let d_pos = DeviceBuffer::from_slice(device, &pos, stream)?;
+    let d_lists = DeviceBuffer::from_slice(device, &lists, stream)?;
+    let d_mask = DeviceBuffer::from_slice(device, &mask, stream)?;
+    let d_out = DeviceBuffer::<f32>::new(device, n * NH * HD)?;
+    let d_ref = DeviceBuffer::<f32>::new(device, n * NH * HD)?;
+    const FEW: usize = 7;
+    let d_few = DeviceBuffer::<f32>::new(device, FEW * NH * HD)?;
+    let d_partial = DeviceBuffer::<f32>::new(device, FEW * NH * qsa::MAX_SPLITS * (HD + 2))?;
+    let scale = 1.0 / (HD as f32).sqrt();
+    for kv in [KvType::F16, KvType::Q8_0, KvType::Q4_0] {
+        let row = kv.row_bytes(HD);
+        let kc = DeviceBuffer::<u8>::zeroed(device, NKV * CTX * row, stream)?;
+        let vc = DeviceBuffer::<u8>::zeroed(device, NKV * CTX * row, stream)?;
+        ops::kv_store(kc.as_mut_ptr(), vc.as_mut_ptr(), d_kf.as_ptr(), d_vf.as_ptr(), d_all.as_ptr(), CTX, NKV, HD,
+            CTX, kv, stream)?;
+        qsa::attention(d_out.as_mut_ptr(), d_q.as_ptr(), kc.as_ptr(), vc.as_ptr(), d_lists.as_ptr(), stride, n, NH,
+            NKV, HD, CTX, scale, kv, None, stream)?;
+        let got = d_out.to_vec(stream)?;
+        qsa::attention(d_few.as_mut_ptr(), d_q.as_ptr(), kc.as_ptr(), vc.as_ptr(), d_lists.as_ptr(), stride, FEW, NH,
+            NKV, HD, CTX, scale, kv, Some(&d_partial), stream)?;
+        let few = d_few.to_vec(stream)?;
+        let deep = 2;
+        qsa::attention(d_few.as_mut_ptr(), d_q.offset_ptr(deep * NH * HD), kc.as_ptr(), vc.as_ptr(),
+            d_lists.offset_ptr(deep * stride), stride, 1, NH, NKV, HD, CTX, scale, kv, Some(&d_partial), stream)?;
+        let one = d_few.to_vec(stream)?;
+        let (want, against) = if kv == KvType::F16 {
+            let h = |x: f32| half::f16::from_f32(x).to_f32();
+            let mut want = vec![0f32; n * NH * HD];
+            for (t, cells) in cells_of.iter().enumerate() {
+                for hd in 0..NH {
+                    let kvh = hd / (NH / NKV);
+                    let qv = &q[(t * NH + hd) * HD..][..HD];
+                    let s: Vec<f64> = cells.iter().map(|&j| {
+                        let kr = &kf[(j * NKV + kvh) * HD..][..HD];
+                        qv.iter().zip(kr).map(|(&a, &b)| f64::from(a) * f64::from(h(b))).sum::<f64>()
+                            * f64::from(scale)
+                    }).collect();
+                    let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+                    let sum: f64 = e.iter().sum();
+                    for (ci, &j) in cells.iter().enumerate() {
+                        let vr = &vf[(j * NKV + kvh) * HD..][..HD];
+                        for d in 0..HD {
+                            want[(t * NH + hd) * HD + d] += (e[ci] / sum * f64::from(h(vr[d]))) as f32;
+                        }
+                    }
+                }
+            }
+            (want, "the CPU")
+        } else {
+            ops::attention_masked(d_ref.as_mut_ptr(), d_q.as_ptr(), kc.as_ptr(), vc.as_ptr(), d_pos.as_ptr(), n, NH,
+                NKV, HD, CTX, scale, 0, kv, Some((d_mask.as_ptr(), words)), 0, stream)?;
+            (d_ref.to_vec(stream)?, "the masked flash kernel")
+        };
+        let (abs, _) = compare(&want, &got);
+        report.case(&format!("qsa attention through cell lists, {} cache, against {against}", kv.name()),
+            format!("max_abs {abs:.3e}"), abs <= 3e-3);
+        let (abs, _) = compare(&want[..FEW * NH * HD], &few);
+        report.case(&format!("qsa attention, {FEW} queries split among warps, {} cache", kv.name()),
+            format!("max_abs {abs:.3e}"), abs <= 3e-3);
+        let (abs, _) = compare(&want[deep * NH * HD..(deep + 1) * NH * HD], &one[..NH * HD]);
+        report.case(&format!("qsa attention, one query split among warps, {} cache", kv.name()),
+            format!("max_abs {abs:.3e}"), abs <= 3e-3);
+    }
+    Ok(())
+}
+
+/// Block scores of a prefill group deep in a long context (the tiled kernel,
+/// several tiles per CTA): 40 queries whose last ones fall short of their
+/// tile, one whose context fits the budget, against sums in f64.
+fn test_qsa_score_long(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::qsa;
+    const R: usize = 4;
+    const WIDTH: usize = 2048 + R - 1;
+    const DIM: usize = 128;
+    let mut rng = Rng::new(0x05A_0003);
+    for heads in [4usize, 2, 8] {
+        let max_blocks = 180_000 / R;
+        // Queries 1..40 at the end of a 180k context, query 0 inside the budget.
+        let mut pos: Vec<i32> = vec![1000];
+        pos.extend((0..39).map(|i| 179_961 + i));
+        let n = pos.len();
+        let q = rng.floats(n * heads * DIM);
+        let pooled = rng.floats(max_blocks * DIM);
+        let d_q = DeviceBuffer::from_slice(device, &q, stream)?;
+        let d_pooled = DeviceBuffer::from_slice(device, &pooled, stream)?;
+        let d_pos = DeviceBuffer::from_slice(device, &pos, stream)?;
+        let d_scores = DeviceBuffer::<f32>::from_slice(device, &vec![-1f32; n * max_blocks], stream)?;
+        qsa::score(d_scores.as_mut_ptr(), max_blocks, d_q.as_ptr(), d_pooled.as_ptr(), d_pos.as_ptr(), 0, n,
+            heads, DIM, R, WIDTH, max_blocks, stream)?;
+        let got = d_scores.to_vec(stream)?;
+        let mut rel = 0f64;
+        let mut untouched = got[..max_blocks].iter().all(|&x| x == -1.0);
+        for qi in [1usize, 2, 20, 38, 39] {
+            let nb = (pos[qi] as usize + 1) / R;
+            untouched &= got[qi * max_blocks + nb..(qi + 1) * max_blocks].iter().all(|&x| x == -1.0);
+            for b in 0..nb {
+                let mut want = 0f64;
+                let mut mag = 0f64;
+                for h in 0..heads {
+                    let row = &q[(qi * heads + h) * DIM..][..DIM];
+                    let d: f64 = row.iter().zip(&pooled[b * DIM..][..DIM]).map(|(&a, &k)| f64::from(a) * f64::from(k)).sum();
+                    want += d.max(0.0);
+                    mag += row.iter().zip(&pooled[b * DIM..][..DIM]).map(|(&a, &k)| f64::from(a * k).abs()).sum::<f64>();
+                }
+                rel = rel.max((f64::from(got[qi * max_blocks + b]) - want).abs() / mag.max(1e-30));
+            }
+        }
+        report.case(&format!("qsa block scores at 180k tokens, {heads} indexer heads"),
+            format!("max err {rel:.2e} of |q|.|k|, past-the-end untouched {untouched}"), rel <= 1e-6 && untouched);
+    }
+    Ok(())
 }
 
 /// The selection alone deep in a long context, as qwen4exp decodes it (r 4,
@@ -2971,8 +3331,14 @@ fn test_qsa_select_long(device: i32, stream: &Stream, report: &mut Report) -> Re
     let d_scores = DeviceBuffer::from_slice(device, &scores, stream)?;
     let d_pos = DeviceBuffer::from_slice(device, &pos, stream)?;
     let d_mask = DeviceBuffer::<u32>::zeroed(device, n * words, stream)?;
-    qsa::select(d_scores.as_ptr(), stride, d_pos.as_ptr(), 0, n, R, WIDTH, std::ptr::null_mut(),
+    qsa::select(d_scores.as_ptr(), stride, d_pos.as_ptr(), 0, n, R, WIDTH, std::ptr::null_mut(), 0,
         d_mask.as_mut_ptr(), words, stream)?;
+    // The batch form: every query's list in a row of its own.
+    let lstride = words.max(1 + WIDTH);
+    let d_lists = DeviceBuffer::<i32>::new(device, n * lstride)?;
+    qsa::select(d_scores.as_ptr(), stride, d_pos.as_ptr(), 0, n, R, WIDTH, d_lists.as_mut_ptr(), lstride,
+        std::ptr::null_mut(), words, stream)?;
+    let lists = d_lists.to_vec(stream)?;
     let mask = d_mask.to_vec(stream)?;
     let d_list = DeviceBuffer::<i32>::new(device, 1 + WIDTH)?;
     let mut ok = true;
@@ -2995,10 +3361,12 @@ fn test_qsa_select_long(device: i32, stream: &Stream, report: &mut Report) -> Re
         ok &= got == cells;
         // The decode form: one query, the list.
         qsa::select(d_scores.offset_ptr(qi * stride), stride, d_pos.offset_ptr(qi), 0, 1, R, WIDTH,
-            d_list.as_mut_ptr(), std::ptr::null_mut(), words, stream)?;
+            d_list.as_mut_ptr(), 0, std::ptr::null_mut(), words, stream)?;
         let list = d_list.to_vec(stream)?;
         let count = list[0] as usize + 1;
         ok &= list[1..1 + count].iter().map(|&x| x as usize).collect::<Vec<_>>() == cells;
+        let row = &lists[qi * lstride..];
+        ok &= row[1..1 + row[0] as usize + 1].iter().map(|&x| x as usize).collect::<Vec<_>>() == cells;
     }
     report.case("qsa selection to 1M positions: bulk ties, shared high bytes, zeros",
         format!("{n} queries, mask and list"), ok);
