@@ -19,6 +19,12 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `6c1eca8` | `Dspofu` - `Claude` | The 2/5-of-RAM pin cap (a Windows limit) applied on Linux too, so a MoE whose missing experts fit the free RAM streamed them from the file
+  - Qwen4-35B-A3B Q4_K_M on one RTX 3060 (16.8 GiB of experts outside VRAM, 30 GB RAM): `run --draft 6` 18.7 -> 35.0 tok/s; the user's `serve --parallel 4 -c 248144 --draft 6` one request ~31 tok/s, three at once ~33 summed (before, three did not finish in 10 min).
+
+[X] - commit `01d17ac` | `Dspofu` - `Claude` | `--draft` with the expert cache uploading experts from the host (one GPU, experts read from the file) failed with CUDA error 900/901 (stream capture invalidated) on the first draft: MTP's verify, head and advance graphs did not check for uploads
+  - Qwen4-35B-A3B Q4_K_M on one RTX 3060, `run --draft 6`: failed before, now 6.1 tok/s with 52% of drafts accepted; cargo test passes.
+
 [X] - commit `81f22fb` | `Dspofu` - `Claude` | Qwen4-35B-A3B decode on 3 GPUs: fewer and shorter kernels per verify step (programmatic dependent launch in the captured graphs, the shared expert in two launches instead of six, the hyper-connection mix in five launches instead of eight, PLE rows read during the drafts, the MTP head's eh_proj read once a draft)
   - serve --draft 6 --parallel 4: one stream ~187 -> ~199 tok/s, four summed ~219 -> ~223; at a fixed 2 drafts (AIRUN_DRAFT_FIXED=1) the verify step 12.92 -> 11.96 ms, all five switches set against unset; prompt speed unchanged; perplexity bit-identical with and without AIRUN_NO_PDL=1 on the decode and batched-prompt paths; selftest 479/479 and cargo test pass.
 

@@ -613,8 +613,12 @@ Every one of these has already produced a wrong conclusion here.
   fit free RAM (minus `--ram-reserve`) stay in the mmap; a prefetcher with
   `PrefetchVirtualMemory`/`madvise` reads the next layers, already at the
   SSD's ceiling. If the MoE experts do not fit the budget either, all of them
-  are streamed from the file (no half-mapped state); the budget is capped at 2/5
-  of the installed RAM, where Windows stopped pinning. With an explicit
+  are streamed from the file (no half-mapped state); on Windows the budget is
+  capped at 2/5 of the installed RAM, where it stopped pinning
+  (`disk::pinnable_ram`; Linux pins up to the free RAM). Streaming is much
+  slower than mapped experts, and more so with MTP: Qwen4-35B-A3B Q4_K_M on
+  one 12 GB GPU and 30 GB RAM, `--draft 6`, 18.7 tok/s streamed (the cap
+  applied on Linux too) against 35.0 mapped. With an explicit
   `--disk-offload` and layers on disk, MTP defaults to 6 drafts
   (`DISK_DEFAULT_DRAFT`): more tokens per pass is what helps.
 - Load runs one upload thread per GPU (`Uploads` in `model.rs`): a copy
@@ -1054,6 +1058,11 @@ built for it work unchanged:
     at once measure nothing.
 19. **`pkill -f "airun serve"` kills the shell running it**; use `pkill -x
     airun`.
+20. **The expert cache's uploads cannot be captured.** With missed experts
+    read from the host (`MoeScratch::upload`), a MoE layer reads its routing
+    back mid-pass; every graph path, MTP's verify, head and advance included,
+    checks `Runtime::uploads_experts` (otherwise CUDA error 900/901 on the
+    first draft, seen on one GPU where the experts stream from the file).
 
 ---
 
