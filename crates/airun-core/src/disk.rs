@@ -173,6 +173,13 @@ fn process_memory_impl() -> Option<(u64, Option<u64>)> {
     Some((kb * 1024, None))
 }
 
+/// The most RAM one process may pin. Windows refused to pin past ~43% of
+/// the RAM (32 GB machine), so there it is 2/5 of it; Linux pins up to what
+/// is free, which the loader checks against `--ram-reserve` anyway.
+pub fn pinnable_ram() -> u64 {
+    if cfg!(windows) { total_ram().map_or(u64::MAX, |t| t / 5 * 2) } else { u64::MAX }
+}
+
 /// RAM kept free for the system and other programs when deciding what the
 /// weights may pin, unless `--ram-reserve` says otherwise: a tenth of the
 /// installed RAM, between 2 and 8 GiB.

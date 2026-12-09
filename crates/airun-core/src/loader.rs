@@ -489,9 +489,9 @@ pub fn load(
                     }
                 }
             }
-            // Windows refused to pin past ~43% of the RAM here, so past that
-            // the experts are read from the file too.
-            let pinnable = crate::disk::total_ram().map_or(u64::MAX, |t| t / 5 * 2);
+            // Past what the system lets one process pin (2/5 of the RAM on
+            // Windows) the experts are read from the file too.
+            let pinnable = crate::disk::pinnable_ram();
             if let Some(budget) = ram_budget.filter(|&b| mapped_expert_bytes > b.min(pinnable)) {
                 if disk_offload {
                     crate::model::stream_experts();
