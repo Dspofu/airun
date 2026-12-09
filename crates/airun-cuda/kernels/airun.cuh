@@ -31,6 +31,19 @@ typedef int32_t airun_status;
         if (_e != cudaSuccess) return (airun_status)_e; \
     } while (0)
 
+// Programmatic dependent launch (sm_90+), first thing in every kernel. In a
+// captured graph whose kernel-to-kernel edges are programmatic (pdl_edges in
+// device.cu), the next kernel's blocks launch once all of this kernel's
+// blocks have started, and wait here until it has finished and its writes
+// are visible: the launch overlaps the kernel before instead of following
+// its drain. Anywhere else both instructions do nothing. Nothing may touch
+// global memory before it.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define AIRUN_PDL_WAIT() asm volatile("griddepcontrol.wait;\n\tgriddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define AIRUN_PDL_WAIT() do {} while (0)
+#endif
+
 // ---------------------------------------------------------------------------
 // bfloat16
 // ---------------------------------------------------------------------------

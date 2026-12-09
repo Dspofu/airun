@@ -97,6 +97,7 @@ unsafe extern "C" {
     pub fn airun_stream_create(ordinal: i32, out: *mut Stream) -> Status;
     pub fn airun_stream_destroy(stream: Stream) -> Status;
     pub fn airun_stream_synchronize(stream: Stream) -> Status;
+    pub fn airun_stream_query(stream: Stream) -> Status;
     pub fn airun_stream_wait_event(stream: Stream, ev: Event) -> Status;
 
     pub fn airun_event_create(out: *mut Event) -> Status;
@@ -152,6 +153,7 @@ mod stub {
         fn airun_stream_create(a: i32, b: *mut Stream) -> Status = NO_CUDA;
         fn airun_stream_destroy(a: Stream) -> Status = NO_CUDA;
         fn airun_stream_synchronize(a: Stream) -> Status = NO_CUDA;
+        fn airun_stream_query(a: Stream) -> Status = NO_CUDA;
         fn airun_stream_wait_event(a: Stream, b: Event) -> Status = NO_CUDA;
         fn airun_event_create(a: *mut Event) -> Status = NO_CUDA;
         fn airun_event_destroy(a: Event) -> Status = NO_CUDA;

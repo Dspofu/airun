@@ -37,6 +37,7 @@ __global__ void causal_conv1d_kernel(
     const int reverse,
     const int keep_state,
     float* const* __restrict__ states = nullptr) {  // rows mode: row blockIdx.y, one token each
+    AIRUN_PDL_WAIT();
 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
@@ -93,6 +94,7 @@ __global__ void causal_conv1d_oop_kernel(
     const float* __restrict__ x, float* __restrict__ out, const float* __restrict__ weight,
     const float* __restrict__ state, const int n_tokens, const int channels, const int kernel,
     const int apply_silu, const int reverse) {
+    AIRUN_PDL_WAIT();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const int hist = kernel - 1;
@@ -118,6 +120,7 @@ __global__ void causal_conv1d_oop_kernel(
 __global__ void conv_state_push_kernel(
     const float* __restrict__ x, float* __restrict__ state, const int n_tokens, const int channels,
     const int kernel) {
+    AIRUN_PDL_WAIT();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const int hist = kernel - 1;
@@ -139,6 +142,7 @@ __global__ void l2norm_kernel(
     float* __restrict__ x,
     const int head_dim,
     const float eps) {
+    AIRUN_PDL_WAIT();
 
     extern __shared__ float shared[];
     float* row = x + (size_t)blockIdx.x * head_dim;
@@ -186,6 +190,7 @@ __global__ void delta_gates_kernel(
     float* __restrict__ beta_out,       // [n_tokens][n_v_heads]
     const int n_tokens,
     const int n_v_heads) {
+    AIRUN_PDL_WAIT();
 
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_tokens * n_v_heads) return;
@@ -232,6 +237,7 @@ __global__ void delta_rule_par_kernel(
     const int n_v_heads,
     const int head_k_dim,
     const int head_v_dim) {
+    AIRUN_PDL_WAIT();
 
     const int vh = blockIdx.x;
     const int dv = threadIdx.x;          // 0..head_v_dim
@@ -335,6 +341,7 @@ __global__ __launch_bounds__(256) void delta_rule_reg_kernel(
     const int head_v_dim,
     const int keep_state,
     float* const* __restrict__ states = nullptr) {  // rows mode: row blockIdx.z, one token each
+    AIRUN_PDL_WAIT();
 
     if (states) {
         const size_t r = blockIdx.z;
@@ -437,6 +444,7 @@ __global__ void delta_rule_kernel(
     const int n_v_heads,
     const int head_k_dim,
     const int head_v_dim) {
+    AIRUN_PDL_WAIT();
 
     const int vh = blockIdx.x;
     if (vh >= n_v_heads) return;
@@ -510,6 +518,7 @@ __global__ void rmsnorm_gated_kernel(
     const float eps,
     const int gate_first,
     const int sigmoid_gate) {
+    AIRUN_PDL_WAIT();
 
     extern __shared__ float shared[];
     const size_t base = (size_t)blockIdx.x * n;
@@ -563,6 +572,7 @@ __global__ void split_head_gate_kernel(
     const int n_heads,
     const int head_dim,
     const int interleaved) {
+    AIRUN_PDL_WAIT();
 
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = n_tokens * n_heads * head_dim;
@@ -590,6 +600,7 @@ __global__ void sigmoid_gate_kernel(
     float* __restrict__ out,
     const float* __restrict__ gate,
     const int64_t n) {
+    AIRUN_PDL_WAIT();
 
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -616,6 +627,7 @@ __global__ void split_qkv_grouped_kernel(
     const int head_k,
     const int head_v,
     const int v_per_k) {
+    AIRUN_PDL_WAIT();
 
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int group = 2 * head_k + v_per_k * head_v;
@@ -647,6 +659,7 @@ __global__ void slice_columns_kernel(
     const int src_width,
     const int offset,
     const int width) {
+    AIRUN_PDL_WAIT();
 
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_tokens * width) return;

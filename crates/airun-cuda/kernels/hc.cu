@@ -8,11 +8,13 @@
 // (build_hc_mix / build_hc_combine / build_ple), op for op.
 
 #include "airun.cuh"
+#include "vecdotq.cuh"
 
 // RMSNorm of every d-wide row; row r scales by gamma (r % group) of `w`.
 __global__ void rmsnorm_grouped_kernel(
     float* __restrict__ out, const float* __restrict__ x, const float* __restrict__ w,
     const int d, const int group, const float eps) {
+    AIRUN_PDL_WAIT();
     __shared__ float red[32];
     __shared__ float inv;
     const int row = blockIdx.x;
@@ -36,6 +38,7 @@ __global__ void rmsnorm_grouped_kernel(
 template <int V>
 __global__ __launch_bounds__(256) void rmsnorm_grouped_vec_kernel(
     float* out, const float* x, const float* __restrict__ w, const int d, const int group, const float eps) {
+    AIRUN_PDL_WAIT();
     __shared__ float red[32];
     __shared__ float inv;
     const int row = blockIdx.x;
@@ -68,6 +71,7 @@ __global__ __launch_bounds__(256) void rmsnorm_grouped_vec_kernel(
 __global__ void hc_pre_kernel(
     float* __restrict__ out, const float* __restrict__ xn, const float* __restrict__ gate,
     const int n_tokens, const int hc, const int d) {
+    AIRUN_PDL_WAIT();
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_tokens * d) return;
     const int t = idx / d, i = idx % d;
@@ -80,6 +84,7 @@ __global__ void hc_pre_kernel(
 }
 
 __global__ void silu_scale_kernel(float* __restrict__ x, const int n, const float scale) {
+    AIRUN_PDL_WAIT();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float v = x[i] * scale;
@@ -91,6 +96,7 @@ __global__ void silu_scale_kernel(float* __restrict__ x, const int n, const floa
 __global__ void hc_post_kernel(
     float* __restrict__ x, const float* __restrict__ b, const float* __restrict__ inject,
     const int n_tokens, const int hc, const int d) {
+    AIRUN_PDL_WAIT();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)n_tokens * hc * d) return;
     const int i = idx % d;
@@ -106,6 +112,7 @@ __global__ void hc_post_kernel(
 __global__ void ple_gate_kernel(
     float* __restrict__ gated, const float* __restrict__ key, const float* __restrict__ query,
     const float* __restrict__ value, const int hc, const int d) {
+    AIRUN_PDL_WAIT();
     __shared__ float red[32];
     __shared__ float g_sh;
     const int tc = blockIdx.x;
@@ -139,6 +146,7 @@ __global__ void ple_conv_kernel(
     float* __restrict__ x, const float* __restrict__ gated, const float* __restrict__ xn,
     const float* __restrict__ hist, const float* __restrict__ w,
     const int n_tokens, const int ch, const int K, const int dil) {
+    AIRUN_PDL_WAIT();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)n_tokens * ch) return;
     const int c = idx % ch;
@@ -153,6 +161,7 @@ __global__ void ple_conv_kernel(
 __global__ void ple_hist_kernel(
     float* __restrict__ out, const float* __restrict__ xn, const float* __restrict__ hist,
     const int n_tokens, const int ch, const int H) {
+    AIRUN_PDL_WAIT();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)H * ch) return;
     const int c = idx % ch;
@@ -163,14 +172,210 @@ __global__ void ple_hist_kernel(
 // The residual starts as hc copies of the embedding.
 __global__ void hc_expand_kernel(float* __restrict__ x, const float* __restrict__ e, const int n_tokens,
                                  const int hc, const int d) {
+    AIRUN_PDL_WAIT();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)n_tokens * hc * d) return;
     x[idx] = e[(idx / ((size_t)hc * d)) * d + idx % d];
 }
 
+// ---------------------------------------------------------------------------
+// A mix of a few tokens (decode, MTP verify) in fewer launches. Every one of
+// the ~2000 kernels of a Qwen4-35B-A3B verify costs its launch and the wait
+// for the kernel before it, about a microsecond on top of its work, and a mix
+// ran eight: the norm, a quantize, the low-rank down, the four-row inject
+// matvec over K = hc * d, the SwiGLU-like scale, a second quantize, the up
+// and hc_pre. The fused forms below leave five: the norm (with the first
+// quantize and the inject), the down, the scale (with the second quantize),
+// the up and hc_pre.
+// ---------------------------------------------------------------------------
+
+// Q8 activation blocks of 8 consecutive lanes' float4 (32 values), with
+// quantize_q8a_kernel's arithmetic: the matvec reads the same blocks either
+// way. All 32 lanes of the warp must call it.
+__device__ __forceinline__ void q8a_store_float4(block_q8a* blk, const float4 v) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float dq = amax / 127.0f;
+    const float id = dq > 0.0f ? 1.0f / dq : 0.0f;
+    const int q0 = __float2int_rn(v.x * id), q1 = __float2int_rn(v.y * id);
+    const int q2 = __float2int_rn(v.z * id), q3 = __float2int_rn(v.w * id);
+    int sum = q0 + q1 + q2 + q3;
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const int lane8 = threadIdx.x & 7;
+    ((uint32_t*)blk->qs)[lane8] = (uint32_t)(q0 & 0xff) | ((uint32_t)(q1 & 0xff) << 8)
+        | ((uint32_t)(q2 & 0xff) << 16) | ((uint32_t)(q3 & 0xff) << 24);
+    if (lane8 == 0) blk->ds = __floats2half2_rn(dq, dq * (float)sum);
+}
+
+__device__ __forceinline__ float bf16_lo(uint32_t u) { return __uint_as_float(u << 16); }
+__device__ __forceinline__ float bf16_hi(uint32_t u) { return __uint_as_float(u & 0xFFFF0000u); }
+
+// rmsnorm_grouped_vec_kernel and what a mix does next with its rows, in one
+// launch. q8 (or null): the normalized rows as Q8 activation blocks for the
+// down projection. parts (or null): this stream's share of the inject matvec,
+// parts[row][j] = sum over the row's d columns of inject[j][c * d + i] * xn[i]
+// (inject BF16, [group][group * d], c = row % group), which hc_post_parts_kernel
+// adds over the streams in a fixed order. group <= 4.
+template <int V>
+__global__ __launch_bounds__(256) void rmsnorm_grouped_fused_kernel(
+    float* __restrict__ out, block_q8a* __restrict__ q8, float* __restrict__ parts,
+    const float* __restrict__ x, const float* __restrict__ w, const uint16_t* __restrict__ inject,
+    const int d, const int group, const float eps) {
+    AIRUN_PDL_WAIT();
+    __shared__ float red[32];
+    __shared__ float inv;
+    __shared__ float pred[8][4];
+    const int row = blockIdx.x;
+    const int c = row % group;
+    const float4* xr = (const float4*)(x + (size_t)row * d);
+    float4* o = (float4*)(out + (size_t)row * d);
+    const float4* g = (const float4*)(w + (size_t)c * d);
+    float4 v[V];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+        v[j] = xr[threadIdx.x + j * 256];
+        ss = fmaf(v[j].x, v[j].x, ss);
+        ss = fmaf(v[j].y, v[j].y, ss);
+        ss = fmaf(v[j].z, v[j].z, ss);
+        ss = fmaf(v[j].w, v[j].w, ss);
+    }
+    ss = block_reduce_sum(ss, red);
+    if (threadIdx.x == 0) inv = rsqrtf(ss / (float)d + eps);
+    __syncthreads();
+    const float s = inv;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+        const float4 gg = g[threadIdx.x + j * 256];
+        v[j] = make_float4(v[j].x * s * gg.x, v[j].y * s * gg.y, v[j].z * s * gg.z, v[j].w * s * gg.w);
+        o[threadIdx.x + j * 256] = v[j];
+    }
+    if (q8 != nullptr) {
+#pragma unroll
+        for (int j = 0; j < V; ++j)
+            q8a_store_float4(q8 + ((size_t)row * d + 4 * (threadIdx.x + j * 256)) / 32, v[j]);
+    }
+    if (parts != nullptr) {
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const size_t kw = (size_t)group * d;
+#pragma unroll
+        for (int j = 0; j < V; ++j) {
+            const size_t e = (size_t)c * d + 4 * (threadIdx.x + j * 256);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r >= group) break;
+                const uint2 u = *(const uint2*)(inject + r * kw + e);
+                acc[r] = fmaf(bf16_lo(u.x), v[j].x, acc[r]);
+                acc[r] = fmaf(bf16_hi(u.x), v[j].y, acc[r]);
+                acc[r] = fmaf(bf16_lo(u.y), v[j].z, acc[r]);
+                acc[r] = fmaf(bf16_hi(u.y), v[j].w, acc[r]);
+            }
+        }
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float t = warp_reduce_sum(acc[r]);
+            if (lane == 0) pred[warp][r] = t;
+        }
+        __syncthreads();
+        if (threadIdx.x < group) {
+            float t = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) t += pred[k][threadIdx.x];
+            parts[(size_t)row * group + threadIdx.x] = t;
+        }
+    }
+}
+
+// silu_scale_kernel and, into q8 (or null), quantize_q8a_kernel of its output,
+// one warp per 32-value group.
+__global__ void silu_scale_q8_kernel(float* __restrict__ x, block_q8a* __restrict__ q8, const int64_t n_groups,
+                                     const float scale) {
+    AIRUN_PDL_WAIT();
+    const int64_t g = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (g >= n_groups) return;   // g is warp-uniform
+    float v = x[g * 32 + lane] * scale;
+    v = v / (1.0f + __expf(-v));
+    x[g * 32 + lane] = v;
+    if (q8 == nullptr) return;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float dq = amax / 127.0f;
+    const float id = dq > 0.0f ? 1.0f / dq : 0.0f;
+    const int qi = __float2int_rn(v * id);
+    int sum = qi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    q8[g].qs[lane] = (int8_t)qi;
+    if (lane == 0) q8[g].ds = __floats2half2_rn(dq, dq * (float)sum);
+}
+
+// hc_post_kernel with the inject logits as rmsnorm_grouped_fused_kernel's
+// parts: inject[t][j] = sum over the streams c of parts[t][c][j].
+__global__ void hc_post_parts_kernel(
+    float* __restrict__ x, const float* __restrict__ b, const float* __restrict__ parts,
+    const int n_tokens, const int hc, const int d) {
+    AIRUN_PDL_WAIT();
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)n_tokens * hc * d) return;
+    const int i = idx % d;
+    const size_t tc = idx / d;
+    const int t = (int)(tc / hc), j = (int)(tc % hc);
+    float s = 0.0f;
+    for (int c = 0; c < hc; ++c) s += parts[((size_t)t * hc + c) * hc + j];
+    const float w = 2.0f / (1.0f + __expf(-s / (float)hc));
+    x[idx] += b[(size_t)t * d + i] * w;
+}
+
 static int blocks_for(size_t n, int threads) { return (int)((n + threads - 1) / threads); }
 
 extern "C" {
+
+// See rmsnorm_grouped_fused_kernel: rows of a multiple of 1024 up to 8192,
+// 16-byte aligned, group <= 4; inject and parts both given or both null.
+airun_status airun_rmsnorm_grouped_fused(void* out, void* q8, void* parts, const void* x, const void* w,
+                                         const void* inject, int32_t d, int32_t n_rows, int32_t group, float eps,
+                                         cudaStream_t stream) {
+    if (n_rows <= 0) return AIRUN_OK;
+    const uintptr_t al = (uintptr_t)out | (uintptr_t)x | (uintptr_t)w | (uintptr_t)inject;
+    if ((al & 15) != 0 || d % 1024 != 0 || d > 8192 || group < 1 || group > 4
+        || (inject == nullptr) != (parts == nullptr))
+        return (airun_status)cudaErrorInvalidValue;
+    switch (d / 1024) {
+#define FUSED(V) case V: rmsnorm_grouped_fused_kernel<V><<<n_rows, 256, 0, stream>>>( \
+            (float*)out, (block_q8a*)q8, (float*)parts, (const float*)x, (const float*)w, \
+            (const uint16_t*)inject, d, group, eps); break;
+        FUSED(1) FUSED(2) FUSED(3) FUSED(4) FUSED(5) FUSED(6) FUSED(8)
+#undef FUSED
+        default: return (airun_status)cudaErrorInvalidValue;
+    }
+    AIRUN_CHECK_LAUNCH();
+}
+
+// q8 null: silu_scale. Otherwise n a multiple of 32.
+airun_status airun_silu_scale_q8(void* x, void* q8, int32_t n, float scale, cudaStream_t stream) {
+    if (n <= 0) return AIRUN_OK;
+    if (q8 != nullptr && n % 32 != 0) return (airun_status)cudaErrorInvalidValue;
+    if (q8 == nullptr) {
+        silu_scale_kernel<<<blocks_for(n, 256), 256, 0, stream>>>((float*)x, n, scale);
+    } else {
+        silu_scale_q8_kernel<<<blocks_for((size_t)n, 256), 256, 0, stream>>>(
+            (float*)x, (block_q8a*)q8, (int64_t)n / 32, scale);
+    }
+    AIRUN_CHECK_LAUNCH();
+}
+
+airun_status airun_hc_post_parts(void* x, const void* b, const void* parts, int32_t n_tokens, int32_t hc,
+                                 int32_t d, cudaStream_t stream) {
+    if (n_tokens <= 0) return AIRUN_OK;
+    hc_post_parts_kernel<<<blocks_for((size_t)n_tokens * hc * d, 256), 256, 0, stream>>>(
+        (float*)x, (const float*)b, (const float*)parts, n_tokens, hc, d);
+    AIRUN_CHECK_LAUNCH();
+}
 
 airun_status airun_rmsnorm_grouped(void* out, const void* x, const void* w, int32_t d, int32_t n_rows,
                                    int32_t group, float eps, cudaStream_t stream) {

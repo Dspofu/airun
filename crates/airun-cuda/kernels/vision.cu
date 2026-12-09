@@ -16,6 +16,7 @@
 __global__ void layernorm_kernel(float* __restrict__ out, const float* __restrict__ x,
                                  const float* __restrict__ w, const float* __restrict__ b,
                                  const int n, const float eps) {
+    AIRUN_PDL_WAIT();
     extern __shared__ float shared[];
     const float* xr = x + (size_t)blockIdx.x * n;
     float* outr = out + (size_t)blockIdx.x * n;
@@ -47,6 +48,7 @@ __global__ void layernorm_kernel(float* __restrict__ out, const float* __restric
 // y[r][i] += bias[i] for `rows` rows of n.
 __global__ void add_bias_kernel(float* __restrict__ y, const float* __restrict__ bias,
                                 const int64_t total, const int n) {
+    AIRUN_PDL_WAIT();
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) y[i] += bias[i % n];
 }
@@ -61,6 +63,7 @@ __global__ void vision_qkv_kernel(float* __restrict__ q_out, half* __restrict__ 
                                   const float* __restrict__ qkv, const int32_t* __restrict__ pos_y,
                                   const int32_t* __restrict__ pos_x, const int n, const int n_head,
                                   const int hd, const int hdp, const float base) {
+    AIRUN_PDL_WAIT();
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;   // 0 .. hdp-1
@@ -93,6 +96,7 @@ __global__ void vision_qkv_kernel(float* __restrict__ q_out, half* __restrict__ 
 // [n][H][hdp] -> [n][H * hd], dropping the padding.
 __global__ void vision_unpad_kernel(float* __restrict__ out, const float* __restrict__ in,
                                     const int64_t total, const int hd, const int hdp) {
+    AIRUN_PDL_WAIT();
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int64_t row = i / hd;   // (token, head)

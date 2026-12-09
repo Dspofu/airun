@@ -114,6 +114,13 @@ fn draft_load(path: &std::path::Path, vocab: usize) -> Vec<u32> {
     b[16..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
+/// AIRUN_NO_EH_STREAMS=1: Qwen4's MTP head multiplies eh_proj by each
+/// hyper-connection stream's input in turn instead of all of them at once.
+fn eh_streams_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("AIRUN_NO_EH_STREAMS").is_ok_and(|v| v.trim() != "0"))
+}
+
 /// How many extra rows the draft keeps (AIRUN_DRAFT_EXTRA; 0 turns them
 /// off). 8192 rows of a 5120-wide Q5_K head are 29 MB, ~40 us a draft step.
 const DEFAULT_DRAFT_EXTRA: usize = 8192;
@@ -1465,14 +1472,26 @@ impl Runtime {
             ops::rmsnorm(hs.xn.as_mut_ptr(), sp.h.as_ptr(), mtp.hnorm.as_ptr(), hw, n, cfg.rms_eps, stream)?;
         }
         let (row, hrow) = (d * std::mem::size_of::<f32>(), hw * std::mem::size_of::<f32>());
-        ops::copy_2d(sp.cat.as_mut_ptr(), 2 * row, sp.e.as_ptr(), row, row, n, stream)?;
-        for s in 0..count {
-            ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, hs.xn.offset_ptr(s * d), hrow, row, n, stream)?;
-            matvec(&mtp.eh_proj, &sp.cat, &st.xb2, n, &st.q8act, stream)?;
-            ops::copy_2d(st.x.offset_ptr(s * d), hrow, st.xb2.as_ptr(), row, row, n, stream)?;
+        if n * count <= self.max_batch && !eh_streams_disabled() {
+            // Every stream in one product: row (t, s) of cat is
+            // [enorm(e_t) | hnorm(h)_t,s], and the product's rows in that
+            // order are x's streams, so eh_proj (BF16 in the NVFP4 exports)
+            // is read once a draft instead of once a stream.
+            for s in 0..count {
+                ops::copy_2d(sp.cat.offset_ptr(2 * d * s), 2 * row * count, sp.e.as_ptr(), row, row, n, stream)?;
+            }
+            ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, hs.xn.as_ptr(), row, row, n * count, stream)?;
+            matvec(&mtp.eh_proj, &sp.cat, &st.x, n * count, &st.q8act, stream)?;
+        } else {
+            ops::copy_2d(sp.cat.as_mut_ptr(), 2 * row, sp.e.as_ptr(), row, row, n, stream)?;
+            for s in 0..count {
+                ops::copy_2d(sp.cat.offset_ptr(d), 2 * row, hs.xn.offset_ptr(s * d), hrow, row, n, stream)?;
+                matvec(&mtp.eh_proj, &sp.cat, &st.xb2, n, &st.q8act, stream)?;
+                ops::copy_2d(st.x.offset_ptr(s * d), hrow, st.xb2.as_ptr(), row, row, n, stream)?;
+            }
         }
         self.run_block_hc(si, &mtp.layer, &sp.kv, None, cfg.n_run_layers(), n, cfg)?;
-        self.hc_mix(si, head, n, cfg)
+        self.hc_mix(si, head, n, cfg).map(|_| ())
     }
 
     /// Everything between two verifies as one captured graph per accepted
@@ -1481,9 +1500,14 @@ impl Runtime {
     /// into the next step's token on the device. One launch and one readback,
     /// where the host had waited on each head step in turn. `toks` are the m
     /// tokens after the verify's first, `pos0` the position of the first.
-    fn advance_graphed(&mut self, toks: &[u32], pos0: usize) -> Result<Vec<u32>> {
+    fn advance_graphed(&mut self, toks: &[u32], pos0: usize, prev: u32) -> Result<Vec<u32>> {
         let k = self.draft_now();
         let m = toks.len();
+        let ahead = self.ple_ahead();
+        if ahead {
+            // The slots read_ahead polls; the graph's copies overwrite them.
+            self.spec.as_mut().expect("set up by spec_init").picks_host.as_mut_slice()[..k].fill(-1);
+        }
         let taken = {
             let sp = self.spec.as_mut().expect("set up by spec_init");
             if sp.agraphs.len() < m {
@@ -1535,11 +1559,72 @@ impl Runtime {
         if !with_commit {
             self.commit_graphed(m, 0..si)?;
         }
+        if ahead {
+            self.ple_read_ahead(prev, toks, k)?;
+        }
         self.states[si].stream.synchronize()?;
         if !with_commit {
             self.commit_graphed(m, si..si + 1)?;
         }
         Ok(self.sp().picks_host.as_slice()[..k].iter().map(|&t| t as u32).collect())
+    }
+
+    /// Whether the drafting step reads the next verify's PLE rows ahead
+    /// (`ple_read_ahead`); AIRUN_NO_PLE_AHEAD=1 leaves them all to the verify.
+    fn ple_ahead(&self) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_PLE_AHEAD").is_ok_and(|v| v.trim() != "0"));
+        !off && self.model.ple_table.is_some() && self.mixed.is_none()
+    }
+
+    /// Reads the next verify's PLE rows while the head drafts: the main
+    /// model's token at once, each draft but the last as the graph copies it
+    /// out. The verify then reads only the last draft's, beside its first
+    /// layer; the table sits on a drive (~0.35 ms a token's 16 rows, ~0.65 ms
+    /// for 48), and read there after the drafts its rows held the first GPU
+    /// ~0.75 ms a step. `prev` and `toks` are the step's committed tokens.
+    fn ple_read_ahead(&self, prev: u32, toks: &[u32], k: usize) -> Result<()> {
+        let m = toks.len();
+        let mut before = Vec::with_capacity(m);
+        before.push(prev);
+        before.extend_from_slice(&toks[..m - 1]);
+        let mut ids = vec![toks[m - 1] as i32];
+        self.ple_fill_after(&before, &ids)?;
+        for i in 0..k.saturating_sub(1) {
+            let Some(d) = self.wait_pick(i)? else { break };
+            ids.push(d as i32);
+            self.ple_fill_after(&before, &ids)?;
+        }
+        Ok(())
+    }
+
+    /// Draft `i` once the advance graph has copied it to `picks_host`; None
+    /// if the graph finished without it (the slot was not reset) or takes
+    /// unusually long, which leaves its rows to the verify.
+    fn wait_pick(&self, i: usize) -> Result<Option<u32>> {
+        let st = self.states.last().expect("a runtime has at least one device");
+        let at = self.sp().picks_host.as_slice()[i..].as_ptr();
+        let start = std::time::Instant::now();
+        let mut spins = 0u32;
+        loop {
+            // SAFETY: a slot of the live pinned picks, written by the graph's copy.
+            let v = unsafe { std::ptr::read_volatile(at) };
+            if v >= 0 {
+                return Ok(Some(v as u32));
+            }
+            spins += 1;
+            if spins % 64 == 0 {
+                if st.stream.query()? {
+                    // SAFETY: as above; the copies have all landed.
+                    let v = unsafe { std::ptr::read_volatile(at) };
+                    return Ok((v >= 0).then_some(v as u32));
+                }
+                if start.elapsed() > std::time::Duration::from_millis(100) {
+                    return Ok(None);
+                }
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// The advance on the output device's stream; `with_commit` includes the
@@ -1559,7 +1644,13 @@ impl Runtime {
             st.tokens.copy_from_host_at(0, toks, &st.stream)?;
             st.positions.copy_from_host_at(0, &positions[..m], &st.stream)?;
         }
+        // Each draft but the last also goes to the host as it is picked, for
+        // ple_read_ahead (the last comes with the rest at the end).
+        let ahead = self.ple_ahead();
         self.mtp_body(m, 0)?;
+        if ahead && k > 1 {
+            self.pick_to_host(0)?;
+        }
         for i in 1..k {
             let st = &self.states[si];
             let sp = self.sp();
@@ -1569,10 +1660,21 @@ impl Runtime {
             ops::copy_2d(st.tokens.as_mut_ptr(), 4, sp.picks.offset_ptr(i - 1), 4, 4, 1, &st.stream)?;
             st.positions.copy_from_host_at(0, &positions[m - 1 + i..m + i], &st.stream)?;
             self.mtp_body(1, i)?;
+            if ahead && i + 1 < k {
+                self.pick_to_host(i)?;
+            }
         }
         let st = &self.states[si];
         let sp = self.spec.as_mut().expect("set up by spec_init");
         sp.picks.copy_to_host(&mut sp.picks_host.as_mut_slice()[..k], &st.stream)?;
+        Ok(())
+    }
+
+    /// Queues the copy of draft `i` into its `picks_host` slot.
+    fn pick_to_host(&mut self, i: usize) -> Result<()> {
+        let st = self.states.last().expect("a runtime has at least one device");
+        let sp = self.spec.as_mut().expect("set up by spec_init");
+        sp.picks.copy_to_host_at(i, &mut sp.picks_host.as_mut_slice()[i..i + 1], &st.stream)?;
         Ok(())
     }
 
@@ -2156,7 +2258,7 @@ impl Runtime {
                 if ended.is_none() && room == k && k > 0 && !graphs_disabled() {
                     let mut toks = input[1..committed].to_vec();
                     toks.push(next);
-                    drafts = self.advance_graphed(&toks, p + 1)?;
+                    drafts = self.advance_graphed(&toks, p + 1, t)?;
                     self.n_past = p + committed;
                     self.history.extend_from_slice(&input[..committed]);
                     t = next;

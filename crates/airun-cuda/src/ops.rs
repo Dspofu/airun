@@ -67,6 +67,13 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     fn airun_matvec_glu(type_id: i32, wg: *const c_void, wu: *const c_void, x: *const c_void,
         y: *mut c_void, k: i32, n_rows: i32, row_bytes: u64, stream: ffi::Stream) -> Status;
+    #[allow(clippy::too_many_arguments)]
+    fn airun_matvec_half_glu(type_id: i32, wg: *const c_void, wu: *const c_void, x: *const c_void,
+        y: *mut c_void, k: i32, n_rows: i32, n_tokens: i32, row_bytes: u64, wl: *const c_void, logit: *mut c_void,
+        stream: ffi::Stream) -> Status;
+    #[allow(clippy::too_many_arguments)]
+    fn airun_matvec_half_sigmoid(type_id: i32, w: *const c_void, x: *const c_void, y: *mut c_void, k: i32,
+        n_rows: i32, n_tokens: i32, row_bytes: u64, logit: *const c_void, stream: ffi::Stream) -> Status;
     fn airun_mmq_glu_supported(type_id: i32, wg: *const c_void, wu: *const c_void,
         xq: *const c_void, k: i32, n_rows: i32, row_bytes: u64, n_tokens: i32) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -399,6 +406,75 @@ pub fn matvec_glu(ty: KernelType, wg: *const c_void, wu: *const c_void, x: *cons
         Err(CudaError::NotBuiltWithCuda)
     }
 }
+
+/// Whether [`matvec_half_glu`] takes these: BF16 or F16 rows of a multiple
+/// of 256 values, 16-byte aligned, against 1..8 tokens.
+pub fn half_glu_takes(ty: KernelType, wg: *const c_void, wu: *const c_void, x: *const c_void,
+    k: usize, row_bytes: usize, n_tokens: usize) -> bool {
+    const F16: i32 = 1;
+    const BF16: i32 = 30;
+    (ty.0 == F16 || ty.0 == BF16) && (1..=8).contains(&n_tokens) && k % 256 == 0 && row_bytes % 16 == 0
+        && (wg as usize | wu as usize | x as usize) % 16 == 0
+}
+
+/// `y = silu(Wg x) * (Wu x)` for 1..8 tokens of BF16/F16 rows in one launch
+/// (see [`half_glu_takes`]); x is [n_tokens][k], y [n_tokens][n_rows].
+/// `logit`, if given, is an F32 row of k (16-byte aligned) and the
+/// [n_tokens] its products with x go to, in the same launch.
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_half_glu(ty: KernelType, wg: *const c_void, wu: *const c_void, x: *const c_void,
+    y: *mut c_void, k: usize, n_rows: usize, n_tokens: usize, row_bytes: usize,
+    logit: Option<(*const c_void, *mut c_void)>, stream: &Stream) -> Result<()> {
+    if !half_glu_takes(ty, wg, wu, x, k, row_bytes, n_tokens) {
+        return Err(bad_arg(format!(
+            "the fused BF16/F16 SwiGLU cannot take type {} with K {k} for {n_tokens} tokens; this is a bug", ty.0)));
+    }
+    let (wl, out) = logit.unwrap_or((std::ptr::null(), std::ptr::null_mut()));
+    #[cfg(airun_cuda)]
+    // SAFETY: device allocations owned by the caller, sized for n_rows x k
+    // weights each, n_tokens x k inputs and n_tokens x n_rows outputs, and
+    // when given a k-float row and n_tokens logits.
+    unsafe {
+        ffi::check(airun_matvec_half_glu(ty.0, wg, wu, x, y, k as i32, n_rows as i32, n_tokens as i32,
+            row_bytes as u64, wl, out, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (y, n_rows, wl, out, stream);
+        Err(CudaError::NotBuiltWithCuda)
+    }
+}
+
+/// Whether [`matvec_half_sigmoid`] takes BF16/F16 rows of `k` against
+/// `n_tokens`.
+pub fn half_sigmoid_takes(ty: KernelType, k: usize, n_tokens: usize) -> bool {
+    (ty.0 == 1 || ty.0 == 30) && (1..=8).contains(&n_tokens) && k % 256 == 0
+}
+
+/// [`matvec`] of BF16/F16 rows against 1..8 tokens with every output of token
+/// `m` times `sigmoid(logit[m])`, in one launch (see [`half_sigmoid_takes`]).
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_half_sigmoid(ty: KernelType, w: *const c_void, x: *const c_void, y: *mut c_void, k: usize,
+    n_rows: usize, n_tokens: usize, row_bytes: usize, logit: *const c_void, stream: &Stream) -> Result<()> {
+    if !half_sigmoid_takes(ty, k, n_tokens) {
+        return Err(bad_arg(format!(
+            "the BF16/F16 gated matvec cannot take type {} with K {k} for {n_tokens} tokens; this is a bug", ty.0)));
+    }
+    #[cfg(airun_cuda)]
+    // SAFETY: device allocations owned by the caller, sized for n_rows x k
+    // weights, n_tokens x k inputs, n_tokens x n_rows outputs and n_tokens
+    // logits.
+    unsafe {
+        ffi::check(airun_matvec_half_sigmoid(ty.0, w, x, y, k as i32, n_rows as i32, n_tokens as i32,
+            row_bytes as u64, logit, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (w, x, y, n_rows, row_bytes, logit, stream);
+        Err(CudaError::NotBuiltWithCuda)
+    }
+}
+
 /// Whether [`matvec_q8_glu`] can run gate and up with these pointers and sizes:
 /// integer tensor cores on this GPU, a type the asynchronous MMQ kernel reads,
 /// aligned buffers and enough tokens. `n_rows` is each matrix's row count.

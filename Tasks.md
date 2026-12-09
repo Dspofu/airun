@@ -19,6 +19,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B decode on 3 GPUs: fewer and shorter kernels per verify step (programmatic dependent launch in the captured graphs, the shared expert in two launches instead of six, the hyper-connection mix in five launches instead of eight, PLE rows read during the drafts, the MTP head's eh_proj read once a draft)
+  - serve --draft 6 --parallel 4: one stream ~187 -> ~199 tok/s, four summed ~219 -> ~223; at a fixed 2 drafts (AIRUN_DRAFT_FIXED=1) the verify step 12.92 -> 11.96 ms, all five switches set against unset; prompt speed unchanged; perplexity bit-identical with and without AIRUN_NO_PDL=1 on the decode and batched-prompt paths; selftest 479/479 and cargo test pass.
+
 [X] - commit `289fb96` | `Dspofu` - `Claude` | Qwen4 QSA layers: block scores of a prompt chunk tiled in shared memory, and attention through each token's selected cells on the tensor cores (decode, MTP verify, short messages, prompt chunks deep in a conversation) instead of the masked kernels that walk the whole context
   - 3 GPUs, serve --draft 6 --parallel 4: prompts of 32.9k/116k tokens ~6100/~4470 -> ~7130/~7490 tok/s; greedy decode with 32.9k/116k tokens of context ~139/~108 -> ~162/~145 (AIRUN_NO_QSA_SPARSE=1 against default); next-token logprobs as close to the FP32 kernel as the masked fp16 path; selftest 459/459 and cargo test pass.
 

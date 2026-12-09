@@ -56,6 +56,7 @@ __global__ __launch_bounds__(256) void delta_chunk_prep_kernel(
     const float* __restrict__ decay, const float* __restrict__ beta,
     bf16* __restrict__ scratch, float* __restrict__ gam,
     const int n_tokens, const int n_k_heads, const int n_v_heads) {
+    AIRUN_PDL_WAIT();
 #ifndef AIRUN_NO_BF16_WMMA
     const int h = blockIdx.x, c = blockIdx.y, n_chunks = gridDim.y;
     const int kh = h % n_k_heads;
@@ -219,6 +220,7 @@ __global__ __launch_bounds__(256) void delta_chunk_prep_kernel(
 __global__ __launch_bounds__(256) void delta_chunk_scan_kernel(
     float* __restrict__ state, const bf16* __restrict__ scratch, const float* __restrict__ gam,
     float* __restrict__ out, const int n_tokens, const int n_v_heads, const int keep_state) {
+    AIRUN_PDL_WAIT();
 #ifndef AIRUN_NO_BF16_WMMA
     const int h = blockIdx.x, slice = blockIdx.y;
     const int n_chunks = (n_tokens + DC_C - 1) / DC_C;

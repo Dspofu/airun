@@ -47,6 +47,17 @@ impl Stream {
         ffi::check(unsafe { ffi::airun_stream_synchronize(self.raw) })
     }
 
+    /// Whether every queued operation has finished, without blocking.
+    pub fn query(&self) -> Result<bool> {
+        /// cudaErrorNotReady: work is still pending, which is no error.
+        const NOT_READY: ffi::Status = 600;
+        // SAFETY: as in `synchronize`.
+        match unsafe { ffi::airun_stream_query(self.raw) } {
+            NOT_READY => Ok(false),
+            status => ffi::check(status).map(|_| true),
+        }
+    }
+
     /// Makes this stream wait for `event`, which may belong to another device.
     /// This is how cross-GPU handoffs stay ordered without a full sync.
     pub fn wait_for(&self, event: &Event) -> Result<()> {

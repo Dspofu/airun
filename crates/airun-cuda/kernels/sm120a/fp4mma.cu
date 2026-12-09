@@ -74,6 +74,7 @@ template <bool GLU>
 __global__ __launch_bounds__(256) void quantize_act_nvfp4_kernel(
     const float* __restrict__ x, const float* __restrict__ up, block_nvfp4* __restrict__ out,
     float* __restrict__ row_scale, const int K) {
+    AIRUN_PDL_WAIT();
 #ifdef AIRUN_FP4_MMA
     __shared__ float red[8];
     __shared__ float gs_sh;
@@ -147,6 +148,7 @@ template <bool GLU, int NV>
 __global__ __launch_bounds__(256) void quantize_act4_nvfp4_kernel(
     const float* __restrict__ x, const float* __restrict__ up, block_nvfp4* __restrict__ out,
     float* __restrict__ row_scale, const int K) {
+    AIRUN_PDL_WAIT();
 #ifdef AIRUN_FP4_MMA
     __shared__ float red[8];
     __shared__ float gs_sh;
@@ -243,6 +245,7 @@ __global__ __launch_bounds__(256, 1) void matmul_nvfp4_kernel(
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ w2, const size_t row_bytes,
     const block_nvfp4* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ y, const int K, const int n_rows, const int n_tokens) {
+    AIRUN_PDL_WAIT();
 #ifdef AIRUN_FP4_MMA
     extern __shared__ __align__(16) unsigned char fp4_smem[];
     const int tid = threadIdx.x;
@@ -379,6 +382,7 @@ __global__ __launch_bounds__(256, 1) void matmul_nvfp4_kernel(
 // ggml reads a 0x7F run scale as zero; the hardware reads it as NaN. Rewritten
 // once at load so both readings agree.
 __global__ void nvfp4_sanitize_kernel(block_nvfp4* b, const int64_t n_blocks) {
+    AIRUN_PDL_WAIT();
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_blocks) return;
 #pragma unroll

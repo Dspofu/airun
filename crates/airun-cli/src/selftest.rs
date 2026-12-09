@@ -136,6 +136,7 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_matmul_fp4_glu(args.device, &stream, &mut report)?;
     test_matvec_batch(args.device, &stream, &mut report)?;
     test_matvec_few_tokens(args.device, &stream, &mut report)?;
+    test_half_glu(args.device, &stream, &mut report)?;
 
     println!("\n== elementwise and norms ==");
     test_rmsnorm(args.device, &stream, &mut report)?;
@@ -165,6 +166,7 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_split_multi(args.device, &stream, &mut report)?;
     test_rmsnorm_gated(args.device, &stream, &mut report)?;
     test_rmsnorm_grouped(args.device, &stream, &mut report)?;
+    test_hc_fused(args.device, &stream, &mut report)?;
     test_split_head_gate(args.device, &stream, &mut report)?;
 
     println!("\n== mixture of experts ==");
@@ -1456,6 +1458,115 @@ fn test_matvec_few_tokens(device: i32, stream: &Stream, report: &mut Report) -> 
     Ok(())
 }
 
+/// Gate, up and SwiGLU of BF16/F16 rows in one launch against 1..8 tokens
+/// (a shared expert's decode and verify), checked against f64 on the CPU.
+/// 512 x 2048 is Qwen4-35B-A3B's shared expert; 33 rows leave a block with
+/// one row, K 768 leaves warps without a second step.
+fn test_half_glu(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    for (ty, n_rows, k) in [(GgmlType::BF16, 512usize, 2048usize), (GgmlType::F16, 512, 2048),
+                            (GgmlType::BF16, 33, 768), (GgmlType::F16, 33, 256)] {
+        #[allow(non_snake_case)]
+        let K = k;
+        let kty = ops::KernelType(ty.id() as i32);
+        let layout = ty.layout().unwrap();
+        let blocks_per_row = K / layout.elements as usize;
+        let row_bytes = blocks_per_row * layout.bytes as usize;
+        let mut rng = Rng::new(0x6A_1000 + ty.id() as u64 + n_rows as u64);
+        let (mut gate, mut up) = (Vec::new(), Vec::new());
+        for _ in 0..n_rows {
+            gate.extend_from_slice(&random_blocks(&mut rng, ty, blocks_per_row));
+            up.extend_from_slice(&random_blocks(&mut rng, ty, blocks_per_row));
+        }
+        let (mut wg, mut wu) = (vec![0f32; n_rows * K], vec![0f32; n_rows * K]);
+        for r in 0..n_rows {
+            dequant::dequantize(ty, &gate[r * row_bytes..(r + 1) * row_bytes], K, &mut wg[r * K..(r + 1) * K])?;
+            dequant::dequantize(ty, &up[r * row_bytes..(r + 1) * row_bytes], K, &mut wu[r * K..(r + 1) * K])?;
+        }
+        let d_g = DeviceBuffer::<u8>::from_slice(device, &gate, stream)?;
+        let d_u = DeviceBuffer::<u8>::from_slice(device, &up, stream)?;
+        let mut worst = 0f64;
+        for n_tok in 1..=8usize {
+            let x = rng.floats(n_tok * K);
+            let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+            let d_y = DeviceBuffer::<f32>::new(device, n_tok * n_rows)?;
+            if !ops::half_glu_takes(kty, d_g.as_ptr(), d_u.as_ptr(), d_x.as_ptr(), K, row_bytes, n_tok) {
+                report.case(&format!("half GLU {ty} ({n_rows} rows of {K})"),
+                    "the fused kernel refused the shapes".to_string(), false);
+                return Ok(());
+            }
+            ops::matvec_half_glu(kty, d_g.as_ptr(), d_u.as_ptr(), d_x.as_ptr(), d_y.as_mut_ptr(),
+                K, n_rows, n_tok, row_bytes, None, stream)?;
+            let gpu = d_y.to_vec(stream)?;
+            for t in 0..n_tok {
+                for r in 0..n_rows {
+                    let (mut g, mut u, mut mg, mut mu) = (0f64, 0f64, 0f64, 0f64);
+                    for i in 0..K {
+                        let xi = f64::from(x[t * K + i]);
+                        let (a, b) = (f64::from(wg[r * K + i]) * xi, f64::from(wu[r * K + i]) * xi);
+                        g += a;
+                        u += b;
+                        mg += a.abs();
+                        mu += b.abs();
+                    }
+                    let silu = g / (1.0 + (-g).exp());
+                    let want = silu * u;
+                    // f32 accumulation over K terms in each dot product, carried
+                    // through silu (slope at most 1.1) and the product, plus
+                    // __expf's few ulps.
+                    let eps = f64::from(f32::EPSILON);
+                    let (eg, eu) = (mg * K as f64 * eps, mu * K as f64 * eps);
+                    let allowed = 1.1 * eg * (u.abs() + eu) + (silu.abs() + 1.1 * eg) * eu
+                        + 8.0 * eps * want.abs() + 1e-30;
+                    worst = worst.max((f64::from(gpu[t * n_rows + r]) - want).abs() / allowed);
+                }
+            }
+        }
+        report.case(&format!("half GLU 1..8 tokens {ty} ({n_rows} rows of {K})"),
+            format!("error/bound {worst:.3}x"), worst <= 1.0);
+
+        // The shared expert's gate logit in the same launch (an F32 row), and
+        // its sigmoid on a down projection against the unfused pair.
+        let wl = rng.floats(K);
+        let d_wl = DeviceBuffer::<f32>::from_slice(device, &wl, stream)?;
+        let (mut worst_l, mut same_sig) = (0f64, true);
+        for n_tok in [1usize, 3, 8] {
+            let x = rng.floats(n_tok * K);
+            let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+            let d_y = DeviceBuffer::<f32>::new(device, n_tok * n_rows)?;
+            let d_l = DeviceBuffer::<f32>::new(device, n_tok)?;
+            ops::matvec_half_glu(kty, d_g.as_ptr(), d_u.as_ptr(), d_x.as_ptr(), d_y.as_mut_ptr(),
+                K, n_rows, n_tok, row_bytes, Some((d_wl.as_ptr(), d_l.as_mut_ptr())), stream)?;
+            let l = d_l.to_vec(stream)?;
+            for t in 0..n_tok {
+                let (mut acc, mut mag) = (0f64, 0f64);
+                for i in 0..K {
+                    let term = f64::from(wl[i]) * f64::from(x[t * K + i]);
+                    acc += term;
+                    mag += term.abs();
+                }
+                let allowed = mag * K as f64 * f64::from(f32::EPSILON) + 1e-30;
+                worst_l = worst_l.max((f64::from(l[t]) - acc).abs() / allowed);
+            }
+            // The gate matrix as a down projection: n_rows rows of K. Under
+            // 512 rows the plain matvec takes the tall-K kernel, another order.
+            if n_rows < 512 {
+                continue;
+            }
+            let (d_a, d_b) = (DeviceBuffer::<f32>::new(device, n_tok * n_rows)?,
+                              DeviceBuffer::<f32>::new(device, n_tok * n_rows)?);
+            ops::matvec_half_sigmoid(kty, d_g.as_ptr(), d_x.as_ptr(), d_a.as_mut_ptr(), K, n_rows, n_tok,
+                row_bytes, d_l.as_ptr(), stream)?;
+            ops::matvec(kty, d_g.as_ptr(), d_x.as_ptr(), d_b.as_mut_ptr(), K, n_rows, n_tok, row_bytes, stream)?;
+            airun_cuda::hybrid::sigmoid_scale_rows(d_b.as_mut_ptr(), d_l.as_ptr(), n_tok, n_rows, stream)?;
+            same_sig &= d_a.to_vec(stream)?.iter().zip(&d_b.to_vec(stream)?).all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+        report.case(&format!("half GLU gate logit and gated down {ty} ({n_rows} rows of {K})"),
+            format!("logit error/bound {worst_l:.3}x, gated down bit-equal {same_sig}"),
+            worst_l <= 1.0 && same_sig);
+    }
+    Ok(())
+}
+
 /// A KV cache kept in RAM (mapped pinned memory): kv_stage brings cells
 /// [0, max position + 1) of every head into VRAM and leaves the rest alone,
 /// kv_unstage writes only the tokens' own cells back, and the ordinary copies
@@ -1888,6 +1999,98 @@ fn test_rmsnorm_grouped(device: i32, stream: &Stream, report: &mut Report) -> Re
         let (_, rel_in) = compare(&cpu, &d_x.to_vec(stream)?);
         report.case(&format!("rmsnorm grouped, {rows} rows of {d}"),
             format!("max_rel {rel:.3e}, in place {rel_in:.3e}"), rel <= 1e-5 && rel_in <= 1e-5);
+    }
+    Ok(())
+}
+
+/// The fused hyper-connection mix kernels of a decode step against the
+/// separate launches they replace: the norm and its Q8 blocks bit for bit
+/// (the down projection must see the same input), the inject logits summed
+/// from per-stream parts against f64, the scale and its Q8 blocks bit for bit,
+/// and the combine from parts against the combine from the summed logits.
+fn test_hc_fused(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::hc;
+    const EPS: f32 = 1e-6;
+    let null = std::ptr::null_mut::<std::ffi::c_void>();
+    let mut rng = Rng::new(0x6C_F00D);
+    for (d, group, n) in [(2048usize, 4usize, 3usize), (2048, 4, 1), (1024, 2, 5), (3072, 3, 2)] {
+        let rows = n * group;
+        let x: Vec<f32> = rng.floats(rows * d).iter().enumerate()
+            .map(|(i, v)| v * (1.0 + (i / d) as f32)).collect();
+        let w = rng.floats(group * d);
+        // BF16 inject weights, [group][group * d].
+        let inj_f: Vec<f32> = rng.floats(group * group * d);
+        let inj: Vec<u16> = inj_f.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let inj_r: Vec<f32> = inj.iter().map(|&b| f32::from_bits(u32::from(b) << 16)).collect();
+        let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+        let d_w = DeviceBuffer::<f32>::from_slice(device, &w, stream)?;
+        let d_inj = DeviceBuffer::<u16>::from_slice(device, &inj, stream)?;
+        let (d_o, d_ref) = (DeviceBuffer::<f32>::new(device, rows * d)?, DeviceBuffer::<f32>::new(device, rows * d)?);
+        let q8_bytes = rows * d / 32 * 36;
+        let (d_q, d_qref) = (DeviceBuffer::<u8>::new(device, q8_bytes)?, DeviceBuffer::<u8>::new(device, q8_bytes)?);
+        let d_parts = DeviceBuffer::<f32>::new(device, rows * group)?;
+        if !hc::rmsnorm_grouped_fused_takes(d, group, d_o.as_ptr(), d_x.as_ptr(), d_w.as_ptr(), d_inj.as_ptr()) {
+            bail!("the fused hyper-connection norm refused rows of {d} in groups of {group}");
+        }
+        hc::rmsnorm_grouped_fused(d_o.as_mut_ptr(), d_q.as_mut_ptr(), d_parts.as_mut_ptr(), d_x.as_ptr(),
+            d_w.as_ptr(), d_inj.as_ptr(), d, rows, group, EPS, stream)?;
+        hc::rmsnorm_grouped(d_ref.as_mut_ptr(), d_x.as_ptr(), d_w.as_ptr(), d, rows, group, EPS, stream)?;
+        ops::quantize_act(d_ref.as_ptr(), d_qref.as_mut_ptr(), rows * d, stream)?;
+        let (o, oref) = (d_o.to_vec(stream)?, d_ref.to_vec(stream)?);
+        let same_norm = o.iter().zip(&oref).all(|(a, b)| a.to_bits() == b.to_bits());
+        let same_q8 = d_q.to_vec(stream)? == d_qref.to_vec(stream)?;
+        // The inject logits, summed from the parts in their order.
+        let parts = d_parts.to_vec(stream)?;
+        let mut worst = 0f64;
+        let mut logits = vec![0f32; n * group];
+        for t in 0..n {
+            for j in 0..group {
+                let (mut acc, mut mag) = (0f64, 0f64);
+                for k in 0..group * d {
+                    let term = f64::from(inj_r[j * group * d + k]) * f64::from(oref[t * group * d + k]);
+                    acc += term;
+                    mag += term.abs();
+                }
+                let got: f32 = (0..group).map(|c| parts[(t * group + c) * group + j]).sum();
+                logits[t * group + j] = got;
+                let allowed = mag * (group * d) as f64 * f64::from(f32::EPSILON) + 1e-30;
+                worst = worst.max((f64::from(got) - acc).abs() / allowed);
+            }
+        }
+        report.case(&format!("hc fused norm, {n} tokens x {group} streams of {d}"),
+            format!("norm bit-equal {same_norm}, q8 bit-equal {same_q8}, inject error/bound {worst:.3}x"),
+            same_norm && same_q8 && worst <= 1.0);
+
+        // The combine: parts against hc_post of the logits summed the same way.
+        let b = rng.floats(n * d);
+        let d_b = DeviceBuffer::<f32>::from_slice(device, &b, stream)?;
+        let d_logits = DeviceBuffer::<f32>::from_slice(device, &logits, stream)?;
+        let (d_x1, d_x2) = (DeviceBuffer::<f32>::from_slice(device, &x, stream)?,
+                            DeviceBuffer::<f32>::from_slice(device, &x, stream)?);
+        hc::hc_post_parts(d_x1.as_mut_ptr(), d_b.as_ptr(), d_parts.as_ptr(), n, group, d, stream)?;
+        hc::hc_post(d_x2.as_mut_ptr(), d_b.as_ptr(), d_logits.as_ptr(), n, group, d, stream)?;
+        let same_post = d_x1.to_vec(stream)?.iter().zip(&d_x2.to_vec(stream)?).all(|(a, c)| a.to_bits() == c.to_bits());
+        report.case(&format!("hc combine from parts, {n} tokens x {group} streams"),
+            format!("bit-equal to the combine of the summed logits: {same_post}"), same_post);
+
+        // The scale and its Q8 blocks.
+        let lo = rng.floats(n * 256);
+        let (d_l1, d_l2) = (DeviceBuffer::<f32>::from_slice(device, &lo, stream)?,
+                            DeviceBuffer::<f32>::from_slice(device, &lo, stream)?);
+        let lq = n * 256 / 32 * 36;
+        let (d_lq1, d_lq2) = (DeviceBuffer::<u8>::new(device, lq)?, DeviceBuffer::<u8>::new(device, lq)?);
+        hc::silu_scale_q8(d_l1.as_mut_ptr(), d_lq1.as_mut_ptr(), n * 256, 1.0 / group as f32, stream)?;
+        hc::silu_scale(d_l2.as_mut_ptr(), n * 256, 1.0 / group as f32, stream)?;
+        ops::quantize_act(d_l2.as_ptr(), d_lq2.as_mut_ptr(), n * 256, stream)?;
+        let same_lo = d_l1.to_vec(stream)?.iter().zip(&d_l2.to_vec(stream)?).all(|(a, c)| a.to_bits() == c.to_bits());
+        let same_lq = d_lq1.to_vec(stream)? == d_lq2.to_vec(stream)?;
+        // Without q8 it is the plain scale.
+        hc::silu_scale_q8(d_l1.as_mut_ptr(), null, n * 256, 1.0 / group as f32, stream)?;
+        hc::silu_scale(d_l2.as_mut_ptr(), n * 256, 1.0 / group as f32, stream)?;
+        let same_plain = d_l1.to_vec(stream)?.iter().zip(&d_l2.to_vec(stream)?).all(|(a, c)| a.to_bits() == c.to_bits());
+        report.case(&format!("hc scale with q8, {n} tokens"),
+            format!("values bit-equal {same_lo}, q8 bit-equal {same_lq}, without q8 {same_plain}"),
+            same_lo && same_lq && same_plain);
     }
     Ok(())
 }

@@ -134,6 +134,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS_PER_WARP;
     if (row0 >= n_rows) return;
@@ -155,6 +156,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_short_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     constexpr int TEAMS = 32 / L;
     const int g = threadIdx.x % L, team = threadIdx.x / L;
@@ -222,6 +224,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_glu_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * R;
     if (row0 >= n_rows) return;
@@ -291,6 +294,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec3_kernel(
     float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,
     const int K, const int n0, const int n1, const int n2,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     int row = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS_PER_WARP;
     if (row < n0) {
@@ -317,6 +321,7 @@ __global__ __launch_bounds__(128) void matvec_tallk_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row = blockIdx.x;
     if (row >= n_rows) return;
@@ -365,6 +370,7 @@ __global__ __launch_bounds__(128) void matvec_few_rows_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int lane = threadIdx.x & 31;
     const int t = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -416,6 +422,7 @@ __global__ __launch_bounds__(32 * F32_ROWS_RB) void matvec_f32_rows_kernel(
     const int K,
     const int n_rows,
     const int n_tokens) {
+    AIRUN_PDL_WAIT();
 
     __shared__ float4 xs[F32_ROWS_TT * 32];   // [token][128 columns]
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -468,6 +475,7 @@ __global__ __launch_bounds__(128) void matvec_f32_narrow_kernel(
     const int K,
     const int n_rows,
     const int n_tokens) {
+    AIRUN_PDL_WAIT();
 
     const int row = blockIdx.x;
     const float4* wr = (const float4*)(w + (size_t)row * K);
@@ -531,6 +539,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_tiled_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS;
     if (row0 >= n_rows) return;
@@ -635,6 +644,7 @@ __global__ __launch_bounds__(32 * TR / 16) void matvec_wmma_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     using namespace nvcuda::wmma;
 
@@ -779,6 +789,7 @@ __global__ void quantize_q8a_kernel(
     const float* __restrict__ x,
     block_q8a* __restrict__ out,
     const int64_t n_groups) {
+    AIRUN_PDL_WAIT();
 
     const int64_t g = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
@@ -810,6 +821,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_q8_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS_PER_WARP;
     if (row0 >= n_rows) return;
@@ -853,6 +865,7 @@ __global__ __launch_bounds__(WIDE_THREADS) void matvec_q8_wide_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = blockIdx.x * R;
     const int groups = K / 32;
@@ -916,6 +929,7 @@ __global__ __launch_bounds__(32 * IQ_WARPS, NT > 1 ? 3 : 1) void matvec_iq_kerne
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
     using D = q8decode<TYPE>;
     using grid_t = typename D::grid_t;
     constexpr int IQ_ROWS = iq_rows<NT>::value;
@@ -1005,6 +1019,7 @@ __global__ __launch_bounds__(32 * IQ_WARPS, 3) void matvec_iq_chunk_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
     using D = q8decode<TYPE>;
     using grid_t = typename D::grid_t;
     constexpr int IQ_ROWS = iq_rows<NT>::value;
@@ -1140,6 +1155,7 @@ __global__ __launch_bounds__(WIDE_THREADS) void matvec_q8_dot_multi_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = blockIdx.x * R;
     const int groups = K / 32;
@@ -1201,6 +1217,7 @@ __global__ __launch_bounds__(WIDE_THREADS) void matvec_q8_wide_multi_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     using D = mmq_decode<TYPE>;
     const int row0 = blockIdx.x * R;
@@ -1294,6 +1311,7 @@ __global__ __launch_bounds__(Q6K_WIDE_THREADS) void matvec_q6k_wide_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = blockIdx.x * R;
     const int halves = K / 128;
@@ -1425,6 +1443,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_q8_multi_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     using D = mmq_decode<TYPE>;
     const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS_PER_WARP;
@@ -1540,6 +1559,7 @@ __global__ __launch_bounds__(THREADS) void matvec_q8_narrow_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     using D = mmq_decode<TYPE>;
     const int row = blockIdx.x;
@@ -1595,6 +1615,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_q8_short_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     using D = mmq_decode<TYPE>;
     constexpr int TEAMS = 32 / L;
@@ -1659,6 +1680,7 @@ __global__ __launch_bounds__(32 * ROWS_PER_BLOCK) void matvec_q8_tiled_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * ROWS;
     if (row0 >= n_rows) return;
@@ -1709,6 +1731,7 @@ __global__ void dequantize_kernel(
     const uint8_t* __restrict__ src,
     float* __restrict__ dst,
     const int64_t n_groups) {
+    AIRUN_PDL_WAIT();
 
     const int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= n_groups) return;
@@ -1756,6 +1779,9 @@ __global__ void dequantize_kernel(
 // the tiled path: the 248k x 5120 BF16 output head of a Qwen3.8-27B took 6 ms
 // for one token (420 GB/s on an RTX 5070 Ti) and 13 ms for four.
 #define HALF_MV_R 4
+// sig_logit (or null): every output of token m times sigmoid(sig_logit[m]),
+// sigmoid_scale_rows_kernel's arithmetic -- the shared expert's gate on its
+// down projection.
 template <int TYPE, int M>
 __global__ __launch_bounds__(128) void matvec_half_kernel(
     const uint8_t* __restrict__ w,
@@ -1763,7 +1789,9 @@ __global__ __launch_bounds__(128) void matvec_half_kernel(
     float* __restrict__ y,
     const int K,
     const int n_rows,
-    const size_t row_bytes) {
+    const size_t row_bytes,
+    const float* __restrict__ sig_logit = nullptr) {
+    AIRUN_PDL_WAIT();
 
     constexpr int R = HALF_MV_R;
     const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * R;
@@ -1817,8 +1845,144 @@ __global__ __launch_bounds__(128) void matvec_half_kernel(
         if (r >= n_row) break;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const float s = warp_reduce_sum(acc[r][m]);
+            float s = warp_reduce_sum(acc[r][m]);
+            if (sig_logit != nullptr) s *= 1.0f / (1.0f + __expf(-sig_logit[m]));
             if (threadIdx.x == 0) y[(size_t)m * n_rows + row0 + r] = s;
+        }
+    }
+}
+
+// Gate, up and the SwiGLU of a BF16/F16 feed-forward against 1..8 tokens in
+// one launch, y = silu(Wg x) * (Wu x), with matvec_half_kernel's 16-byte
+// loads. A block's warps split K over the same rows of both matrices and add
+// up in shared memory, so a matrix of few rows still fills the GPU: Qwen4-
+// 35B-A3B's 512-row shared expert ran as two 32-block matvec_half_kernel
+// grids and a swiglu at 200-250 GB/s (8.4 + 8.5 + 0.7 us a layer on an RTX
+// 5070 Ti, 10.8 + 8.9 + 0.7 on a 5060 Ti). wl (or null): an F32 row whose
+// product with x the block after the rows writes into logit[m] -- the shared
+// expert's gate logit, a one-block launch of its own otherwise.
+#define HALF_GLU_R 2
+#define HALF_GLU_W 4
+template <int TYPE, int M>
+__global__ __launch_bounds__(32 * HALF_GLU_W) void matvec_half_glu_kernel(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    const int K,
+    const int n_rows,
+    const size_t row_bytes,
+    const float* __restrict__ wl,
+    float* __restrict__ logit) {
+    AIRUN_PDL_WAIT();
+
+    constexpr int R = HALF_GLU_R, W = HALF_GLU_W;
+    __shared__ float part[W][2][R][M];
+    const int warp = threadIdx.y;
+    if (wl != nullptr && blockIdx.x == gridDim.x - 1) {
+        float acc[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+        for (int k0 = (warp * 32 + threadIdx.x) * 4; k0 < K; k0 += W * 128) {
+            const float4 a = *(const float4*)(wl + k0);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float4 b = *(const float4*)(x + (size_t)m * K + k0);
+                acc[m] = fmaf(a.x, b.x, acc[m]);
+                acc[m] = fmaf(a.y, b.y, acc[m]);
+                acc[m] = fmaf(a.z, b.z, acc[m]);
+                acc[m] = fmaf(a.w, b.w, acc[m]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float t = warp_reduce_sum(acc[m]);
+            if (threadIdx.x == 0) part[warp][0][0][m] = t;
+        }
+        __syncthreads();
+        const int t = warp * 32 + threadIdx.x;
+        if (t < M) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < W; ++w) sum += part[w][0][0][t];
+            logit[t] = sum;
+        }
+        return;
+    }
+    const int row0 = blockIdx.x * R;
+    const int n_row = min(R, n_rows - row0);
+
+    float ag[R][M], au[R][M];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int m = 0; m < M; ++m) ag[r][m] = au[r][m] = 0.0f;
+
+    for (int k0 = (warp * 32 + threadIdx.x) * 8; k0 < K; k0 += W * 256) {
+        // Both matrices' bytes requested before any arithmetic.
+        uint4 q[2][R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const size_t off = (size_t)(row0 + min(r, n_row - 1)) * row_bytes + (size_t)k0 * 2;
+            q[0][r] = *(const uint4*)(wg + off);
+            q[1][r] = *(const uint4*)(wu + off);
+        }
+        float wv[2][R][8];
+#pragma unroll
+        for (int s = 0; s < 2; ++s)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t u[4] = { q[s][r].x, q[s][r].y, q[s][r].z, q[s][r].w };
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if constexpr (TYPE == AIRUN_TYPE_BF16) {
+                        wv[s][r][2 * j + 0] = bf16_to_f32((uint16_t)(u[j] & 0xFFFF));
+                        wv[s][r][2 * j + 1] = bf16_to_f32((uint16_t)(u[j] >> 16));
+                    } else {
+                        wv[s][r][2 * j + 0] = __half2float(__ushort_as_half((unsigned short)(u[j] & 0xFFFF)));
+                        wv[s][r][2 * j + 1] = __half2float(__ushort_as_half((unsigned short)(u[j] >> 16)));
+                    }
+                }
+            }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4* xp = (const float4*)(x + (size_t)m * K + k0);
+            const float4 a = xp[0], b = xp[1];
+            const float xv[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    ag[r][m] = fmaf(wv[0][r][i], xv[i], ag[r][m]);
+                    au[r][m] = fmaf(wv[1][r][i], xv[i], au[r][m]);
+                }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float g = warp_reduce_sum(ag[r][m]);
+            const float u = warp_reduce_sum(au[r][m]);
+            if (threadIdx.x == 0) {
+                part[warp][0][r][m] = g;
+                part[warp][1][r][m] = u;
+            }
+        }
+    __syncthreads();
+    const int t = warp * 32 + threadIdx.x;
+    if (t < R * M) {
+        const int r = t / M, m = t % M;
+        if (r < n_row) {
+            float g = 0.0f, u = 0.0f;
+#pragma unroll
+            for (int w = 0; w < W; ++w) {
+                g += part[w][0][r][m];
+                u += part[w][1][r][m];
+            }
+            // The SwiGLU of swiglu_kernel.
+            y[(size_t)m * n_rows + row0 + r] = (g / (1.0f + __expf(-g))) * u;
         }
     }
 }
@@ -1837,6 +2001,7 @@ __global__ __launch_bounds__(128) void matvec_half_tallk_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int row = blockIdx.x;
     if (row >= n_rows) return;
@@ -1888,6 +2053,7 @@ __global__ __launch_bounds__(128) void matvec_half_shortk_kernel(
     const int K,
     const int n_rows,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     const int lane8 = threadIdx.x & 7;
     const int group = (blockIdx.x * blockDim.x + threadIdx.x) >> 3;
@@ -2823,6 +2989,64 @@ airun_status airun_matvec_glu(
 #undef LAUNCH
     AIRUN_CHECK_LAUNCH();
 }
+// Gate, up and SwiGLU of BF16/F16 matrices against 1..8 tokens (see
+// matvec_half_glu_kernel): K a multiple of 256, rows and pointers 16-byte
+// aligned, as matvec_half_kernel's dispatch requires.
+// wl and logit (or null): an F32 row of k and its product with every token,
+// written into logit[n_tokens].
+airun_status airun_matvec_half_glu(
+    int32_t type_id, const void* wg, const void* wu, const void* x, void* y,
+    int32_t k, int32_t n_rows, int32_t n_tokens, uint64_t row_bytes, const void* wl, void* logit,
+    cudaStream_t stream) {
+
+    if ((type_id != AIRUN_TYPE_BF16 && type_id != AIRUN_TYPE_F16) || n_tokens < 1 || n_tokens > 8
+        || k % 256 != 0 || row_bytes % 16 != 0
+        || (((uintptr_t)wg | (uintptr_t)wu | (uintptr_t)x | (uintptr_t)wl) & 15) != 0
+        || (wl == nullptr) != (logit == nullptr))
+        return AIRUN_ERR_BAD_TYPE;
+    if (n_rows <= 0) return AIRUN_OK;
+    const dim3 block(32, HALF_GLU_W);
+    const dim3 grid((n_rows + HALF_GLU_R - 1) / HALF_GLU_R + (wl != nullptr ? 1 : 0));
+#define GLU_LAUNCH(TYPE, M) matvec_half_glu_kernel<TYPE, M><<<grid, block, 0, stream>>>( \
+        (const uint8_t*)wg, (const uint8_t*)wu, (const float*)x, (float*)y, k, n_rows, (size_t)row_bytes, \
+        (const float*)wl, (float*)logit)
+#define GLU_CASES(TYPE) switch (n_tokens) { \
+        case 1: GLU_LAUNCH(TYPE, 1); break; case 2: GLU_LAUNCH(TYPE, 2); break; \
+        case 3: GLU_LAUNCH(TYPE, 3); break; case 4: GLU_LAUNCH(TYPE, 4); break; \
+        case 5: GLU_LAUNCH(TYPE, 5); break; case 6: GLU_LAUNCH(TYPE, 6); break; \
+        case 7: GLU_LAUNCH(TYPE, 7); break; default: GLU_LAUNCH(TYPE, 8); break; }
+    if (type_id == AIRUN_TYPE_BF16) { GLU_CASES(AIRUN_TYPE_BF16) } else { GLU_CASES(AIRUN_TYPE_F16) }
+#undef GLU_CASES
+#undef GLU_LAUNCH
+    AIRUN_CHECK_LAUNCH();
+}
+
+// matvec_half_kernel for 1..8 tokens with every output of token m times
+// sigmoid(logit[m]) (the shared expert's down and gate in one launch): BF16 or
+// F16, K a multiple of 256.
+airun_status airun_matvec_half_sigmoid(
+    int32_t type_id, const void* w, const void* x, void* y, int32_t k, int32_t n_rows, int32_t n_tokens,
+    uint64_t row_bytes, const void* logit, cudaStream_t stream) {
+
+    if ((type_id != AIRUN_TYPE_BF16 && type_id != AIRUN_TYPE_F16) || n_tokens < 1 || n_tokens > 8
+        || k % 256 != 0 || logit == nullptr)
+        return AIRUN_ERR_BAD_TYPE;
+    if (n_rows <= 0) return AIRUN_OK;
+    const dim3 hblock(32, 4);
+    const dim3 hgrid((n_rows + 4 * HALF_MV_R - 1) / (4 * HALF_MV_R));
+#define SIG_LAUNCH(TYPE, M) matvec_half_kernel<TYPE, M><<<hgrid, hblock, 0, stream>>>( \
+        (const uint8_t*)w, (const float*)x, (float*)y, k, n_rows, (size_t)row_bytes, (const float*)logit)
+#define SIG_CASES(TYPE) switch (n_tokens) { \
+        case 1: SIG_LAUNCH(TYPE, 1); break; case 2: SIG_LAUNCH(TYPE, 2); break; \
+        case 3: SIG_LAUNCH(TYPE, 3); break; case 4: SIG_LAUNCH(TYPE, 4); break; \
+        case 5: SIG_LAUNCH(TYPE, 5); break; case 6: SIG_LAUNCH(TYPE, 6); break; \
+        case 7: SIG_LAUNCH(TYPE, 7); break; default: SIG_LAUNCH(TYPE, 8); break; }
+    if (type_id == AIRUN_TYPE_BF16) { SIG_CASES(AIRUN_TYPE_BF16) } else { SIG_CASES(AIRUN_TYPE_F16) }
+#undef SIG_CASES
+#undef SIG_LAUNCH
+    AIRUN_CHECK_LAUNCH();
+}
+
 // Decode (one token) against three matrices sharing K, type and row size.
 airun_status airun_matvec3(
     int32_t type_id,

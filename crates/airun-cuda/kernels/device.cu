@@ -6,6 +6,7 @@
 
 #include "airun.cuh"
 
+#include <stdlib.h>
 #include <string.h>
 
 extern "C" {
@@ -239,6 +240,12 @@ airun_status airun_stream_synchronize(cudaStream_t stream) {
     return (airun_status)cudaStreamSynchronize(stream);
 }
 
+// cudaSuccess once everything queued has finished, cudaErrorNotReady (600)
+// while some of it is pending, otherwise the stream's error.
+airun_status airun_stream_query(cudaStream_t stream) {
+    return (airun_status)cudaStreamQuery(stream);
+}
+
 airun_status airun_event_create(cudaEvent_t* out) {
     return (airun_status)cudaEventCreate(out);
 }
@@ -277,11 +284,85 @@ airun_status airun_capture_begin(cudaStream_t stream) {
                                                 cudaStreamCaptureModeThreadLocal);
 }
 
+// AIRUN_NO_PDL=1 keeps captured graphs' kernel edges plain (pdl_edges).
+static bool pdl_disabled() {
+    static int off = -1;
+    if (off < 0) {
+        const char* v = getenv("AIRUN_NO_PDL");
+        off = v && *v && strcmp(v, "0") != 0;
+    }
+    return off != 0;
+}
+
+// Makes a captured graph's kernel-to-kernel edges programmatic: the next
+// kernel launches while the one before still runs and waits for it in
+// AIRUN_PDL_WAIT, the first thing every kernel does. A plain edge put the
+// whole drain, flush and launch of each of a decode step's ~2000 kernels
+// between them. Only on devices that have it (sm_90+); on any failure the
+// graph keeps its plain edges.
+static void pdl_edges(cudaGraph_t g) {
+    if (pdl_disabled()) return;
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess
+        || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 9) {
+        cudaGetLastError();
+        return;
+    }
+    size_t n = 0;
+    if (cudaGraphGetEdges(g, nullptr, nullptr, nullptr, &n) != cudaSuccess || n == 0) {
+        cudaGetLastError();
+        return;
+    }
+    // from, to, then the kernel edges' from and to; their data, then the plain copies.
+    cudaGraphNode_t* from = (cudaGraphNode_t*)malloc(4 * n * sizeof(cudaGraphNode_t));
+    cudaGraphEdgeData* data = (cudaGraphEdgeData*)malloc(2 * n * sizeof(cudaGraphEdgeData));
+    if (!from || !data) {
+        free(from);
+        free(data);
+        return;
+    }
+    cudaGraphNode_t* to = from + n;
+    cudaGraphNode_t* kf = to + n;
+    cudaGraphNode_t* kt = kf + n;
+    cudaGraphEdgeData* plain = data + n;
+    size_t m = 0;
+    if (cudaGraphGetEdges(g, from, to, data, &n) == cudaSuccess) {
+        for (size_t i = 0; i < n; ++i) {
+            cudaGraphNodeType a, b;
+            if (cudaGraphNodeGetType(from[i], &a) != cudaSuccess || cudaGraphNodeGetType(to[i], &b) != cudaSuccess)
+                continue;
+            if (a != cudaGraphNodeTypeKernel || b != cudaGraphNodeTypeKernel
+                || data[i].type != cudaGraphDependencyTypeDefault || data[i].from_port != 0)
+                continue;
+            kf[m] = from[i];
+            kt[m] = to[i];
+            plain[m] = data[i];
+            ++m;
+        }
+    }
+    cudaGetLastError();
+    if (m > 0 && cudaGraphRemoveDependencies(g, kf, kt, plain, m) == cudaSuccess) {
+        for (size_t i = 0; i < m; ++i) {
+            memset(&data[i], 0, sizeof(cudaGraphEdgeData));
+            data[i].from_port = cudaGraphKernelNodePortProgrammatic;
+            data[i].type = cudaGraphDependencyTypeProgrammatic;
+        }
+        if (cudaGraphAddDependencies(g, kf, kt, data, m) != cudaSuccess) {
+            cudaGetLastError();
+            cudaGraphAddDependencies(g, kf, kt, plain, m);
+        }
+    }
+    cudaGetLastError();
+    free(from);
+    free(data);
+}
+
 // Ends capture and instantiates an executable graph. The intermediate graph
 // object is destroyed either way; only the executable form is kept.
 airun_status airun_capture_end(cudaStream_t stream, void** exec_out) {
     cudaGraph_t graph = nullptr;
     AIRUN_TRY(cudaStreamEndCapture(stream, &graph));
+    pdl_edges(graph);
     cudaGraphExec_t exec = nullptr;
     cudaError_t err = cudaGraphInstantiate(&exec, graph, 0);
     cudaGraphDestroy(graph);
@@ -301,6 +382,7 @@ airun_status airun_capture_end_update(cudaStream_t stream, void* exec, void** ex
     cudaGraph_t graph = nullptr;
     *updated = 0;
     AIRUN_TRY(cudaStreamEndCapture(stream, &graph));
+    pdl_edges(graph);
     if (exec) {
         cudaGraphExecUpdateResultInfo info = {};
         if (cudaGraphExecUpdate((cudaGraphExec_t)exec, graph, &info) == cudaSuccess) {

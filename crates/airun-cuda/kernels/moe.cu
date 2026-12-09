@@ -29,6 +29,7 @@ __global__ void moe_router_kernel(
     const int n_experts,
     const int top_k,
     const int normalize) {
+    AIRUN_PDL_WAIT();
 
     extern __shared__ float smem[];
     float* probs = smem;                       // n_experts
@@ -95,6 +96,7 @@ __global__ void moe_router_kernel(
 __global__ void moe_router_warp_kernel(
     const float* __restrict__ logits, int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
     const int n_experts, const int top_k, const int normalize) {
+    AIRUN_PDL_WAIT();
     const int token = blockIdx.x;
     const int lane = threadIdx.x;
     const float* row = logits + (size_t)token * n_experts;
@@ -174,6 +176,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_gate_up_kernel(
     const int only,                       // 0 every slot, 1 the resident ones, 2 the staged ones
     const float sg, const float su,       // the stacks' NVFP4 global scales (1 without)
     const float* __restrict__ gse) {      // the gate's scale per expert (ModelOpt exports), or null
+    AIRUN_PDL_WAIT();
 
     const int row = (blockIdx.x * MOE_ROWS_PER_BLOCK + threadIdx.y) * 2 + (threadIdx.x >> 4);
     const int sub = threadIdx.x & 15;
@@ -253,6 +256,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_down_kernel(
     const int32_t* __restrict__ sidx,
     const uint8_t* __restrict__ down_stage,
     const int only) {                     // as moe_gate_up_kernel
+    AIRUN_PDL_WAIT();
 
     const int row = blockIdx.x * MOE_ROWS_PER_BLOCK + threadIdx.y;
     if (row >= n_embd) return;
@@ -312,6 +316,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_down_kernel(
 __global__ void moe_stage_plan_kernel(
     const int32_t* __restrict__ ids, const int n_ids, const uint8_t* __restrict__ resident, const int n_experts,
     int32_t* __restrict__ sidx, int32_t* __restrict__ list, int32_t* __restrict__ n_list) {
+    AIRUN_PDL_WAIT();
     extern __shared__ int32_t at[];   // n_experts
     for (int e = threadIdx.x; e < n_experts; e += blockDim.x) at[e] = -1;
     __syncthreads();
@@ -368,6 +373,7 @@ __global__ void moe_stage_plan_pre_kernel(
     const int32_t* __restrict__ pre_list, const int32_t* __restrict__ n_pre,
     int32_t* __restrict__ sidx, int32_t* __restrict__ list, int32_t* __restrict__ n_list,
     int32_t* __restrict__ first, unsigned int* __restrict__ stats) {
+    AIRUN_PDL_WAIT();
     extern __shared__ int32_t at[];   // n_experts
     for (int e = threadIdx.x; e < n_experts; e += blockDim.x) at[e] = -1;
     __syncthreads();
@@ -406,6 +412,7 @@ __global__ void moe_stage_plan_pre_kernel(
 __global__ void moe_stage_copy_kernel(
     const unsigned long long* __restrict__ tab, const int32_t* __restrict__ list, const int32_t* __restrict__ n_list,
     const int32_t* __restrict__ first, uint8_t* __restrict__ stage, const size_t stride) {
+    AIRUN_PDL_WAIT();
     const int j = blockIdx.y;
     if (j >= n_list[0]) return;
     const uint4* src = (const uint4*)tab[list[j]];
@@ -436,6 +443,7 @@ __global__ void moe_stage_copy_kernel(
 __global__ void moe_stage_copy_flat_kernel(
     const unsigned long long* __restrict__ tab, const int32_t* __restrict__ list, const int32_t* __restrict__ n_list,
     const int32_t* __restrict__ first, uint8_t* __restrict__ stage, const size_t stride) {
+    AIRUN_PDL_WAIT();
     const size_t n16 = stride / 16;
     const size_t total = (size_t)n_list[0] * n16;
     const size_t per = (total + gridDim.x - 1) / gridDim.x;
@@ -509,6 +517,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_gate_up_q8_kernel
     const uint8_t* __restrict__ up_stage,
     const int only,                       // as moe_gate_up_kernel
     const float sg, const float su, const float* __restrict__ gse) {
+    AIRUN_PDL_WAIT();
 
     const int slot  = blockIdx.y;
     const int token = blockIdx.z;
@@ -568,6 +577,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_down_q8_kernel(
     const int32_t* __restrict__ sidx,
     const uint8_t* __restrict__ down_stage,
     const int only) {
+    AIRUN_PDL_WAIT();
 
     const int row = blockIdx.x * MOE_ROWS_PER_BLOCK + threadIdx.y;
     if (row >= n_embd) return;
@@ -608,6 +618,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_down_q8_kernel(
 // decode's quantize_q8a_kernel (matmul.cu) does: amax/127 scale, round to
 // nearest even, the code sum folded into ds.y.
 __global__ void moe_quantize_q8a_kernel(const float* __restrict__ x, block_q8a* __restrict__ out, const int n_groups) {
+    AIRUN_PDL_WAIT();
     const int g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     if (g >= n_groups) return;
@@ -689,6 +700,7 @@ __device__ __forceinline__ void moe_load_rows(uint8_t* dst, const uint8_t* src, 
 // offsets[e]..offsets[e+1] index perm, which lists the pairs routed to e.
 // counts must be zero on entry; it is left holding the per-expert totals.
 __global__ void moe_sort_count_kernel(const int32_t* __restrict__ ids, int32_t* __restrict__ counts, const int n) {
+    AIRUN_PDL_WAIT();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) atomicAdd(counts + ids[i], 1);
 }
@@ -697,6 +709,7 @@ __global__ void moe_sort_count_kernel(const int32_t* __restrict__ ids, int32_t* 
 #define MOE_SCAN_MAX 1024
 // More experts than that: one thread walks the counts.
 __global__ void moe_sort_scan_kernel(int32_t* __restrict__ counts, int32_t* __restrict__ offsets, const int n_experts) {
+    AIRUN_PDL_WAIT();
     if (threadIdx.x == 0) {
         int acc = 0;
         for (int e = 0; e < n_experts; ++e) {
@@ -710,6 +723,7 @@ __global__ void moe_sort_scan_kernel(int32_t* __restrict__ counts, int32_t* __re
 
 __global__ void moe_sort_scatter_kernel(const int32_t* __restrict__ ids, int32_t* __restrict__ cursor,
                                         int32_t* __restrict__ perm, const int n) {
+    AIRUN_PDL_WAIT();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) perm[atomicAdd(cursor + ids[i], 1)] = i;
 }
@@ -724,6 +738,7 @@ __global__ void moe_sort_scatter_kernel(const int32_t* __restrict__ ids, int32_t
 __global__ __launch_bounds__(MOE_SCAN_MAX) void moe_sort_one_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ offsets, int32_t* __restrict__ perm,
     const int n, const int n_experts) {
+    AIRUN_PDL_WAIT();
     __shared__ int32_t buf[2][MOE_SCAN_MAX];
     __shared__ int32_t cursor[MOE_SCAN_MAX];
     const int t = threadIdx.x;
@@ -757,6 +772,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_grouped_gate_up_k
     const float* __restrict__ x, const int32_t* __restrict__ perm, const int32_t* __restrict__ offsets,
     float* __restrict__ h, const int K, const int ff, const int top_k, const size_t row_bytes,
     const float sg, const float su, const float* __restrict__ gse) {
+    AIRUN_PDL_WAIT();
     extern __shared__ __align__(16) uint8_t wsmem[];
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
@@ -823,6 +839,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_grouped_down_kern
     const unsigned long long* __restrict__ down_tab, const uint8_t* __restrict__ down_w, const size_t expert_stride,
     const float* __restrict__ h, const int32_t* __restrict__ perm, const int32_t* __restrict__ offsets,
     float* __restrict__ ypair, const int ff, const int n_embd, const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
     extern __shared__ __align__(16) uint8_t wsmem[];
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
@@ -876,6 +893,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_grouped_down_kern
 // y[token][row] += sum over slots, in slot order, of weight * ypair.
 __global__ void moe_combine_kernel(const float* __restrict__ ypair, const float* __restrict__ weights,
                                    float* __restrict__ y, const int n_tokens, const int top_k, const int n_embd) {
+    AIRUN_PDL_WAIT();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)n_tokens * n_embd) return;
     const int t = (int)(idx / n_embd), row = (int)(idx % n_embd);
@@ -941,6 +959,7 @@ __device__ __forceinline__ half moe_to_half(float v) {
 
 // xh = fp16(x), saturated at fp16's range.
 __global__ void moe_half_kernel(const float* __restrict__ x, half* __restrict__ xh, const size_t n) {
+    AIRUN_PDL_WAIT();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) xh[i] = moe_to_half(x[i]);
 }
@@ -1003,6 +1022,7 @@ __global__ __launch_bounds__(128) void moe_mma_gate_up_kernel(
     half* __restrict__ hh, const int K, const int ff, const int top_k, const size_t row_bytes,
     const uint8_t* __restrict__ resident, const int direct, const float sg, const float su,
     const float* __restrict__ gse) {
+    AIRUN_PDL_WAIT();
     extern __shared__ __align__(16) uint8_t msmem[];
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
@@ -1074,6 +1094,7 @@ __global__ __launch_bounds__(128) void moe_mma_down_kernel(
     const half* __restrict__ hh, const int32_t* __restrict__ perm, const int32_t* __restrict__ offsets,
     float* __restrict__ ypair, const int ff, const int n_embd, const size_t row_bytes,
     const uint8_t* __restrict__ resident, const int direct) {
+    AIRUN_PDL_WAIT();
     extern __shared__ __align__(16) uint8_t msmem[];
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
@@ -1134,6 +1155,7 @@ __global__ __launch_bounds__(128) void moe_mma_down_kernel(
 __global__ void moe_copy_jobs_kernel(const unsigned long long* __restrict__ src,
                                      const unsigned long long* __restrict__ dst,
                                      const unsigned long long* __restrict__ start, const int n_jobs) {
+    AIRUN_PDL_WAIT();
     const unsigned long long total = start[n_jobs];
     const unsigned long long per = (total + gridDim.x - 1) / gridDim.x;
     unsigned long long lo = (unsigned long long)blockIdx.x * per;
@@ -1220,6 +1242,7 @@ __global__ void moe_cpu_post_kernel(
     const unsigned long long* __restrict__ up_tab, const unsigned long long* __restrict__ down_tab,
     const float* __restrict__ x, const int n_embd, unsigned int* __restrict__ seq, const int layer,
     uint8_t* __restrict__ mbox) {
+    AIRUN_PDL_WAIT();
     const int listed = n_list[0];
     const int slots = n_tokens * top_k;
     __shared__ int behind;
@@ -1296,6 +1319,7 @@ __global__ void moe_cpu_post_kernel(
 __global__ void moe_cpu_wait_kernel(unsigned int* __restrict__ seq, uint8_t* __restrict__ mbox,
                                     float* __restrict__ y, const int n_embd, int32_t* __restrict__ sidx,
                                     const int slots, const int n_tokens) {
+    AIRUN_PDL_WAIT();
     __shared__ int ok;
     if (threadIdx.x == 0) {
         int good = 1;
@@ -1342,6 +1366,7 @@ __global__ void moe_cpu_wait_kernel(unsigned int* __restrict__ seq, uint8_t* __r
 }
 
 __global__ void moe_count_kernel(const int32_t* __restrict__ ids, unsigned* __restrict__ counts, const int n) {
+    AIRUN_PDL_WAIT();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) atomicAdd(counts + ids[i], 1u);
 }
@@ -1353,6 +1378,7 @@ __global__ void sigmoid_scale_rows_kernel(
     const float* __restrict__ logit,   // [n_tokens]
     const int n_tokens,
     const int width) {
+    AIRUN_PDL_WAIT();
 
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_tokens * width) return;
@@ -1410,6 +1436,7 @@ static bool moe_mma_usable(int k, int ff) {
 // expert's output, ride on its routing weight.
 __global__ void moe_expert_scale_kernel(float* __restrict__ weights, const int32_t* __restrict__ ids,
                                         const float* __restrict__ a, const float* __restrict__ b, const int n) {
+    AIRUN_PDL_WAIT();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int e = ids[i];

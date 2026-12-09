@@ -283,6 +283,21 @@ Every one of these has already produced a wrong conclusion here.
   router at 2–8 tokens, a block a row: half the rows kernel's time, a
   1-draft verify of Qwen4-35B-A3B 14.7 → 14.4 ms; `AIRUN_NO_NARROW=1`),
   `matvec_half_*` (BF16/F16).
+- **Fused few-token launches** (1–8 tokens unless noted). A launch costs
+  about a microsecond besides its work, and a Qwen4-35B-A3B verify ran ~2000:
+  - A BF16/F16 feed-forward's gate, up and SwiGLU are one launch
+    (`matvec_half_glu_kernel`, K split over the block's warps). A BF16 shared
+    expert's F32 gate logit rides in an extra block of it, and its down
+    applies the logit's sigmoid in `matvec_half_kernel`'s epilogue
+    (`airun_matvec_half_sigmoid`, bit-identical to `sigmoid_scale_rows`): six
+    launches became two, ~3% of a Qwen4-35B-A3B verify step on 3 GPUs.
+    `AIRUN_NO_HALF_GLU=1`.
+  - A hyper-connection mix of up to 64 tokens is five launches instead of
+    eight: `rmsnorm_grouped_fused_kernel` also writes the down's Q8
+    activations (bit-identical to `quantize_act`, which MMQ reads too) and
+    each stream's share of the inject logits, which `hc_post_parts` sums;
+    `silu_scale_q8` quantizes the up's input (~1.3% of the same step).
+    `AIRUN_NO_HC_FUSED=1`.
 
 ### NVFP4
 
@@ -444,6 +459,12 @@ Every one of these has already produced a wrong conclusion here.
   wait for the previous upload of it (PLE has the `uploaded` event).
 - Qwen4's decode graph is cut in pieces (`decode_pieces`,
   `AIRUN_GRAPH_LAYERS`) so the host prepares PLE rows while the GPU runs.
+- **Graph edges are programmatic** (sm_90+, `pdl_edges` in `device.cu`, after
+  every capture): the next kernel launches while the one before drains, and
+  waits for it in `AIRUN_PDL_WAIT()`. A plain edge put a drain, a flush and a
+  launch, about a microsecond, between each of a Qwen4 verify's ~2000
+  kernels (~2% of the step). Outputs are bit-identical; `AIRUN_NO_PDL=1`
+  keeps plain edges.
 - **Prompt chunks on a split go as one graph per shard**
   (`queue_forward_graphed`), captured for each chunk and launched once. A
   stream holds about 1020 pending launches and a shard's part of a 2048-token
@@ -478,6 +499,11 @@ Every one of these has already produced a wrong conclusion here.
 
 ### Kernel pitfalls
 
+- **Every `__global__` starts with `AIRUN_PDL_WAIT();`** (`airun.cuh`), the
+  FP4 kernels in `sm120a/` too. A captured graph launches a kernel before the
+  one it depends on has finished (see *Decode pipeline and graphs*); without
+  the wait it can read its input half-written, which looks like rounding, not
+  a crash. Outputs with and without `AIRUN_NO_PDL=1` must be bit-identical.
 - A register array indexed in a loop with a run-time bound goes to local
   memory. Use `#pragma unroll` with the constant bound and `if (h >= G)
   continue`; check `STACK:` in `cuobjdump --dump-resource-usage` (must be 0).
@@ -764,10 +790,13 @@ Every one of these has already produced a wrong conclusion here.
   order accepts nothing. The verify leaves the PLE convolution history alone
   and the commit advances it over the accepted rows (`Spec::ple_stash`,
   `hc::ple_hist_advance`); replayed verify graphs re-hash their PLE rows
-  first. With `AIRUN_MATVEC_F32=1 AIRUN_MOE_F32=1` the greedy text matches
-  plain decoding over 400 tokens. Qwen4-35B-A3B NVFP4, two GPUs: first-draft
-  acceptance 92% on code, 60% on a story; alone at `--draft 6` code 104 ->
-  136-165 tok/s, chat 106 -> 134, a story 106 -> 114.
+  first. `eh_proj` takes every stream's input as one product (`n × 4`
+  rows, written in x's layout): its BF16 weights are read once a draft, not
+  once a stream (`AIRUN_NO_EH_STREAMS=1`). With `AIRUN_MATVEC_F32=1
+  AIRUN_MOE_F32=1` the greedy text matches plain decoding over 400 tokens.
+  Qwen4-35B-A3B NVFP4, two GPUs: first-draft acceptance 92% on code, 60% on a
+  story; alone at `--draft 6` code 104 -> 136-165 tok/s, chat 106 -> 134, a
+  story 106 -> 114.
 - **The head's experts stored in 16/32 bits without scales go to VRAM as
   Q8_0** (`mtp_experts_q8`, `AIRUN_NO_MTP_Q8=1`): the NVFP4 export keeps
   them in BF16 (1.6 GB), which a prompt chunk could only run on the fp16
@@ -778,13 +807,16 @@ Every one of these has already produced a wrong conclusion here.
   (`DeltaStash`) and `commit` pushes only the accepted tokens
   (`test_delta_defer` requires bit equality). The verify replays per GPU in
   the decode step's pieces (`ShardedVerifyGraph`, one GPU included; as one
-  graph a GPU, the first waited ~3.4 ms of every verify for the host to
-  submit all of it; `AIRUN_NO_VERIFY_SHARD_GRAPHS=1` issues a split verify
-  launch by launch). The advance (MTP absorb, the chained drafts, the picks)
-  is one graph on the output GPU. Split, the commit is a graph per GPU on its
-  own stream: the other GPUs' beside the drafts, the output GPU's queued
-  after them (the drafts do not read it; queued first it held them back
-  ~0.15–0.25 ms a step).
+  graph a GPU, the first waited ~3.4 ms of every verify for the host to submit
+  all of it; `AIRUN_NO_VERIFY_SHARD_GRAPHS=1` issues a split verify launch by
+  launch). The advance (MTP absorb, the chained drafts, the picks) is one
+  graph on the output GPU; while it drafts, the host reads the next verify's
+  PLE rows (`ple_read_ahead`: the main model's token at once, each draft but
+  the last as the graph copies it out), so the verify reads only the last
+  draft's (~1.5% of a step on new text, `AIRUN_NO_PLE_AHEAD=1`). Split, the
+  commit is a graph per GPU on its own stream: the other GPUs' beside the
+  drafts, the output GPU's queued after them (the drafts do not read it;
+  queued first it held them back ~0.15–0.25 ms a step).
 - **With temperature** (`Sampler::sample_draft`): the draft is accepted with
   the probability the sampling chain gives it, else the token comes from the
   distribution without it. Mirostat has no MTP.
@@ -1029,6 +1061,10 @@ built for it work unchanged:
 
 Measured; do not repeat without a new reason.
 
+- Staging a few-token Q8_0 matvec's rows in shared memory with 16-byte
+  `cp.async` copies (the 34-byte blocks are only 2-byte aligned): slower.
+  In isolation `airun_matvec_q8` already reads at 87–97% of a pure streaming
+  read for 1–3 tokens (70–80% at 8).
 - With prompt chunks graphed: reading the next chunk's PLE rows on a thread
   while the GPUs run (within noise, the GPUs set the pace).
 - A GPU's stream waiting for its chunk graph's upload: a new graph's upload

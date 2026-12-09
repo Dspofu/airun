@@ -15,6 +15,7 @@ __global__ void rmsnorm_kernel(
     const float* __restrict__ weight,
     const int n,
     const float eps) {
+    AIRUN_PDL_WAIT();
 
     extern __shared__ float shared[];
     const int row = blockIdx.x;
@@ -51,6 +52,7 @@ __global__ void add_rmsnorm_kernel(
     const float* __restrict__ weight,
     const int n,
     const float eps) {
+    AIRUN_PDL_WAIT();
 
     extern __shared__ float shared[];
     const int row = blockIdx.x;
@@ -117,6 +119,7 @@ __device__ __forceinline__ void argmax_block(float& best, int& idx, const int n)
 // scratch: ARGMAX_BLOCKS floats, then ARGMAX_BLOCKS ints.
 __global__ __launch_bounds__(ARGMAX_THREADS) void argmax_partial_kernel(
     const float* __restrict__ x, const int n, float* __restrict__ scratch) {
+    AIRUN_PDL_WAIT();
     float best = -INFINITY;
     int idx = n;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
@@ -137,6 +140,7 @@ __global__ __launch_bounds__(ARGMAX_THREADS) void argmax_partial_kernel(
 __global__ __launch_bounds__(ARGMAX_THREADS) void argmax_final_kernel(
     const float* __restrict__ scratch, const int n, int32_t* __restrict__ out,
     int32_t* __restrict__ bump, const int32_t* __restrict__ map = nullptr, const int base = 0) {
+    AIRUN_PDL_WAIT();
     float best = -INFINITY;
     int idx = n;
     if (threadIdx.x < ARGMAX_BLOCKS) {
@@ -224,6 +228,7 @@ __device__ __forceinline__ void topk_rounds(float (&v)[PER], int (&id)[PER], con
 // grid (chunks, rows). part: [rows][chunks][k] values, then the same of ints.
 __global__ __launch_bounds__(TOPK_THREADS) void topk_partial_kernel(
     const float* __restrict__ x, const int n, const int k, float* __restrict__ part) {
+    AIRUN_PDL_WAIT();
     const int row = blockIdx.y, chunk = blockIdx.x, chunks = gridDim.x, rows = gridDim.y;
     const float* xr = x + (size_t)row * n;
     float v[TOPK_PER]; int id[TOPK_PER];
@@ -242,6 +247,7 @@ __global__ __launch_bounds__(TOPK_THREADS) void topk_partial_kernel(
 // grid rows. out: [rows][k] values, then [rows][k] ints.
 __global__ __launch_bounds__(TOPK2_THREADS) void topk_final_kernel(
     const float* __restrict__ part, const int chunks, const int n, const int k, float* __restrict__ out) {
+    AIRUN_PDL_WAIT();
     const int row = blockIdx.x, rows = gridDim.x;
     const int m = chunks * k;
     const float* pv = part + (size_t)row * m;
@@ -273,6 +279,7 @@ __global__ void rope_kernel(
     const int rope_dim,
     const airun_rope_params rp,
     const int interleaved) {
+    AIRUN_PDL_WAIT();
 
     const int token = blockIdx.x;
     const int head  = blockIdx.y;
@@ -302,6 +309,7 @@ __global__ void swiglu_kernel(
     float* __restrict__ gate,
     const float* __restrict__ up,
     const int64_t n) {
+    AIRUN_PDL_WAIT();
 
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -310,17 +318,20 @@ __global__ void swiglu_kernel(
 }
 
 __global__ void add_kernel(float* __restrict__ a, const float* __restrict__ b, const int64_t n) {
+    AIRUN_PDL_WAIT();
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) a[i] += b[i];
 }
 
 __global__ void scale_kernel(float* __restrict__ a, const float s, const int64_t n) {
+    AIRUN_PDL_WAIT();
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) a[i] *= s;
 }
 
 // GELU with the tanh approximation, which is what Gemma-family configs specify.
 __global__ void gelu_kernel(float* __restrict__ a, const int64_t n) {
+    AIRUN_PDL_WAIT();
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float x = a[i];
@@ -342,6 +353,7 @@ __global__ void embed_kernel(
     const int n_embd,
     const size_t row_bytes,
     const int32_t vocab_size) {
+    AIRUN_PDL_WAIT();
 
     const int token = blockIdx.y;
     const int group = blockIdx.x * blockDim.x + threadIdx.x;
@@ -376,6 +388,7 @@ __global__ void kv_store_kernel(
     const int n_kv_heads,
     const int head_dim,
     const int max_seq) {
+    AIRUN_PDL_WAIT();
 
     const int token = blockIdx.x;
     const int kvh   = blockIdx.y;
@@ -521,6 +534,7 @@ __global__ void kv_store_quant_kernel(
     const int n_kv_heads,
     const int head_dim,
     const int max_seq) {
+    AIRUN_PDL_WAIT();
 
     const int token = blockIdx.x;
     const int kvh   = blockIdx.y;
@@ -553,6 +567,7 @@ __global__ void qk_norm_rope_store_kernel(
     const int n_heads, const int n_kv_heads, const int head_dim, const int max_seq,
     const float eps, const int rope_dim, const airun_rope_params rp,
     const int interleaved, const int rope_on) {
+    AIRUN_PDL_WAIT();
 
     extern __shared__ float qk_smem[];   // [head_dim] row, then the reduce scratch
     float* row = qk_smem;
@@ -662,6 +677,7 @@ __global__ __launch_bounds__(32 * ATTN_WARPS) void attention_kernel(
     const int32_t* __restrict__ idx,      // QSA: key j is cache row idx[j]; null = row j
     const uint32_t* __restrict__ mask,    // QSA: bit j of row `token` says key j is seen; null = all
     const int mask_words) {
+    AIRUN_PDL_WAIT();
 
     extern __shared__ float smem[];
     // Layout: [ATTN_WARPS] maxima, [ATTN_WARPS] sums, then the accumulators.
@@ -809,6 +825,7 @@ __device__ __forceinline__ int attention_active_splits(const int32_t* positions,
 __global__ void attention_merge_kernel(float* out, const float* partial,
     int head_dim, int splits, const int32_t* positions, int window, int keys_per_split, int wave,
     int pos_stride = 1) {
+    AIRUN_PDL_WAIT();
     __shared__ float s_m[MERGE_MAX_SPLITS];
     __shared__ float s_w[MERGE_MAX_SPLITS];
     __shared__ float s_total;
@@ -1148,6 +1165,7 @@ __global__ __launch_bounds__(32 * GQA_MULTI_MAX, 1) void attention_decode_gqa_ke
     const int32_t* __restrict__ idx,      // QSA: key j is cache row idx[j]; null = row j
     const int wave,                       // see attention_active_splits
     const uint8_t* const* __restrict__ kv_rows = nullptr) {  // rows mode: K then V cache per row
+    AIRUN_PDL_WAIT();
 
     if (kv_rows || gridDim.z > 1) {
         // Row blockIdx.z: its query, position and partials -- a --parallel
@@ -1303,6 +1321,7 @@ __global__ __launch_bounds__(32, 1) void attention_decode_mma_kernel(
     const int sliding_window,
     const int wave,
     const uint8_t* const* __restrict__ kv_rows = nullptr) {
+    AIRUN_PDL_WAIT();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if (kv_rows || gridDim.z > 1) {
         const size_t r = blockIdx.z;
@@ -1552,6 +1571,7 @@ __global__ __launch_bounds__(32 * (GQA_MULTI_MAX / 2), 1) void attention_verify_
     const int n_kv_heads,
     const int max_seq,
     const float scale) {
+    AIRUN_PDL_WAIT();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int LD = GqaShape<D>::LD;
     constexpr int KS = D / 16;
@@ -1992,6 +2012,7 @@ __global__ __launch_bounds__(32 * FlashShape<D>::WARPS) void flash_attention_ker
     const int sliding_window,
     const uint32_t* __restrict__ mask,    // QSA: bit j of row `token` says key j is seen; null = all
     const int mask_words) {
+    AIRUN_PDL_WAIT();
 
     using namespace nvcuda::wmma;
     using S = FlashShape<D>;
@@ -2313,6 +2334,7 @@ __global__ __launch_bounds__(32 * F2_WARPS, 1) void flash2_attention_kernel(
     const int sliding_window,
     const uint32_t* __restrict__ mask,    // QSA: bit j of row `token` says key j is seen; null = all
     const int mask_words) {
+    AIRUN_PDL_WAIT();
 
     using S = F2Shape<D>;
     constexpr int LD = S::LD;
@@ -2679,6 +2701,7 @@ __global__ __launch_bounds__(32 * QaWarps<KV>::N) void qsa_attention_kernel(
     const int max_seq,
     const float scale,
     const int splits) {                   // 1 unless SPLIT
+    AIRUN_PDL_WAIT();
 #if __CUDA_ARCH__ >= 800
     constexpr int W = QaWarps<KV>::N;
     constexpr int RB = gqa_row_bytes<D, KV>();
@@ -2853,6 +2876,7 @@ __global__ __launch_bounds__(32 * QaWarps<KV>::N) void qsa_attention_kernel(
 template <int D>
 __global__ __launch_bounds__(D) void qsa_attention_merge_kernel(float* __restrict__ out,
     const float* __restrict__ part, const int splits) {
+    AIRUN_PDL_WAIT();
     const float* p = part + (size_t)blockIdx.x * splits * (D + 2);
     float mx = -INFINITY;
     for (int s = 0; s < splits; ++s) mx = fmaxf(mx, p[(size_t)s * (D + 2)]);
@@ -2979,6 +3003,7 @@ template <typename W>
 __global__ void kv_stage_kernel(W* __restrict__ dst, const W* __restrict__ src,
                                 const int32_t* __restrict__ positions, int32_t n,
                                 int32_t max_seq, int32_t row_words) {
+    AIRUN_PDL_WAIT();
     const int32_t cells = kv_stage_cells(positions, n, max_seq);
     const size_t head = (size_t)blockIdx.y * max_seq * row_words;
     const size_t len = (size_t)cells * row_words;
@@ -2991,6 +3016,7 @@ __global__ void kv_stage_kernel(W* __restrict__ dst, const W* __restrict__ src,
 template <typename W>
 __global__ void kv_unstage_kernel(W* __restrict__ dst, const W* __restrict__ src,
                                   const int32_t* __restrict__ positions, int32_t max_seq, int32_t row_words) {
+    AIRUN_PDL_WAIT();
     const int32_t p = positions[blockIdx.x];
     if (p < 0 || p >= max_seq) return;
     const size_t at = ((size_t)blockIdx.y * max_seq + p) * row_words;
@@ -3018,6 +3044,7 @@ static void kv_stage_launch(void* dst, const void* src, const int32_t* positions
 // GPU idle before its next graph. A few blocks are enough to fill the link and
 // leave the SMs to that graph.
 __global__ void copy_to_mapped_kernel(float4* __restrict__ dst, const float4* __restrict__ src, size_t n) {
+    AIRUN_PDL_WAIT();
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         dst[i] = src[i];
     }

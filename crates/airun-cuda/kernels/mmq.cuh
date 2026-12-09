@@ -480,6 +480,7 @@ __device__ __forceinline__ float* mmq_out(float* y, float* partial, int n_rows, 
 
 __global__ void mmq_reduce_kernel(float* __restrict__ y, const float* __restrict__ partial,
                                   const int64_t n, const int splits) {
+    AIRUN_PDL_WAIT();
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = partial[i];
@@ -506,6 +507,7 @@ __global__ __launch_bounds__(256, 2) void matvec_mmq_kernel(
     const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
+    AIRUN_PDL_WAIT();
 
     using D = mmq_decode<TYPE>;
     extern __shared__ __align__(16) unsigned char mmq_smem[];
@@ -753,6 +755,7 @@ __global__ __launch_bounds__(256, 1) void matvec_mmq_async_kernel(
     const size_t row_bytes,
     const MmqStreamK sk,
     const MmqGroups grp = MmqGroups{}) {
+    AIRUN_PDL_WAIT();
 
     using D = mmq_decode<TYPE>;
     using A = mmq_async<TYPE>;

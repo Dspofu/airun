@@ -20,6 +20,7 @@
 // ring[pos % ring_len] = k, rounded to f16.
 __global__ void qsa_store_kernel(half* __restrict__ ring, const float* __restrict__ k,
                                  const int32_t* __restrict__ pos, const int dim, const int ring_len) {
+    AIRUN_PDL_WAIT();
     const int t = blockIdx.x;
     half* dst = ring + (size_t)(pos[t] % ring_len) * dim;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) dst[i] = __float2half(k[(size_t)t * dim + i]);
@@ -32,6 +33,7 @@ __global__ void qsa_pool_kernel(float* __restrict__ pooled, const half* __restri
                                 const int n, const int dim, const int ratio, const int ring_len,
                                 const int max_blocks, const float eps, const int rope_dim,
                                 const airun_rope_params rp) {
+    AIRUN_PDL_WAIT();
     extern __shared__ float row[];
     __shared__ float red[32];
     __shared__ float inv;
@@ -67,6 +69,7 @@ __global__ void __launch_bounds__(QSA_SCORE_WARPS * 32) qsa_score_kernel(
     float* __restrict__ scores, const int stride, const float* __restrict__ q,
     const float* __restrict__ pooled, const int32_t* __restrict__ pos, const int t0,
     const int heads, const int dim, const int ratio, const int width) {
+    AIRUN_PDL_WAIT();
     extern __shared__ float qs[];   // [heads][dim]
     const int qi = blockIdx.y;
     const int p = pos[t0 + qi];
@@ -102,6 +105,7 @@ __global__ void __launch_bounds__(256, 2) qsa_score_tiled_kernel(
     float* __restrict__ scores, const int stride, const float* __restrict__ q,
     const float* __restrict__ pooled, const int32_t* __restrict__ pos, const int t0, const int n_queries,
     const int dim, const int ratio, const int width) {
+    AIRUN_PDL_WAIT();
     constexpr int NB = 64 / HEADS;          // blocks a thread scores
     constexpr int TB = 8 * NB;              // blocks a tile
     constexpr int ROWS = QSA_TQ * HEADS;    // query rows a CTA
@@ -248,6 +252,7 @@ __global__ void __launch_bounds__(QSA_T) qsa_select_kernel(
     const float* __restrict__ scores, const int stride, const int32_t* __restrict__ pos,
     const int t0, const int ratio, const int width, int32_t* __restrict__ list, const int list_stride,
     uint32_t* __restrict__ mask, const int words) {
+    AIRUN_PDL_WAIT();
     __shared__ int hist[256];
     __shared__ int ws[QSA_WARPS];
     __shared__ int s_digit, s_above;

@@ -279,7 +279,8 @@ struct HcScratch {
     gate: DeviceBuffer<f32>,
     /// The low-rank bottleneck, [b][low_rank].
     lo: DeviceBuffer<f32>,
-    /// Stream weights for the combine after the block, [b][hc].
+    /// Stream weights for the combine after the block, [b][hc]; after a fused
+    /// mix (Runtime::hc_mix), each stream's share of them, [b][hc][hc].
     inject: DeviceBuffer<f32>,
     /// On the device that runs the PLE layer.
     ple: Option<PleScratch>,
@@ -300,6 +301,10 @@ struct PleScratch {
     /// Recorded once the staged rows have been copied to the device, so the
     /// host does not overwrite them while the upload is still queued.
     uploaded: airun_cuda::Event,
+    /// The table rows `emb_host` holds, in its order (`n_heads` a token):
+    /// a fill reads only the tokens whose rows differ, so rows read ahead
+    /// (`Runtime::ple_fill_after` during the drafts) are not read again.
+    staged: std::cell::RefCell<Vec<u64>>,
 }
 
 /// Scratch buffers only mixture-of-experts models need.
@@ -945,7 +950,15 @@ fn dense_ffn(st: &DeviceState, gate: &GpuTensor, up: &GpuTensor, down: &GpuTenso
         && ops::matvec_q8_takes(gate.kernel_type(), n)
         && ops::mmq_glu_supported(gate.kernel_type(), gate.ptr(),
             up.ptr(), st.q8act.buf.as_ptr(), gate.k, gate.rows, gate.row_bytes, n);
-    if n == 1 && no_scale && same_shape(&[gate, up]) && !q8_decode(gate) {
+    if no_scale && same_shape(&[gate, up]) && !half_glu_disabled()
+        && ops::half_glu_takes(gate.kernel_type(), gate.ptr(), up.ptr(), st.xb.as_ptr(), gate.k,
+            gate.row_bytes, n) {
+        // BF16/F16 against a few tokens (a shared expert in decode and
+        // verify): gate, up and SwiGLU in one launch whose warps split K, so
+        // a matrix of few rows still fills the GPU.
+        ops::matvec_half_glu(gate.kernel_type(), gate.ptr(), up.ptr(), st.xb.as_ptr(),
+            st.gate.as_mut_ptr(), gate.k, gate.rows, n, gate.row_bytes, None, stream)?;
+    } else if n == 1 && no_scale && same_shape(&[gate, up]) && !q8_decode(gate) {
         // Decode: gate, up and SwiGLU in one launch, bit-identical.
         ops::matvec_glu(gate.kernel_type(), gate.ptr(), up.ptr(),
             st.xb.as_ptr(), st.gate.as_mut_ptr(), gate.k, gate.rows, gate.row_bytes,
@@ -1505,7 +1518,7 @@ impl Runtime {
                     xn: DeviceBuffer::new(dev, b * hc_width)?,
                     gate: DeviceBuffer::new(dev, b * hc_width)?,
                     lo: DeviceBuffer::new(dev, b * h.low_rank)?,
-                    inject: DeviceBuffer::new(dev, b * h.count)?,
+                    inject: DeviceBuffer::new(dev, b * h.count * h.count)?,
                     ple: match &cfg.ple {
                         Some(p) if shard.layers.contains(&p.layer) => Some(PleScratch {
                             emb_host: std::cell::RefCell::new(airun_cuda::PinnedBuffer::new(b * p.n_heads() * p.head_dim)?),
@@ -1516,6 +1529,7 @@ impl Runtime {
                             hist: DeviceBuffer::zeroed(dev, p.conv_history() * hc_width, &stream)?,
                             hist_scratch: DeviceBuffer::new(dev, p.conv_history() * hc_width)?,
                             uploaded: airun_cuda::Event::new()?,
+                            staged: std::cell::RefCell::new(Vec::new()),
                         }),
                         _ => None,
                     },
@@ -5076,7 +5090,6 @@ impl Runtime {
         cfg: &Config,
     ) -> Result<()> {
         let st = &self.states[si];
-        let stream = &st.stream;
         let streams = cfg.hc.as_ref().map_or(1, |h| h.count);
         let h = st.hc.as_ref().ok_or_else(|| CoreError::Other("hyper-connection model without its scratch".into()))?;
         let (mix_attn, mix_ffn) = w.hc.as_ref().ok_or_else(|| CoreError::Other(format!(
@@ -5086,15 +5099,15 @@ impl Runtime {
             self.run_ple(si, p, n, cfg)?;
         }
 
-        self.hc_mix(si, mix_attn, n, cfg)?;
+        let parts = self.hc_mix(si, mix_attn, n, cfg)?;
         match &w.block {
             Block::Attention(a) => self.run_attention(si, state, layer, a, n, cfg)?,
             Block::Linear(l) => self.run_linear_attention(si, state, stash, layer, l, n, cfg)?,
         }
         trace_block(st, layer, "mixer", n, cfg)?;
-        hc::hc_post(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, cfg.n_embd, stream)?;
+        hc_combine(st, h, parts, n, streams, cfg.n_embd)?;
 
-        self.hc_mix(si, mix_ffn, n, cfg)?;
+        let parts = self.hc_mix(si, mix_ffn, n, cfg)?;
         match &w.ffn {
             FfnWeights::Moe { router, gate_exps, up_exps, down_exps, shared } =>
                 self.run_moe(si, layer, router, gate_exps, up_exps, down_exps, shared.as_ref(), n, cfg)?,
@@ -5102,19 +5115,51 @@ impl Runtime {
                 "a hyper-connection model with a dense feed-forward is not supported yet".into())),
         }
         trace_block(st, layer, "ffn", n, cfg)?;
-        hc::hc_post(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, cfg.n_embd, stream)?;
-        Ok(())
+        hc_combine(st, h, parts, n, streams, cfg.n_embd)
     }
 
     /// A hyper-connection mix of the streams in x into xb (and, when the mix
     /// has one, the stream weights for the next combine into the inject
-    /// scratch).
-    fn hc_mix(&self, si: usize, mix: &crate::model::HcMix, n: usize, cfg: &Config) -> Result<()> {
+    /// scratch). True when those weights were left as per-stream parts (a
+    /// fused mix): the combine after the block sums them (`hc_combine`).
+    fn hc_mix(&self, si: usize, mix: &crate::model::HcMix, n: usize, cfg: &Config) -> Result<bool> {
         let st = &self.states[si];
         let stream = &st.stream;
         let hcfg = cfg.hc.ok_or_else(|| CoreError::Other("hyper-connection mix without a config".into()))?;
         let h = st.hc.as_ref().ok_or_else(|| CoreError::Other("hyper-connection model without its scratch".into()))?;
         let d = cfg.n_embd;
+        let count = hcfg.count;
+        // A few tokens (decode, verify): the norm also writes the down's
+        // quantized input and each stream's share of the inject, and the scale
+        // the up's (see rmsnorm_grouped_fused_kernel). Prompts keep the
+        // separate launches, where one inject matvec over all the tokens reads
+        // its weights once.
+        let inject_ok = mix.inject.as_ref().is_none_or(|w| w.kernel_type().0 == 30 && w.rows == count
+            && w.k == count * d && w.n_experts <= 1 && !on_cpu(w));
+        let inject_ptr = mix.inject.as_ref().map_or(std::ptr::null(), |w| w.ptr());
+        if n <= HC_FUSED_MAX && inject_ok && !hc_fused_disabled() && !on_cpu(&mix.down) && !on_cpu(&mix.up)
+            && hc::rmsnorm_grouped_fused_takes(d, count, h.xn.as_ptr(), st.x.as_ptr(), mix.norm.as_ptr(), inject_ptr) {
+            let q8 = &st.q8act;
+            q8.valid.set(false);
+            q8.fp4_valid.set(false);
+            q8.host_valid.set(false);
+            let down_q8 = takes_q8(&mix.down, n) && !fp4_prefill(&mix.down, n, q8);
+            let parts = if mix.inject.is_some() { h.inject.as_mut_ptr() } else { std::ptr::null_mut() };
+            hc::rmsnorm_grouped_fused(h.xn.as_mut_ptr(), if down_q8 { q8.buf.as_mut_ptr() } else { std::ptr::null_mut() },
+                parts, st.x.as_ptr(), mix.norm.as_ptr(), inject_ptr, d, n * count, count, cfg.rms_eps, stream)?;
+            q8.valid.set(down_q8);
+            matvec_reuse(&mix.down, &h.xn, &h.lo, n, q8, stream)?;
+            let lo = n * hcfg.low_rank;
+            let up_q8 = lo % 32 == 0 && takes_q8(&mix.up, n) && !fp4_prefill(&mix.up, n, q8);
+            hc::silu_scale_q8(h.lo.as_mut_ptr(), if up_q8 { q8.buf.as_mut_ptr() } else { std::ptr::null_mut() }, lo,
+                1.0 / count as f32, stream)?;
+            q8.valid.set(up_q8);
+            q8.fp4_valid.set(false);
+            q8.host_valid.set(false);
+            matvec_reuse(&mix.up, &h.lo, &h.gate, n, q8, stream)?;
+            hc::hc_pre(st.xb.as_mut_ptr(), h.xn.as_ptr(), h.gate.as_ptr(), n, count, d, stream)?;
+            return Ok(mix.inject.is_some());
+        }
         hc::rmsnorm_grouped(h.xn.as_mut_ptr(), st.x.as_ptr(), mix.norm.as_ptr(), d, n * hcfg.count, hcfg.count,
             cfg.rms_eps, stream)?;
         matvec(&mix.down, &h.xn, &h.lo, n, &st.q8act, stream)?;
@@ -5127,7 +5172,7 @@ impl Runtime {
         hc::silu_scale(h.lo.as_mut_ptr(), n * hcfg.low_rank, 1.0 / hcfg.count as f32, stream)?;
         matvec(&mix.up, &h.lo, &h.gate, n, &st.q8act, stream)?;
         hc::hc_pre(st.xb.as_mut_ptr(), h.xn.as_ptr(), h.gate.as_ptr(), n, hcfg.count, d, stream)?;
-        Ok(())
+        Ok(false)
     }
 
     /// The per-layer n-gram embedding block, in place on x. Its inputs were
@@ -5227,10 +5272,33 @@ impl Runtime {
             }
         }
         let mut host = ps.emb_host.borrow_mut();
+        let mut staged = ps.staged.borrow_mut();
+        let (nh, hd) = (pc.n_heads(), pc.head_dim);
+        // Tokens whose rows the staging does not already hold.
+        let fresh: Vec<usize> = (0..rows.len() / nh)
+            .filter(|&i| staged.get(i * nh..(i + 1) * nh) != Some(&rows[i * nh..(i + 1) * nh]))
+            .collect();
         let t = std::time::Instant::now();
-        table.gather(&rows, &mut host.as_mut_slice()[..rows.len() * pc.head_dim])?;
-        if std::env::var("AIRUN_PLE_TIMING").is_ok() && rows.len() > 64 {
-            eprintln!("PLE gather: {} rows in {:.1} ms", rows.len(), t.elapsed().as_secs_f64() * 1e3);
+        if fresh.len() == rows.len() / nh {
+            // Written in place: until it succeeds the staging holds no known rows.
+            staged.clear();
+            table.gather(&rows, &mut host.as_mut_slice()[..rows.len() * hd])?;
+        } else if !fresh.is_empty() {
+            let want: Vec<u64> = fresh.iter().flat_map(|&i| rows[i * nh..(i + 1) * nh].iter().copied()).collect();
+            let mut got = vec![0f32; want.len() * hd];
+            table.gather(&want, &mut got)?;
+            let per = nh * hd;
+            for (j, &i) in fresh.iter().enumerate() {
+                host.as_mut_slice()[i * per..(i + 1) * per].copy_from_slice(&got[j * per..(j + 1) * per]);
+            }
+        }
+        if staged.len() < rows.len() {
+            staged.resize(rows.len(), u64::MAX);
+        }
+        staged[..rows.len()].copy_from_slice(&rows);
+        if std::env::var("AIRUN_PLE_TIMING").is_ok() && (rows.len() > 64 || !fresh.is_empty()) {
+            eprintln!("PLE gather: {} of {} rows in {:.2} ms", fresh.len() * nh, rows.len(),
+                t.elapsed().as_secs_f64() * 1e3);
         }
         Ok(())
     }
@@ -6215,7 +6283,16 @@ impl Runtime {
 
         // The shared expert writes the output first; the routed experts then
         // accumulate on top, which avoids a separate buffer and a second add.
-        if let Some(s) = shared {
+        if let Some(s) = shared.filter(|s| shared_fused(st, s, n)) {
+            // Few tokens, BF16 shared expert: its gate logit rides in the
+            // gate/up/SwiGLU launch and the sigmoid in the down's epilogue
+            // (the logit, gate, up, SwiGLU, down and sigmoid were six).
+            ops::matvec_half_glu(s.gate.kernel_type(), s.gate.ptr(), s.up.ptr(), st.xb.as_ptr(),
+                st.gate.as_mut_ptr(), s.gate.k, s.gate.rows, n, s.gate.row_bytes,
+                Some((s.router.ptr(), m.shared_logit.as_mut_ptr())), stream)?;
+            ops::matvec_half_sigmoid(s.down.kernel_type(), s.down.ptr(), st.gate.as_ptr(), st.xb2.as_mut_ptr(),
+                s.down.k, s.down.rows, n, s.down.row_bytes, m.shared_logit.as_ptr(), stream)?;
+        } else if let Some(s) = shared {
             matvec_reuse(&s.router, &st.xb, &m.shared_logit, n, &st.q8act, stream)?;
             // As a dense feed-forward: gate, up and the SwiGLU in one launch
             // where the integer kernels take them (three launches before).
@@ -7067,6 +7144,49 @@ fn fp4_glu_disabled() -> bool {
     *OFF.get_or_init(|| std::env::var("AIRUN_NO_FP4_GLU").is_ok_and(|v| v.trim() != "0"))
 }
 
+/// Batches up to this many tokens take the fused hyper-connection mix.
+const HC_FUSED_MAX: usize = 64;
+
+/// AIRUN_NO_HC_FUSED=1: a hyper-connection mix of a few tokens goes back to
+/// a launch per step (norm, quantize, down, inject, scale, quantize, up, pre).
+fn hc_fused_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("AIRUN_NO_HC_FUSED").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// The combine after a block: the block's output in xb2 added into every
+/// stream of x under the inject weights, which a fused mix left as per-stream
+/// parts (`parts`).
+fn hc_combine(st: &DeviceState, h: &HcScratch, parts: bool, n: usize, streams: usize, d: usize) -> Result<()> {
+    if parts {
+        hc::hc_post_parts(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, d, &st.stream)?;
+    } else {
+        hc::hc_post(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, d, &st.stream)?;
+    }
+    Ok(())
+}
+
+/// Whether the shared expert `s` runs as two launches for `n` tokens: gate,
+/// up, SwiGLU and its F32 gate logit (`ops::matvec_half_glu`), then the down
+/// scaled by the logit's sigmoid (`ops::matvec_half_sigmoid`).
+fn shared_fused(st: &DeviceState, s: &crate::model::SharedExpert, n: usize) -> bool {
+    let (g, u, d, r) = (&s.gate, &s.up, &s.down, &s.router);
+    !half_glu_disabled() && n <= 8
+        && [g, u, d, r].iter().all(|w| w.global_scale == 1.0 && !on_cpu(w) && w.n_experts <= 1)
+        && same_shape(&[g, u])
+        && ops::half_glu_takes(g.kernel_type(), g.ptr(), u.ptr(), st.xb.as_ptr(), g.k, g.row_bytes, n)
+        && r.kernel_type().0 == 0 && r.rows == 1 && r.k == g.k && (r.ptr() as usize) % 16 == 0
+        && d.k == g.rows && ops::half_sigmoid_takes(d.kernel_type(), d.k, n)
+}
+
+/// AIRUN_NO_HALF_GLU=1: BF16/F16 feed-forwards of a few tokens go back to
+/// two matvecs and a SwiGLU (see ops::matvec_half_glu), and a BF16 shared
+/// expert also to its own gate logit and sigmoid launches (see shared_fused).
+fn half_glu_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("AIRUN_NO_HALF_GLU").is_ok_and(|v| v.trim() != "0"))
+}
+
 fn fp4_prefill(w: &GpuTensor, n: usize, q8: &QAct) -> bool {
     !on_cpu(w) && n >= fp4_min_tokens() && q8.fp4.is_some() && w.kernel_type().0 == 40 && w.k % 256 == 0
         && !matvec_f32_forced()
@@ -7300,6 +7420,23 @@ fn matvec(
     matvec_reuse(w, x, out, n, q8, stream)
 }
 
+/// Whether [`matvec_reuse`] multiplies `w` against `n` tokens on quantized
+/// activations (the integer kernels) rather than the f32 input.
+fn takes_q8(w: &GpuTensor, n: usize) -> bool {
+    if matvec_f32_forced() {
+        return false;
+    }
+    let ty = w.kernel_type();
+    if n == 1 {
+        q8_decode(w)
+    } else if ops::matvec_q8_decode_only(ty) {
+        // 64+ tokens: MMQ for the grid IQ types, fp16 WMMA for the others.
+        (n <= ops::Q8_DECODE_ONLY_MAX && ty.prefers_q8_decode()) || ops::matvec_q8_iq_mmq(ty)
+    } else {
+        (n < 64 || ops::mmq_supported()) && ops::matvec_supports_q8(ty)
+    }
+}
+
 /// [`matvec`] whose `x` is the same buffer and contents as the previous call's
 /// -- the point is to not re-quantize when q, k and v all project the same
 /// normalized activation.
@@ -7335,17 +7472,7 @@ fn matvec_reuse(
         apply_global_scale(w, out, n, stream)?;
         return Ok(());
     }
-    let batch_q8 = n < 64 || ops::mmq_supported();
-    let ty = w.kernel_type();
-    let wants_q8 = if n == 1 {
-        q8_decode(w)
-    } else if ops::matvec_q8_decode_only(ty) {
-        // 64+ tokens: MMQ for the grid IQ types, fp16 WMMA for the others.
-        (n <= ops::Q8_DECODE_ONLY_MAX && ty.prefers_q8_decode()) || ops::matvec_q8_iq_mmq(ty)
-    } else {
-        batch_q8 && ops::matvec_supports_q8(ty)
-    };
-    if wants_q8 && !matvec_f32_forced() {
+    if takes_q8(w, n) {
         if !q8.valid.get() {
             ops::quantize_act(x.as_ptr(), q8.buf.as_mut_ptr(), n * w.k, stream)?;
             q8.valid.set(true);
