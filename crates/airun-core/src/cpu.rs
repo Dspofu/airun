@@ -1291,6 +1291,10 @@ mod avx2 {
     /// IQ2_S: 82-byte super-blocks of d, 32 index bytes, 32 sign bytes, 8
     /// bytes of index high bits and 8 scale bytes (a nibble per 16 elements);
     /// value = d * (0.5 + nibble) / 4 * grid magnitude * sign.
+    ///
+    /// The IQ kernels build their codebook vectors from scalar loads: AVX2
+    /// gathers of the same entries made the expert matmuls 4-10% slower on an
+    /// i7-13700, cache-resident or not (the kernels are compute-bound).
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn iq2s_row4(w: &[u8], k: usize, q: &[i8], d: &[f32], t0: usize, m: usize) -> [f32; 4] {
         by_m!(m, iq2s_rows(w, k, q, d, t0))
@@ -1299,8 +1303,6 @@ mod avx2 {
     #[inline(always)]
     unsafe fn iq2s_rows<const M: usize>(w: &[u8], k: usize, q: &[i8], d: &[f32], t0: usize) -> [f32; 4] {
         let grid = airun_gguf::iq_grids::IQ2S_GRID.as_ptr() as *const i64;
-        let hshift = _mm_setr_epi32(0, 2, 4, 6);
-        let three = _mm_set1_epi32(3);
         let mut acc = [_mm256_setzero_ps(); M];
         for sb in 0..k / 256 {
             let b = w.as_ptr().add(sb * 82);
@@ -1309,13 +1311,13 @@ mod avx2 {
             let dd = f16_at(b) * 0.125;
             for s in 0..8 {
                 // Point l's 10-bit index: its qs byte, and bits 2l, 2l+1 of qh as 8, 9.
-                let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(u32_at(qs.add(4 * s)) as i32));
-                let hi = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(i32::from(*qh.add(s))), hshift), three);
-                let idx = _mm_or_si128(lo, _mm_slli_epi32(hi, 8));
                 let sc = *scales.add(s);
                 let sv = _mm256_setr_m128i(_mm_set1_epi16(i16::from(2 * (sc & 0x0F) + 1)),
                                            _mm_set1_epi16(i16::from(2 * (sc >> 4) + 1)));
-                lattice_sub::<M>(_mm256_i32gather_epi64::<8>(grid, idx), expand_signs(u32_at(signs.add(4 * s))), sv,
+                let h = usize::from(*qh.add(s));
+                let g = |l: usize| *grid.add(usize::from(*qs.add(4 * s + l)) | (h >> (2 * l) & 3) << 8);
+                let wv = _mm256_setr_epi64x(g(0), g(1), g(2), g(3));
+                lattice_sub::<M>(wv, expand_signs(u32_at(signs.add(4 * s))), sv,
                     dd, q, d, k, t0, sb * 256 + s * 32, &mut acc);
             }
         }
@@ -1334,8 +1336,6 @@ mod avx2 {
     unsafe fn iq3xxs_rows<const M: usize>(w: &[u8], k: usize, q: &[i8], d: &[f32], t0: usize) -> [f32; 4] {
         let grid = airun_gguf::iq_grids::IQ3XXS_GRID.as_ptr() as *const i32;
         let signs = super::ksigns64().as_ptr() as *const i64;
-        let cshift = _mm_setr_epi32(0, 7, 14, 21);
-        let c127 = _mm_set1_epi32(127);
         let mut acc = [_mm256_setzero_ps(); M];
         for sb in 0..k / 256 {
             let b = w.as_ptr().add(sb * 98);
@@ -1343,10 +1343,12 @@ mod avx2 {
             let (qs, sas) = (b.add(2), b.add(66));
             let dd = f16_at(b) * 0.25;
             for s in 0..8 {
-                let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs.add(8 * s) as *const __m128i));
                 let aux = u32_at(sas.add(4 * s));
-                let codes = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), cshift), c127);
-                lattice_sub::<M>(_mm256_i32gather_epi32::<4>(grid, idx), _mm256_i32gather_epi64::<8>(signs, codes),
+                let g = |i: usize| *grid.add(usize::from(*qs.add(8 * s + i)));
+                let c = |j: u32| *signs.add((aux >> (7 * j) & 127) as usize);
+                let wv = _mm256_setr_epi32(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
+                let sg = _mm256_setr_epi64x(c(0), c(1), c(2), c(3));
+                lattice_sub::<M>(wv, sg,
                     _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16), dd, q, d, k, t0, sb * 256 + s * 32, &mut acc);
             }
         }
@@ -1364,8 +1366,6 @@ mod avx2 {
     #[inline(always)]
     unsafe fn iq3s_rows<const M: usize>(w: &[u8], k: usize, q: &[i8], d: &[f32], t0: usize) -> [f32; 4] {
         let grid = airun_gguf::iq_grids::IQ3S_GRID.as_ptr() as *const i32;
-        let hshift = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let one = _mm256_set1_epi32(1);
         let mut acc = [_mm256_setzero_ps(); M];
         for sb in 0..k / 256 {
             let b = w.as_ptr().add(sb * 110);
@@ -1374,9 +1374,9 @@ mod avx2 {
             let dd = f16_at(b);
             for s in 0..8 {
                 // Index i: its qs byte, and bit i of qh as the ninth bit.
-                let lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs.add(8 * s) as *const __m128i));
-                let hi = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(i32::from(*qh.add(s))), hshift), one);
-                let wv = _mm256_i32gather_epi32::<4>(grid, _mm256_or_si256(lo, _mm256_slli_epi32(hi, 8)));
+                let h = usize::from(*qh.add(s));
+                let g = |i: usize| *grid.add(usize::from(*qs.add(8 * s + i)) | (h >> i & 1) << 8);
+                let wv = _mm256_setr_epi32(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
                 let sc = (*scales.add(s / 2) >> (4 * (s % 2))) & 0x0F;
                 lattice_sub::<M>(wv, expand_signs(u32_at(signs.add(4 * s))), _mm256_set1_epi16(i16::from(1 + 2 * sc)),
                     dd, q, d, k, t0, sb * 256 + s * 32, &mut acc);

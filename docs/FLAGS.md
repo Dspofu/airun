@@ -778,7 +778,8 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_MOE_CPU=0` | Decode no longer multiplies the experts that live in RAM on the CPU; they are copied to VRAM over PCIe as before. See [MoE: what is automatic](#moe-what-is-automatic). |
 | `AIRUN_MOE_GPU_SHARE=<0..1>` | With the CPU experts on: the share of a layer's RAM experts still copied to the GPU, so PCIe and the CPU work at once (default 0). |
 | `AIRUN_MOE_CPU_STATS=1` | Every 480 CPU expert requests (10 tokens of a 48-layer model), the mean time serving one and how many experts it held. |
-| `AIRUN_REBALANCE_EVERY=<n>` | Tokens between rebalances of the experts kept in VRAM (default 8). Less often costs fewer swaps but a lower hit rate (Flash-Next: every 32, 47% → 33%). |
+| `AIRUN_REBALANCE_EVERY=<n>` | Tokens between rebalances of the experts kept in VRAM (default 8); the swaps a rebalance chooses run 1/n a token until the next. Less often costs fewer swaps but a lower hit rate (Flash-Next: every 32, 47% → 33%). |
+| `AIRUN_HOST_TIMING=1` | On stderr: how long the host takes to queue each forward pass (for decode, how much of it reading PLE rows), and each expert rebalance and swap share with its size. |
 | `AIRUN_DENSE_Q6K=1` | The non-expert Q8_0 matrices (attention, delta-net, hyper-connection, shared-expert and output projections) go to VRAM as Q6_K, converted at load: ~25% fewer bytes read per token and ~0.5 GB less VRAM on Qwen4-35B-A3B, perplexity +0.5%. Peak decode does not rise (the host becomes the limit), but on a GPU that other programs also use it keeps decode steady: on an RTX 5060 8 GB with a browser and chat apps open, 56-63 tok/s against 21-67 without it. |
 | `AIRUN_HC_Q8=0` | Keeps BF16 hyper-connection matrices (Qwen4) in BF16; by default they are converted to Q8_0 at load, half the bytes per token at the same perplexity. |
 | `AIRUN_MAX_SWAPS=<n>` | Experts swapped into VRAM per layer at each rebalance, at most (default 16). |

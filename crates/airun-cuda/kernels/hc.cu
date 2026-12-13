@@ -386,9 +386,15 @@ airun_status airun_rmsnorm_grouped(void* out, const void* x, const void* w, int3
             (float*)out, (const float*)x, (const float*)w, d, group, eps); break;
         VEC(1) VEC(2) VEC(3) VEC(4) VEC(5) VEC(6) VEC(8)
 #undef VEC
-        default:
-            rmsnorm_grouped_kernel<<<n_rows, 256, 0, stream>>>((float*)out, (const float*)x, (const float*)w, d,
-                                                               group, eps);
+        default: {
+            // A decode step's few rows the vector kernel does not take (4
+            // streams of 2560 on Qwen4 Flash-Next) get wide blocks: at 256
+            // threads each thread walked 10 elements twice, one load latency
+            // after another, 5.4 us a norm where the bytes take well under 1.
+            const int threads = n_rows <= 64 ? 1024 : 256;
+            rmsnorm_grouped_kernel<<<n_rows, threads, 0, stream>>>((float*)out, (const float*)x, (const float*)w, d,
+                                                                   group, eps);
+        }
     }
     AIRUN_CHECK_LAUNCH();
 }

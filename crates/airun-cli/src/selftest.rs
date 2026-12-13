@@ -3608,12 +3608,14 @@ fn test_split_attention_long(device: i32, stream: &Stream, report: &mut Report) 
 /// Single-token split decode attention against an f64 CPU reference on random
 /// caches in every KV format, in the 35B-A3B's shape (16 heads over 2 KV heads,
 /// head_dim 256) and a GQA 6x one: the tensor-core decode kernel on sm_80+,
-/// the scalar GQA kernel elsewhere. Positions cover a partial last tile, many
+/// the scalar GQA kernel elsewhere. Qwen4 Flash-Next's 24 heads over 2 (12x,
+/// past the GQA kernels) take the per-query-head split kernel, which runs only
+/// the splits a position fills. Positions cover a partial last tile, many
 /// splits, and a sliding window. Q and P are fp16 on the tensor-core path, so
 /// the bound is the flash kernel's.
 fn test_split_attention_random(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     const CTX: usize = 6000;
-    for (heads, kv_heads, dim) in [(16usize, 2usize, 256usize), (24, 4, 256), (16, 2, 128)] {
+    for (heads, kv_heads, dim) in [(16usize, 2usize, 256usize), (24, 4, 256), (16, 2, 128), (24, 2, 256)] {
         for kv in [ops::KvType::F16, ops::KvType::Q8_0, ops::KvType::Q4_0] {
             let mut rng = Rng::new(0x5A_7000 + heads as u64 * 31 + dim as u64);
             let (row, blk) = match kv {

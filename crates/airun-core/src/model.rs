@@ -272,25 +272,25 @@ impl MappedExperts {
         Ok(())
     }
 
-    /// [`Self::swap`] as the three copies it makes, for one batched launch per
-    /// phase (hybrid::moe_copy_jobs): `cold`'s slot to `stage`, `hot`'s host
-    /// copy into the slot, then `stage` over that host copy -- the (source,
-    /// destination) device addresses, in that order, `place` updated. `None`
-    /// (and nothing changed) when `cold` sits in a loan, which `swap` handles.
-    pub fn swap_jobs(&self, data: &DeviceBuffer<u8>, stride: usize, hot: usize, cold: usize, stage: u64)
-        -> Result<Option<[(u64, u64); 3]>> {
+    /// [`Self::swap`] as one exchange for a batched launch
+    /// (hybrid::moe_swap_jobs): the device addresses of `cold`'s VRAM slot and
+    /// of `hot`'s host copy, whose contents trade places; `place` updated.
+    /// `None` (and nothing changed) when `cold` sits in a loan or the stride is
+    /// not a whole number of 16-byte units, which `swap` handles.
+    pub fn swap_jobs(&self, data: &DeviceBuffer<u8>, stride: usize, hot: usize, cold: usize)
+        -> Result<Option<(u64, u64)>> {
         let mut place = self.place.borrow_mut();
         let (Err(j), Ok(slot)) = (place[hot], place[cold]) else {
             return Err(CoreError::Other("expert swap between two experts on the same side; this is a bug".into()));
         };
-        if slot >= self.base {
+        if slot >= self.base || stride % 16 != 0 {
             return Ok(None);
         }
         let slot_addr = data.as_ptr() as u64 + (slot * stride) as u64;
         let host_addr = self.host_dev + (j * stride) as u64;
         place[hot] = Ok(slot);
         place[cold] = Err(j);
-        Ok(Some([(slot_addr, stage), (host_addr, slot_addr), (stage, host_addr)]))
+        Ok(Some((slot_addr, host_addr)))
     }
 
     /// [`Self::publish`] as copies for a batched launch: fills the host

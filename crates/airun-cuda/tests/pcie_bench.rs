@@ -67,3 +67,56 @@ fn host_to_device_bandwidth() {
     stream.synchronize().unwrap();
     drop(dst);
 }
+
+/// The rebalance's in-place exchange (`moe_swap_jobs`: a VRAM slot and a
+/// mapped host expert trade contents) at several block counts, against the
+/// DMA engines copying the same bytes each way at once (two streams), the
+/// bidirectional ceiling of the link.
+#[test]
+#[ignore]
+fn swap_bandwidth() {
+    const JOBS: usize = 192;
+    let dev: i32 = std::env::var("AIRUN_BENCH_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    device::set_device(dev).unwrap();
+    let stream = Stream::new(dev).unwrap();
+    let other = Stream::new(dev).unwrap();
+    let bytes = JOBS * STRIDE;
+    let mut host = PinnedBuffer::<u8>::new(bytes).unwrap();
+    for (i, b) in host.as_mut_slice().iter_mut().enumerate() {
+        *b = (i * 31 % 251) as u8;
+    }
+    let mut back = PinnedBuffer::<u8>::new(bytes).unwrap();
+    let slots = DeviceBuffer::<u8>::new(dev, bytes).unwrap();
+    let base = host.device_ptr(dev).unwrap() as u64;
+    let a: Vec<u64> = (0..JOBS).map(|j| slots.as_mut_ptr() as u64 + (j * STRIDE) as u64).collect();
+    let b: Vec<u64> = (0..JOBS).map(|j| base + (j * STRIDE) as u64).collect();
+    let start: Vec<u64> = (0..=JOBS).map(|j| (j * STRIDE / 16) as u64).collect();
+    let a = DeviceBuffer::<u64>::from_slice(dev, &a, &stream).unwrap();
+    let b = DeviceBuffer::<u64>::from_slice(dev, &b, &stream).unwrap();
+    let start = DeviceBuffer::<u64>::from_slice(dev, &start, &stream).unwrap();
+    let iters = 10;
+    for blocks in [1usize, 2, 4, 8, 16, 32] {
+        let run = || hybrid::moe_swap_jobs(a.as_ptr() as _, b.as_ptr() as _, start.as_ptr() as _, JOBS, blocks,
+            &stream).unwrap();
+        run();
+        stream.synchronize().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            run();
+        }
+        stream.synchronize().unwrap();
+        let s = t.elapsed().as_secs_f64() / iters as f64;
+        println!("swap kernel, {blocks:3} blocks, {:5.1} MB each way: {:8.1} us  {:5.1} GB/s each way",
+            bytes as f64 / 1e6, s * 1e6, bytes as f64 / s / 1e9);
+    }
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        slots.copy_from_host_at(0, host.as_slice(), &stream).unwrap();
+        slots.copy_to_host_at(0, back.as_mut_slice(), &other).unwrap();
+    }
+    stream.synchronize().unwrap();
+    other.synchronize().unwrap();
+    let s = t.elapsed().as_secs_f64() / iters as f64;
+    println!("DMA both ways at once (two streams):        {:8.1} us  {:5.1} GB/s each way", s * 1e6,
+        bytes as f64 / s / 1e9);
+}

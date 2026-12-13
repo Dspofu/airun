@@ -54,6 +54,8 @@ fn iq_expert_bandwidth() {
 #[ignore]
 fn moe_experts_bandwidth() {
     let (k, ff) = (2560usize, 640usize);
+    // The pool moe_cpu.rs sizes: two thirds of the logical cores.
+    airun_core::cpu::set_default_threads((std::thread::available_parallelism().map_or(8, |n| n.get()) * 2 / 3).max(2));
     for (gty, gb, dty, db) in [(GgmlType::IQ3_XXS, 98usize, GgmlType::IQ4_NL, 18usize),
                                (GgmlType::IQ2_S, 82, GgmlType::Q2_0, 18)] {
         let g_size = ff * k / 256 * gb;
@@ -79,8 +81,8 @@ fn moe_experts_bandwidth() {
         let x: Vec<f32> = (0..k).map(|i| ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 0.3).collect();
         let mut y = vec![0f32; k];
         for n in [3usize, 5, 8] {
-            let calls = 60;
-            let mut busy = 0.0;
+            let calls = 300;
+            let mut times = Vec::with_capacity(calls);
             for c in 0..calls {
                 // AIRUN_BENCH_USE: cycle over only that many of the experts.
                 let used = std::env::var("AIRUN_BENCH_USE").ok().and_then(|v| v.parse().ok()).unwrap_or(experts)
@@ -90,14 +92,21 @@ fn moe_experts_bandwidth() {
                     let b = &w[e * per..(e + 1) * per];
                     (&b[..g_size], &b[g_size..2 * g_size], &b[2 * g_size..], 0.1)
                 }).collect();
-                // The GPU's dense part runs between two layers.
-                std::thread::sleep(std::time::Duration::from_micros(300));
+                // The GPU's dense part runs between two layers; the pool
+                // keeps spinning meanwhile, as moe_cpu.rs keeps it hot.
+                airun_core::cpu::keep_hot(50_000);
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_micros(150) {
+                    std::hint::spin_loop();
+                }
                 let t = std::time::Instant::now();
                 airun_core::cpu::moe_experts(gty, dty, &set, &x, k, ff, &mut y).unwrap();
-                busy += t.elapsed().as_secs_f64();
+                times.push(t.elapsed().as_secs_f64());
             }
-            let s = busy / calls as f64;
-            println!("{gty}/{dty}, {n} experts: {:6.1} us a call, {:5.1} GB/s", s * 1e6, (n * per) as f64 / s / 1e9);
+            times.sort_by(f64::total_cmp);
+            let s = times[calls / 2];
+            println!("{gty}/{dty}, {n} experts: median {:6.1} us a call, {:5.1} GB/s (p10 {:.1}, p90 {:.1} us)",
+                s * 1e6, (n * per) as f64 / s / 1e9, times[calls / 10] * 1e6, times[calls * 9 / 10] * 1e6);
         }
     }
 }

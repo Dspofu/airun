@@ -255,9 +255,8 @@ pub fn load(
     // only what one block at a time takes (27B Q4_K_M with a 1.72 GiB F32
     // mmproj on a 16 GB card: 5888 feed-forward columns a layer on the CPU
     // with it resident). AIRUN_VISION_RESIDENT=1 keeps it resident.
-    let with_vision;
     let mut vision_streamed = false;
-    let opts = match opts.vision {
+    match opts.vision {
         Some((resident, streamed)) => {
             let mut probe = sizes.clone();
             if crate::model::embeds_on_host(&config) {
@@ -284,14 +283,22 @@ pub fn load(
                            AIRUN_VISION_RESIDENT=1 keeps it in VRAM",
                     airun_cuda::human_bytes(streamed), airun_cuda::human_bytes(resident));
             }
-            with_vision = LoadOptions {
-                reserve_bytes: opts.reserve_bytes + if vision_streamed { streamed } else { resident },
-                ..opts.clone()
+            // Room on the GPU the encoder will run on only: media::load_vision
+            // takes the one with the most VRAM free after the load, which the
+            // room makes this one. Reserved on every GPU, as much sat idle on
+            // the others: on Qwen4 Flash-Next over two RTX 5060 Ti the first
+            // now holds 120 experts a layer instead of 110, 39.0 -> 40.5 tok/s.
+            let at = match &opts.split {
+                SplitMode::Single(t) => devices.iter().position(|d| d.ordinal == *t),
+                _ => devices.iter().enumerate().max_by_key(|(_, d)| d.free_mem).map(|(i, _)| i),
             };
-            &with_vision
+            if let Some(i) = at {
+                let room = if vision_streamed { streamed } else { resident };
+                devices[i].free_mem = devices[i].free_mem.saturating_sub(room);
+            }
         }
-        None => opts,
-    };
+        None => {}
+    }
     if crate::model::embeds_on_host(&config) {
         sizes.embedding = 0;
     }

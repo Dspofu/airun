@@ -655,6 +655,34 @@ __global__ void qk_norm_rope_store_kernel(
 #define ATTN_WARPS_PREFILL 8
 #define ATTN_WARPS_DECODE 32
 
+// Splits that hold keys at this position: one per GQA_KEYS_PER_SPLIT keys, so a
+// short context does not launch and merge dozens of empty splits. The grid is
+// fixed when the decode step is captured into a CUDA graph, so the count has
+// to be worked out on the device from the position.
+#define GQA_KEYS_PER_SPLIT 64
+//
+// `wave` (0: off) is how many splits of one KV head run at once on this GPU.
+// Past one wave, the count drops to a whole number of waves: a last wave with
+// a few blocks in it costs as much as a full one. At 128k tokens on 36 SMs,
+// 256 splits were 7.1 waves of 36, an eighth wave nearly empty.
+__device__ __forceinline__ int attention_active_splits(const int32_t* positions, int window,
+                                                       int splits, int keys_per_split, int wave = 0) {
+    if (keys_per_split <= 0) return splits;
+    const int pos = positions[0];
+    const int lo = window > 0 ? max(0, pos - window + 1) : 0;
+    // A short span in splits of keys_per_split leaves the GPU nearly idle, and
+    // each split's warp stages (and for q8_0/q4_0 decodes) every row itself:
+    // down to a quarter of that per split while the splits still fit a wave.
+    if (wave > 0) {
+        int kps = max(1, keys_per_split / 4);
+        while (kps < keys_per_split && (pos + 1 - lo + kps - 1) / kps > wave) kps *= 2;
+        keys_per_split = kps;
+    }
+    int a = min(splits, max(1, (pos + 1 - lo + keys_per_split - 1) / keys_per_split));
+    if (wave > 0 && a > wave) a -= a % wave;
+    return a;
+}
+
 // Streaming (online-softmax) attention.
 //
 // One block per (query token, head). Each warp walks a strided subset of the
@@ -676,7 +704,8 @@ __global__ __launch_bounds__(32 * ATTN_WARPS) void attention_kernel(
     const int sliding_window,             // 0 disables the window
     const int32_t* __restrict__ idx,      // QSA: key j is cache row idx[j]; null = row j
     const uint32_t* __restrict__ mask,    // QSA: bit j of row `token` says key j is seen; null = all
-    const int mask_words) {
+    const int mask_words,
+    const int wave = 0) {                 // SPLIT: see attention_active_splits
     AIRUN_PDL_WAIT();
 
     extern __shared__ float smem[];
@@ -711,9 +740,21 @@ __global__ __launch_bounds__(32 * ATTN_WARPS) void attention_kernel(
     const uint8_t* kbase = k_cache + (size_t)kv_head * max_seq * row;
     const uint8_t* vbase = v_cache + (size_t)kv_head * max_seq * row;
 
-    // Causal: a query at `pos` sees keys 0..pos inclusive.
-    const int begin = SPLIT ? (int)(((int64_t)pos + 1) * blockIdx.z / gridDim.z) : 0;
-    const int end = SPLIT ? (int)(((int64_t)pos + 1) * (blockIdx.z + 1) / gridDim.z) : pos + 1;
+    // Causal: a query at `pos` sees keys 0..pos inclusive. Split, only the
+    // splits that hold keys at this position run (the merge reads just those):
+    // all of the graph's 256 ran before, ~1 key each at a short context, 50-90
+    // us a layer at positions 24-324 on Qwen4 Flash-Next (24 heads, 12 per KV
+    // head, past the GQA kernel's 8); 24-32 us now, most of it the empty
+    // blocks that still launch and return.
+    int begin = 0, end = pos + 1;
+    if constexpr (SPLIT) {
+        const int lo = sliding_window > 0 ? max(0, pos - sliding_window + 1) : 0;
+        const int splits = attention_active_splits(positions + token, sliding_window, gridDim.z, GQA_KEYS_PER_SPLIT,
+                                                   wave);
+        if ((int)blockIdx.z >= splits) return;
+        begin = lo + (int)((int64_t)(pos + 1 - lo) * blockIdx.z / splits);
+        end = lo + (int)((int64_t)(pos + 1 - lo) * (blockIdx.z + 1) / splits);
+    }
     for (int j = begin + warp; j < end; j += ATTN_WARPS) {
         if (sliding_window > 0 && (pos - j) >= sliding_window) continue;
         if (mask && !((mask[(size_t)token * mask_words + (j >> 5)] >> (j & 31)) & 1u)) continue;
@@ -788,34 +829,6 @@ __global__ __launch_bounds__(32 * ATTN_WARPS) void attention_kernel(
 // ---------------------------------------------------------------------------
 // A second reduction lets independent blocks cover a long cache. Empty splits
 // have sum=0; never evaluate exp(-inf - -inf) for them.
-// Splits that hold keys at this position: one per GQA_KEYS_PER_SPLIT keys, so a
-// short context does not launch and merge dozens of empty splits. The grid is
-// fixed when the decode step is captured into a CUDA graph, so the count has
-// to be worked out on the device from the position.
-#define GQA_KEYS_PER_SPLIT 64
-//
-// `wave` (0: off) is how many splits of one KV head run at once on this GPU.
-// Past one wave, the count drops to a whole number of waves: a last wave with
-// a few blocks in it costs as much as a full one. At 128k tokens on 36 SMs,
-// 256 splits were 7.1 waves of 36, an eighth wave nearly empty.
-__device__ __forceinline__ int attention_active_splits(const int32_t* positions, int window,
-                                                       int splits, int keys_per_split, int wave = 0) {
-    if (keys_per_split <= 0) return splits;
-    const int pos = positions[0];
-    const int lo = window > 0 ? max(0, pos - window + 1) : 0;
-    // A short span in splits of keys_per_split leaves the GPU nearly idle, and
-    // each split's warp stages (and for q8_0/q4_0 decodes) every row itself:
-    // down to a quarter of that per split while the splits still fit a wave.
-    if (wave > 0) {
-        int kps = max(1, keys_per_split / 4);
-        while (kps < keys_per_split && (pos + 1 - lo + kps - 1) / kps > wave) kps *= 2;
-        keys_per_split = kps;
-    }
-    int a = min(splits, max(1, (pos + 1 - lo + keys_per_split - 1) / keys_per_split));
-    if (wave > 0 && a > wave) a -= a % wave;
-    return a;
-}
-
 // One block per head, head_dim threads. The splits' (max, sum) pairs are
 // loaded in parallel, a warp reduces the global max and the weights once, and
 // each thread then sums its dimension over the splits with independent loads.
@@ -3066,13 +3079,23 @@ airun_status airun_attention_split(
     if (sel) positions = sel;
     const dim3 grid(1, heads, splits), block(32, ATTN_WARPS_PREFILL);
     const size_t shared = ATTN_WARPS_PREFILL * (dim + 2) * sizeof(float);
-#define LAUNCH_SPLIT(KV) attention_kernel<ATTN_WARPS_PREFILL, KV, true><<<grid, block, shared, stream>>>( \
-        (float*)partial, (const float*)q, (const uint8_t*)k, (const uint8_t*)v,                        \
-        (const int32_t*)positions, heads, kv_heads, dim, max_seq, scale, window, idx, nullptr, 0)
+    int wave = 0;
+    // A wave here is the splits of one query head that run at once.
+#define LAUNCH_SPLIT(KV)                                                                                \
+    do {                                                                                                \
+        int per_sm = 0, dev = 0, sms = 0;                                                               \
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, attention_kernel<ATTN_WARPS_PREFILL, KV, true>, \
+                                                      32 * ATTN_WARPS_PREFILL, shared);                 \
+        cudaGetDevice(&dev);                                                                            \
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);                              \
+        wave = split_waves_disabled() ? 0 : max(1, per_sm * sms / heads);                               \
+        attention_kernel<ATTN_WARPS_PREFILL, KV, true><<<grid, block, shared, stream>>>(                \
+            (float*)partial, (const float*)q, (const uint8_t*)k, (const uint8_t*)v,                     \
+            (const int32_t*)positions, heads, kv_heads, dim, max_seq, scale, window, idx, nullptr, 0, wave); \
+    } while (0)
     if (kv_type < KV_F16 || kv_type > KV_Q4_0) return AIRUN_ERR_BAD_ARG;
     const bool gqa = heads / kv_heads <= GQA_MAX && !gqa_decode_disabled() &&
         (dim == 64 || dim == 128 || dim == 256);
-    int wave = 0;
     if (gqa) {
         const float* qq = (const float*)q;
         const uint8_t* kk = (const uint8_t*)k;
@@ -3094,7 +3117,7 @@ airun_status airun_attention_split(
 #undef LAUNCH_SPLIT
     AIRUN_TRY(cudaGetLastError());
     attention_merge_kernel<<<heads, dim, 0, stream>>>((float*)out, (const float*)partial, dim, splits,
-        (const int32_t*)positions, window, gqa ? GQA_KEYS_PER_SPLIT : 0, wave);
+        (const int32_t*)positions, window, GQA_KEYS_PER_SPLIT, wave);
     AIRUN_CHECK_LAUNCH();
 }
 

@@ -371,6 +371,12 @@ Every one of these has already produced a wrong conclusion here.
   splits; `AIRUN_NO_SPLIT_WAVES=1`). With an f16 cache it reads K/V at ~80% of
   bandwidth. With quantized caches it is limited by decoding: q4_0 tiles are
   staged raw (`gqa_scalar_raw`), q8_0 tiles go piece by piece.
+- Groups past 8 query heads per KV head (Qwen4 Flash-Next: 24 over 2) take
+  the split `attention_kernel`, one block per (query head, split), each K/V
+  row read once per query head. It also runs only the splits its position
+  fills, sized to the wave (`attention_active_splits`): all 256 ran before,
+  50–90 µs a layer at a short context, 24–32 now (the empty blocks still
+  launch; looping a wave-sized grid over the splits would drop them).
 - `cargo test --release -p airun-cuda --test attention_bench decode_attention_moe_shape -- --ignored --nocapture`
   times decode attention in the 35B-A3B's shape for every KV format.
 - MTP verify and batched verify: `attention_split_multi`. Its split
@@ -720,15 +726,24 @@ Every one of these has already produced a wrong conclusion here.
   reach the host before the PLE layer (its rows are hashed and read there),
   so a greedy-style chain of sampled steps would not hide it.
 - **Adaptive residency:** `rebalance_experts` every 8 steps (also after every
-  MTP verify), swaps batched (`SwapBatch`; it counts the shared stage area in
-  **bytes**, because expert sizes differ by layer — counting in experts wrote
-  garbage). A GPU with a host link below 8 GB/s and under half the best
-  GPU's (`slow_links`) gets only whole layers with every expert in VRAM.
-  With only the absolute threshold, a 5060 Ti on PCIe 3.0 x8 (~6.5 GB/s)
-  beside a 3060 on x1 (~0.8) made neither slow, and the 3060's layers read
-  their missing experts at 0.8 GB/s every prompt pass (Qwen4-35B-A3B
-  `--parallel 4 -c 248144`: a 17k-token prompt 965 -> 1633 tok/s, 4 streams
-  ~113 -> ~133 tok/s). A routing profile (`expert_profile.rs`) seeds residency at load.
+  MTP verify) reads the routing counts and chooses the swaps; `run_swaps`
+  runs an eighth of them after each step's launches, so on two GPUs each
+  share hides in the time the first waits for the second's layers (all at
+  once held every 8th token back ~12 ms on Flash-Next). Swaps are batched
+  (`SwapBatch`): each hot/cold pair is exchanged in place by one
+  `moe_swap_jobs` launch, the GPU reading the host expert and writing the
+  evicted one back over the same mapped pages, both PCIe directions at once
+  (the old three phases through a stage area went one direction at a time).
+  4 blocks: fewer outstanding requests move more (`pcie_bench`
+  `swap_bandwidth`). A cold slot in a KV loan, or an expert stride not a
+  multiple of 16, falls back to the staged copy. A GPU with a host link below
+  8 GB/s and under half the best GPU's (`slow_links`) gets only whole layers
+  with every expert in VRAM. With only the absolute threshold, a 5060 Ti on
+  PCIe 3.0 x8 (~6.5 GB/s) beside a 3060 on x1 (~0.8) made neither slow, and
+  the 3060's layers read their missing experts at 0.8 GB/s every prompt pass
+  (Qwen4-35B-A3B `--parallel 4 -c 248144`: a 17k-token prompt 965 -> 1633
+  tok/s, 4 streams ~113 -> ~133 tok/s). A routing profile
+  (`expert_profile.rs`) seeds residency at load.
 - **KV lent to experts** (`kv_loan.rs`): KV rows a short conversation has not
   reached hold copies of hot experts, given back before any KV write reaches
   them (`kv_loan_guard`). Off with `--parallel` > 1, KV in RAM, QSA, or
@@ -1112,6 +1127,10 @@ Measured; do not repeat without a new reason.
 - Expert swaps beside decode (host copies on a side stream, a VRAM exchange
   at the step boundary, the evicted expert parked in the stage area): the
   copies contend for the DDR5 the CPU experts read; no gain on Flash-Next.
+  (`run_swaps` runs its share after the step, when the CPU is idle.)
+- More blocks for the expert exchange (16 blocks 7.9 GB/s each way, 32+ 6.3,
+  1–8 about 11); AVX2 gathers for the IQ codebooks in the CPU expert kernels
+  (scalar loads 4–10% faster).
 - Layer-by-layer prefill with layers only in pinned RAM (loses the GPU
   overlap; kept only with layers on disk or a single GPU).
 - Warming the PLE table through the OS file cache (sequential reads, even
@@ -1124,6 +1143,9 @@ Measured; do not repeat without a new reason.
   cost, at least 3x the fixed cost (Qwen4-35B-A3B, 17k-token prompt joining
   three streams): 512-token parts at ~500 tok/s against 420-600 with the
   500 ms rule, and longer gaps for the other streams.
+- PLE row reads with `FILE_FLAG_RANDOM_ACCESS` (same) or
+  `FILE_FLAG_NO_BUFFERING` (4x slower: the file cache holds many rows);
+  `disk_bench small_random_reads`.
 
 **Open levers:** a 3-bit weight format and a block drafter (the two big
 jumps); mixed gate/up types in the MoE kernels; the PCIe wait for experts in RAM; wide-load q8_0 KV dequant in

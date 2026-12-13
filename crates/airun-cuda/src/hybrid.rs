@@ -192,6 +192,8 @@ unsafe extern "C" {
         top_k: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_copy_jobs(src: *const c_void, dst: *const c_void, start: *const c_void, n_jobs: i32, blocks: i32,
         stream: ffi::Stream) -> Status;
+    fn airun_moe_swap_jobs(a: *const c_void, b: *const c_void, start: *const c_void, n_jobs: i32, blocks: i32,
+        stream: ffi::Stream) -> Status;
     fn airun_moe_sort(ids: *const c_void, n: i32, n_experts: i32, scratch: *mut c_void, offsets: *mut c_void,
         perm: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_moe_grouped(gate_type: i32, down_type: i32, gate_tab: *const c_void, up_tab: *const c_void,
@@ -1107,6 +1109,19 @@ pub fn moe_copy_jobs(src: *const c_void, dst: *const c_void, start: *const c_voi
     unsafe { ffi::check(airun_moe_copy_jobs(src, dst, start, n_jobs as i32, blocks as i32, stream.raw())) }
     #[cfg(not(airun_cuda))]
     needs_cuda!(src, dst, start, n_jobs, blocks, stream)
+}
+
+/// Exchanges `start[j + 1] - start[j]` 16-byte units between `a[j]` and
+/// `b[j]` (u64 device addresses, 16-byte aligned, either in mapped host
+/// memory), as [`moe_copy_jobs`] lays its jobs out. No two jobs may overlap.
+pub fn moe_swap_jobs(a: *const c_void, b: *const c_void, start: *const c_void, n_jobs: usize, blocks: usize,
+    stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: the arrays hold the entries above, each job naming two live
+    // ranges that no other job of the launch touches.
+    unsafe { ffi::check(airun_moe_swap_jobs(a, b, start, n_jobs as i32, blocks as i32, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(a, b, start, n_jobs, blocks, stream)
 }
 
 /// `counts[ids[i]] += 1` for the `n` routed ids (u32 counts).

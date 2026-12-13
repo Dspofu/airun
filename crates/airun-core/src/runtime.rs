@@ -361,63 +361,85 @@ struct MoeScratch {
     cpu: Option<crate::moe_cpu::CpuExperts>,
 }
 
-/// A rebalance's expert moves as three batched copy launches
-/// (hybrid::moe_copy_jobs): phase 0 the evicted experts' VRAM slots into the
-/// stage areas, phase 1 the incoming experts' host copies into those slots,
-/// phase 2 the stage areas over those host copies, and the tables' uploads.
-/// Each swap used to be three cudaMemcpyAsync a tensor (~35 us of overhead
-/// each, ~600 a rebalance): 4-8 ms of every token of Qwen4 Flash-Next.
+/// A rebalance's expert moves as two batched launches: every swap as one
+/// exchange between an evicted expert's VRAM slot and the incoming expert's
+/// host copy (hybrid::moe_swap_jobs, both PCIe directions at once), then the
+/// tables' uploads (hybrid::moe_copy_jobs). Each swap used to be three
+/// cudaMemcpyAsync a tensor (~35 us of overhead each, ~600 a rebalance), then
+/// three batched copy phases through a VRAM stage area, one PCIe direction at
+/// a time, and the swaps past the stage area's room went the slow way.
 #[derive(Default)]
 struct SwapBatch {
-    /// Stage bytes taken, per tensor of a layer (gate, up, down): one area
-    /// serves every layer, and their experts differ in size (a count of
-    /// experts times the layer's stride overlapped another layer's).
-    used: [usize; 3],
-    /// Per phase: sources, destinations, and the running total of 16-byte
+    /// The two sides of each exchange, and the running total of 16-byte
     /// units (the jobs' boundaries, starting at 0).
-    phases: [(Vec<u64>, Vec<u64>, Vec<u64>); 3],
+    swaps: (Vec<u64>, Vec<u64>, Vec<u64>),
+    /// Sources, destinations and boundaries of the copies after them.
+    copies: (Vec<u64>, Vec<u64>, Vec<u64>),
 }
 
+/// Blocks of a rebalance's exchange launch. Fewer are faster: on PCIe 4.0 x8
+/// 1-8 blocks moved 11.0-11.2 GB/s each way, 16 blocks 7.9 and 32+ 6.3 (the
+/// DMA engines, both directions at once on two streams: 6.8).
+/// `cargo test -p airun-cuda --test pcie_bench swap_bandwidth -- --ignored`.
+const SWAP_BLOCKS: usize = 4;
+
 impl SwapBatch {
-    /// One copy of `bytes` (a multiple of 16) into phase `p`.
-    fn copy(&mut self, p: usize, src: u64, dst: u64, bytes: u64) {
-        let ph = &mut self.phases[p];
-        if ph.2.is_empty() {
-            ph.2.push(0);
+    fn push(list: &mut (Vec<u64>, Vec<u64>, Vec<u64>), a: u64, b: u64, bytes: u64) {
+        if list.2.is_empty() {
+            list.2.push(0);
         }
-        let last = *ph.2.last().expect("starts with 0");
-        ph.0.push(src);
-        ph.1.push(dst);
-        ph.2.push(last + bytes / 16);
+        let last = *list.2.last().expect("starts with 0");
+        list.0.push(a);
+        list.1.push(b);
+        list.2.push(last + bytes / 16);
     }
 
-    /// The three copies of one tensor's swap (MappedExperts::swap_jobs).
-    fn swap(&mut self, tensor: usize, jobs: [(u64, u64); 3], stride: usize) {
-        for (p, &(s, d)) in jobs.iter().enumerate() {
-            self.copy(p, s, d, stride as u64);
-        }
-        self.used[tensor] += stride;
+    /// One copy of `bytes` (a multiple of 16), after every exchange.
+    fn copy(&mut self, src: u64, dst: u64, bytes: u64) {
+        Self::push(&mut self.copies, src, dst, bytes);
     }
 
-    /// Queues the phases on `stream`; the returned buffers hold the job
-    /// lists and must outlive the launches.
+    /// One tensor's swap (MappedExperts::swap_jobs): `bytes` (a multiple of
+    /// 16) exchanged between a VRAM slot and a host copy.
+    fn swap(&mut self, (slot, host): (u64, u64), bytes: usize) {
+        Self::push(&mut self.swaps, slot, host, bytes as u64);
+    }
+
+    /// Queues the exchanges, then the copies, on `stream`; the returned
+    /// buffers hold the job lists and must outlive the launches.
     fn launch(self, device: i32, stream: &Stream) -> Result<Vec<DeviceBuffer<u64>>> {
         let mut keep = Vec::new();
-        // The VRAM-to-VRAM phase takes many blocks; the PCIe ones a few, as
-        // moe_stage_copy_flat_kernel (more in flight only queue).
-        for (p, (src, dst, start)) in self.phases.into_iter().enumerate() {
-            if src.is_empty() {
+        for (swap, (a, b, start)) in [(true, self.swaps), (false, self.copies)] {
+            if a.is_empty() {
                 continue;
             }
-            let n = src.len();
-            let all: Vec<u64> = src.into_iter().chain(dst).chain(start).collect();
+            let n = a.len();
+            let all: Vec<u64> = a.into_iter().chain(b).chain(start).collect();
             let buf = DeviceBuffer::<u64>::from_slice(device, &all, stream)?;
-            hybrid::moe_copy_jobs(buf.as_ptr(), buf.offset_ptr(n), buf.offset_ptr(2 * n), n,
-                if p == 0 { 64 } else { 8 }, stream)?;
+            let (a, b, start) = (buf.as_ptr(), buf.offset_ptr(n), buf.offset_ptr(2 * n));
+            if swap {
+                hybrid::moe_swap_jobs(a, b, start, n, SWAP_BLOCKS, stream)?;
+            } else {
+                hybrid::moe_copy_jobs(a, b, start, n, 8, stream)?;
+            }
             keep.push(buf);
         }
         Ok(keep)
     }
+}
+
+/// Queues the uploads of a MoE layer's expert tables (after a swap or a loan
+/// fill) into `batch`, or uploads them right away where they cannot batch.
+fn publish_into(batch: &mut SwapBatch, tensors: [&GpuTensor; 3], stream: &Stream) -> Result<()> {
+    for t in tensors {
+        if let Some(tm) = &t.mapped {
+            match tm.publish_jobs(&t.data, t.expert_stride)? {
+                Some(jobs) => jobs.iter().for_each(|&(s, d, b)| batch.copy(s, d, b)),
+                None => tm.publish(&t.data, t.expert_stride, stream)?,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fails if a CPU expert request since the last check could not be served:
@@ -886,6 +908,7 @@ fn mixed_graphs_disabled() -> bool {
 
 /// AIRUN_HOST_TIMING=1: how long the host takes to queue each batch's forward
 /// pass, on stderr. A pass whose kernels are short waits on that, not on them.
+/// Also each expert rebalance and swap share.
 fn host_timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("AIRUN_HOST_TIMING").is_ok_and(|v| v.trim() != "0"))
@@ -1236,6 +1259,11 @@ pub struct Runtime {
     prefill_hook: Option<PrefillHook>,
     /// Forward passes since the mapped experts were last rebalanced.
     since_rebalance: usize,
+    /// Swaps the last rebalance chose and has not run yet, as (device state,
+    /// layer, host expert going in, resident expert going out), and how many
+    /// run a forward pass (see `run_swaps`).
+    pending_swaps: std::collections::VecDeque<(usize, usize, usize, usize)>,
+    swap_share: usize,
     /// Rebalances so far; every PROFILE_SAVE_EVERY of them saves the profile.
     rebalances: usize,
     /// Experts in the KV cache's unused rows (see kv_loan.rs).
@@ -1721,6 +1749,8 @@ impl Runtime {
             draft: 0,
             prefill_hook: None,
             since_rebalance: 0,
+            pending_swaps: std::collections::VecDeque::new(),
+            swap_share: 0,
             rebalances: 0,
             loan: None,
         };
@@ -2235,35 +2265,36 @@ impl Runtime {
 
     /// Moves the most used host-side experts into VRAM in place of the least
     /// used resident ones, layer by layer, from the routing counts the MoE
-    /// layers accumulated on the device. Runs every few forward passes: the
-    /// counts read back is a synchronization, and each swap moves three
-    /// experts each way across PCIe.
+    /// layers accumulated on the device. Every few forward passes it reads the
+    /// counts back (a synchronization) and chooses the swaps; they then run a
+    /// share a pass ([`Self::run_swaps`]), each moving three experts each way
+    /// across PCIe.
     pub(crate) fn rebalance_experts(&mut self) -> Result<()> {
-        let max_swaps = max_swaps();
         self.since_rebalance += 1;
         if self.since_rebalance < rebalance_every() {
-            return Ok(());
+            return self.run_swaps();
         }
         self.since_rebalance = 0;
         self.rebalances += 1;
+        let max_swaps = max_swaps();
         let Some(ne) = self.model.config.moe.as_ref().map(|m| m.n_experts) else { return Ok(()) };
-        for st in &self.states {
+        let timing = host_timing().then(std::time::Instant::now);
+        // Swaps the last rebalance left are chosen again from the new scores.
+        let mut queue = std::collections::VecDeque::new();
+        for (si, st) in self.states.iter().enumerate() {
             let Some(m) = &st.moe else { continue };
-            let (Some(counts), Some(staging)) = (&m.counts, &m.staging) else { continue };
+            let (Some(counts), Some(_)) = (&m.counts, &m.staging) else { continue };
             device::set_device(st.device)?;
             let host = counts.to_vec(&st.stream)?;
             counts.fill_zero(&st.stream)?;
             let mut scores = m.scores.borrow_mut();
             let (mut hits, mut misses) = m.mapped_hits.get();
-            // The swaps' copies, batched into three launches for the whole
-            // rebalance while the stage areas (STAGE_CAP experts a tensor)
-            // have room; the rest, and loans, copy as before.
+            // The tables of layers whose loans filled, in one launch.
             let mut batch = SwapBatch::default();
             for (local, &layer) in st.layers.iter().enumerate() {
                 let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn else {
                     continue;
                 };
-                let tensors = [gate_exps, up_exps, down_exps];
                 let Some(gm) = &gate_exps.mapped else { continue };
                 let sc = &mut scores[local * ne..(local + 1) * ne];
                 let c = &host[local * ne..(local + 1) * ne];
@@ -2283,7 +2314,6 @@ impl Runtime {
                 let mut outside: Vec<usize> = (0..ne).filter(|&e| place[e].is_err()).collect();
                 resident.sort_by(|&a, &b| sc[a].total_cmp(&sc[b]));
                 outside.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]));
-                let mut swapped = 0;
                 for (&hot, &cold) in outside.iter().zip(&resident).take(max_swaps) {
                     // A swap moves both experts across PCIe, three times
                     // what one miss costs; it pays only when the hot expert
@@ -2292,44 +2322,95 @@ impl Runtime {
                     if sc[hot] <= sc[cold] * 1.25 + SWAP_MARGIN {
                         break;
                     }
-                    for (ti, t) in tensors.iter().enumerate() {
-                        let tm = t.mapped.as_ref().ok_or_else(|| CoreError::Other(
-                            "a layer's expert tensors disagree on where their experts live; reload the model".into()))?;
-                        // Bytes, not experts: the layers' experts differ in size.
-                        let jobs = match m.stage.as_ref() {
-                            Some((areas, ..)) if batch.used[ti] + t.expert_stride <= areas[ti].len() => {
-                                let stage = areas[ti].as_ptr() as u64 + batch.used[ti] as u64;
-                                tm.swap_jobs(&t.data, t.expert_stride, hot, cold, stage)?
-                            }
-                            _ => None,
-                        };
-                        match jobs {
-                            Some(jobs) => batch.swap(ti, jobs, t.expert_stride),
-                            None => tm.swap(&t.data, t.expert_stride, hot, cold, staging, &st.stream)?,
-                        }
-                    }
-                    swapped += 1;
+                    queue.push_back((si, layer, hot, cold));
                 }
-                if swapped + filled > 0 {
-                    for t in tensors {
-                        if let Some(tm) = &t.mapped {
-                            match tm.publish_jobs(&t.data, t.expert_stride)? {
-                                Some(jobs) => jobs.iter().for_each(|&(s, d, b)| batch.copy(2, s, d, b)),
-                                None => tm.publish(&t.data, t.expert_stride, &st.stream)?,
-                            }
-                        }
-                    }
+                if filled > 0 {
+                    publish_into(&mut batch, [gate_exps, up_exps, down_exps], &st.stream)?;
                 }
             }
-            // Kept until the stream is synchronized below.
             let _jobs = batch.launch(st.device, &st.stream)?;
             m.mapped_hits.set((hits, misses));
             // The table mirrors are reused by the next publish.
             st.stream.synchronize()?;
         }
+        self.swap_share = queue.len().div_ceil(rebalance_every());
+        self.pending_swaps = queue;
+        if let Some(t) = timing {
+            let (h, m) = self.states.iter().filter_map(|s| s.moe.as_ref())
+                .fold((0, 0), |(h, m), s| { let (a, b) = s.mapped_hits.get(); (h + a, m + b) });
+            eprintln!("host: rebalance {:.2} ms, {} swaps chosen, {} a pass; hit rate {:.1}% since load",
+                t.elapsed().as_secs_f64() * 1e3, self.pending_swaps.len(), self.swap_share,
+                100.0 * h as f64 / (h + m).max(1) as f64);
+        }
         self.loan_filled();
         if self.rebalances % PROFILE_SAVE_EVERY == 0 {
             self.save_expert_profile();
+        }
+        self.run_swaps()
+    }
+
+    /// Runs the next share of the swaps the last rebalance chose: per GPU one
+    /// exchange launch and the tables' uploads, then waits for them. Called
+    /// once the pass is queued, so the GPU does them after its layers; spread
+    /// over the passes until the next rebalance, a share fits the time a GPU
+    /// waits for the next one's layers. On Qwen4 Flash-Next over two RTX 5060
+    /// Ti all ~60 swaps at once (~130 MB each way) held every 8th token back
+    /// by ~12 ms; a share is ~17 MB, ~1.6 ms beside the second GPU's ~3.5.
+    fn run_swaps(&mut self) -> Result<()> {
+        if self.pending_swaps.is_empty() {
+            return Ok(());
+        }
+        let n = self.swap_share.clamp(1, self.pending_swaps.len());
+        let share: Vec<(usize, usize, usize, usize)> = self.pending_swaps.drain(..n).collect();
+        let timing = host_timing().then(std::time::Instant::now);
+        let mut bytes = 0usize;
+        for (si, st) in self.states.iter().enumerate() {
+            let Some(staging) = st.moe.as_ref().and_then(|m| m.staging.as_ref()) else { continue };
+            let mut batch = SwapBatch::default();
+            let mut layers: Vec<usize> = Vec::new();
+            for &(_, layer, hot, cold) in share.iter().filter(|s| s.0 == si) {
+                let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn else {
+                    continue;
+                };
+                let Some(gm) = &gate_exps.mapped else { continue };
+                // Still one expert in RAM and one in VRAM: a loan may have
+                // taken or given back either since the choice.
+                if !gm.place.borrow().get(hot).is_some_and(|p| p.is_err())
+                    || !gm.place.borrow().get(cold).is_some_and(|p| p.is_ok()) {
+                    continue;
+                }
+                if layers.is_empty() {
+                    device::set_device(st.device)?;
+                }
+                for t in [gate_exps, up_exps, down_exps] {
+                    let tm = t.mapped.as_ref().ok_or_else(|| CoreError::Other(
+                        "a layer's expert tensors disagree on where their experts live; reload the model".into()))?;
+                    match tm.swap_jobs(&t.data, t.expert_stride, hot, cold)? {
+                        Some(job) => batch.swap(job, t.expert_stride),
+                        None => tm.swap(&t.data, t.expert_stride, hot, cold, staging, &st.stream)?,
+                    }
+                    bytes += t.expert_stride;
+                }
+                if !layers.contains(&layer) {
+                    layers.push(layer);
+                }
+            }
+            if layers.is_empty() {
+                continue;
+            }
+            for &layer in &layers {
+                if let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn {
+                    publish_into(&mut batch, [gate_exps, up_exps, down_exps], &st.stream)?;
+                }
+            }
+            // Kept until the stream is synchronized below.
+            let _jobs = batch.launch(st.device, &st.stream)?;
+            // The table mirrors are reused by the next publish.
+            st.stream.synchronize()?;
+        }
+        if let Some(t) = timing {
+            eprintln!("host: {n} expert swaps, {:.1} MB each way, in {:.2} ms", bytes as f64 / 1e6,
+                t.elapsed().as_secs_f64() * 1e3);
         }
         Ok(())
     }
@@ -7247,14 +7328,14 @@ fn stream_grouped() -> bool {
     *ON.get_or_init(|| !std::env::var("AIRUN_NO_STREAM_GROUPED").is_ok_and(|v| v.trim() != "0"))
 }
 
-/// Forward passes between expert rebalances (AIRUN_REBALANCE_EVERY, default
-/// 8), and the decay of the routing scores at each one.
 /// Swaps per layer and rebalance at most: AIRUN_MAX_SWAPS, default 16.
 fn max_swaps() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("AIRUN_MAX_SWAPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16))
 }
 
+/// Forward passes between expert rebalances (AIRUN_REBALANCE_EVERY, default
+/// 8), and the decay of the routing scores at each one.
 fn rebalance_every() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("AIRUN_REBALANCE_EVERY").ok().and_then(|v| v.trim().parse().ok())

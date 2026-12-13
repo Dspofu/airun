@@ -14,10 +14,18 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## In progress
 
-[ ] - commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode on an RTX 5060 Ti (PCIe 4.0 x8): ~31-33 tok/s; a rebalance stops the GPU ~27 ms every 8 tokens
-  - Swaps moved beside decode gave the same speed (the copies share the DDR5 the CPU experts read); discarded, AGENTS.md §12.
+[ ] - commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode over two RTX 5060 Ti, experts in RAM: per token the first GPU waits ~4 ms on the CPU experts beside ~12 ms of matvecs near DRAM bandwidth, and idles ~3.4 ms while the second GPU runs its layers
+  - Left: the IQ3_XXS CPU kernel is compute-bound (codebook loads, ~64 uops a 32-weight block); ~0.4 ms a token of PLE read the GPU waits on (SSD-bound; RANDOM_ACCESS same, NO_BUFFERING 4x slower); split attention still launches 6144 mostly empty blocks (~20 us a layer); ~2000 kernels a token on the first GPU.
 
 ## Fixed
+
+[X] - commit `pending` | `Dspofu` - `Claude` | An expert rebalance held the decode ~15-25 ms every 8 tokens: the swaps are one in-place exchange kernel (both PCIe directions, 4 blocks: ~11 GB/s each way where 16 gave 7.9), an eighth of them run after each step, while the first GPU waits for the second
+  - Qwen4 Flash-Next on two RTX 5060 Ti, the user's `serve -c 248144 --kv-type q4_0 --mmproj` command, all fixes of this commit, alternated twice with HEAD (Edge and Roblox open): 34.0 -> 40.5 tok/s.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | The vision encoder's VRAM was reserved on every GPU though it runs on one; with `--mmproj` the first of two RTX 5060 Ti now holds 120 experts a layer instead of 110 (39.0 -> 40.5 tok/s, alternated)
+
+[X] - commit `pending` | `Dspofu` - `Claude` | Split decode attention with more than 8 query heads per KV head (Flash-Next: 12) ran all 256 splits at any position (50-90 us a layer at positions 24-324); now only those the position fills (24-32 us)
+  - Also: the grouped RMSNorm of a decode step in 1024-thread blocks (5.4 -> 2.6 us); the IQ2_S/IQ3_XXS/IQ3_S CPU expert kernels load their codebooks without AVX2 gathers (4-10% faster).
 
 [X] - commit `6c1eca8` | `Dspofu` - `Claude` | The 2/5-of-RAM pin cap (a Windows limit) applied on Linux too, so a MoE whose missing experts fit the free RAM streamed them from the file
   - Qwen4-35B-A3B Q4_K_M on one RTX 3060 (16.8 GiB of experts outside VRAM, 30 GB RAM): `run --draft 6` 18.7 -> 35.0 tok/s; the user's `serve --parallel 4 -c 248144 --draft 6` one request ~31 tok/s, three at once ~33 summed (before, three did not finish in 10 min).
@@ -101,81 +109,17 @@ Newest first. Move an entry between sections instead of duplicating it.
   - Qwen4-35B-A3B, 4 slots, temp 0: 4 concurrent requests give the same text as each alone (with every expert in VRAM; experts in RAM vary run to run, AGENTS.md §9).
 
 [X] - commit `47e0391` | `Dspofu` - `Claude` | MoE model whose KV cache left too little VRAM for the active experts failed to load, advising `--alloc auto` (the mode in use); the expert plan now moves the fewest KV caches to RAM and the planner keeps them there
-  - Qwen4-35B-A3B on an RTX 5060 8 GB at `-c 262144 --kv-type q8_0`: fails -> ~55 tok/s (37.5 at position 32768), same tokens as all-VRAM. The context fallback replans the experts; the error's advice follows the --alloc mode.
+  - Qwen4-35B-A3B on an RTX 5060 8 GB at `-c 262144 --kv-type q8_0`: fails -> ~55 tok/s (37.5 at position 32768), same tokens as all-VRAM.
 
-[X] - commit `47e0391` | `Dspofu` - `Claude` | Plain sampled decode samples from the GPU's top 64 logits (`forward_sparse`) instead of copying the 248k row: same tokens per seed, host sampling 0.14 -> 0.01 ms, decode speed unchanged within noise
+[X] - commit `47e0391` | `Dspofu` - `Claude` | Sampling: top-k in one blocked pass (~0.55 -> ~0.15 ms a token on a 248k vocabulary); plain sampled decode samples from the GPU's top 64 logits
+  - Qwen4-35B-A3B ~64 -> ~66 tok/s; same tokens per seed.
 
-[X] - commit `47e0391` | `Dspofu` - `Claude` | Sampling with top-k picked candidates with a select over the whole vocabulary (~0.55 ms a token on Qwen4's 248k, GPU idle meanwhile); one blocked pass now takes ~0.15 ms, Qwen4-35B-A3B ~64 -> ~66 tok/s
+[X] - commit `47e0391` | `Dspofu` - `Claude` | `AIRUN_DENSE_Q6K=1`: dense Q8_0 matrices converted to Q6_K at load; steadier when other apps hold VRAM, same peak, perplexity +0.5%
 
-[X] - commit `47e0391` | `Dspofu` - `Claude` | `AIRUN_DENSE_Q6K=1`: dense Q8_0 matrices converted to Q6_K at load; Qwen4-35B-A3B on an 8 GB GPU keeps 56-63 tok/s with other apps open (21-67 without), same peak, perplexity +0.5%
+[X] - commit `47e0391` | `Dspofu` - `Claude` | MoE layers with Q4_K/Q5_K experts never used the CPU expert path; Qwen4-35B-A3B Q4_K_M on an RTX 5060 8 GB: ~35 -> ~66 tok/s
 
-[X] - commit `47e0391` | `Dspofu` - `Claude` | MoE layers with Q4_K/Q5_K experts (most K-quant GGUFs) never used the CPU expert path and copied every RAM expert over PCIe; Qwen4-35B-A3B Q4_K_M on an RTX 5060 8 GB: ~35 -> ~66 tok/s, perplexity unchanged
-
-[X] - commit `47e0391` | `Dspofu` - `Claude` | Qwen4-35B-A3B GGUFs failed to load: fused `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` tensors now read as their parts; the template's `{% generation %}` tag parses
-  - `--draft` on qwen4exp is now ignored with a note (its MTP head is not implemented) instead of failing on `blk.40.attn_norm`.
-
-[X] - commit `3fe3354` | `Dspofu` - `Claude` | `/props` and `/slots` said `total_slots: 1` and speculative off whatever `--parallel` and `--draft` were; clients sizing their queue from them saw one slot
-  - Now `total_slots` is `--parallel`, `/slots` lists one entry per slot (busy and last request each) and both report MTP drafting. "processing" in /hardware no longer goes false while another request still runs.
-
-[X] - commit `3fe3354` | `Dspofu` - `Claude` | `serve`: a short job (max_tokens <= 64, prompt <= 4096) arriving during a reply now runs alone ahead of it instead of batching both without MTP
-  - 27B, an ~880-token title prompt every 2.5 s during a 1500-token reply: 44.0 to 47.1 tok/s. Small: MTP already resumed after each batched stretch.
-
-[X] - commit `4628ea4` | `Dspofu` - `Claude` | `serve --parallel N`: a request for another chat took slot 0 (the only one all in VRAM) and evicted the conversation there
-  - `pick_slot` now counts the evicted conversation's tokens and scales the KV-in-RAM penalty with the share in RAM and the prompt length. Two chats in turn on the 27B: every follow-up reused its turn (was 0 cached).
-
-[X] - commit `4628ea4` | `Dspofu` - `Claude` | Load: one upload thread per GPU, tokenizer built meanwhile, KV caches in RAM pinned during the upload
-  - 27B `serve --parallel 4 -c 248144`, two 5060 Ti (second on PCIe x1), file cached: 16.7 to 13.6 s. The x1 link (8.6 GB) is now the load.
-
-[X] - commit `4628ea4` | `Dspofu` - `Claude` | Chat turn snapshot kept in VRAM and taken inside the prompt chunk; each turn copied 151 MB of state to RAM and back and ran its last 3 tokens as a pass of its own
-  - 27B same command, ~25 new tokens a turn: prefill 258-275 to 105-125 ms; first request ~300 to ~130 ms. Same logprobs as a whole-prompt prefill (AIRUN_NO_DELTA_CHUNK=1).
-
-[X] - commit `4628ea4` | `Dspofu` - `Claude` | A chat with an image lost MTP for every later turn and prefilled again from the image on
-  - The head now runs over the image rows (their embeddings) and the turn snapshot works past an image. 27B, 4-turn image chat: 24.9 to 41-48 tok/s, follow-up prefill of ~30 tokens instead of the text since the image.
-
-[X] - commit `d4b700c` | `Dspofu` - `Claude` | MTP draft length tuned live from measured step times and per-position acceptance; `--draft N` is the most
-  - 27B, two 5060 Ti, `--draft 6`, temp 0.7: code 76.6 to 80.4 tok/s; chat and a story over 6 seeds 53.0 against 51.6 (fixed 4) and 50.9 (fixed 5). AIRUN_DRAFT_FIXED=1 goes back.
-
-[X] - commit `d4b700c` | `Dspofu` - `Claude` | MTP with temperature or repeat penalty copied 5 whole logit rows to the host every step; now the GPU sends each row's best 64 (top-k kernel)
-  - 27B `serve --parallel 4 -c 248144 --draft 4`, two 5060 Ti (head card on PCIe x1), temp 0.7 + repeat penalty 1.1: step 56.6 to 49 ms; chat 50 to 58.6 tok/s, code 60-68 to 71-80. Same text.
-
-[X] - commit `fb26c66` | `Dspofu` - `Claude` | MTP drafts learn head rows past the 64k prefix from the server's own text (saved per model); chat replies drafted at 22%
-  - 27B `--draft 4`, chat replies: 53 to ~69 tok/s once warm. AIRUN_DRAFT_EXTRA=0 goes back.
-
-[X] - commit `fb26c66` | `Dspofu` - `Claude` | Verify attention on tensor cores packed 16 (query, head) rows a warp, K decoded from raw rows, 3-stage cp.async; split-GPU delta-net commit graphed; NVFP4 5-6 token matvec width
-  - 27B q4_0 `--parallel 4 -c 248144 --draft 4`: 128k decode 69.4 to 83-87 tok/s, 2k 82.7 to 88-91. 128k verify layer on the 5070 Ti 576 to 299 us.
-
-[X] - commit `5abae8e` | `Dspofu` - `Claude` | `serve --parallel N` with KV in RAM put every slot's cache of whole layers there, slot 0 included; now one slot's cache at a time, slot 0 last
-  - 27B q4_0, `--parallel 4 -c 248144 --draft 4`, 128k prompt: decode 37.8 to 79.7 tok/s, prefill 2096 to 2279. Each slot still gets the whole -c (llama-server divides it).
-
-[X] - commit `5abae8e` | `Dspofu` - `Claude` | MTP verify attention on fp16 tensor cores; at long context MTP gained nothing (scalar FP32 verify)
-  - 27B q4_0 KV, `--draft 4`, 128k prompt: decode 32.2 to 72.8 tok/s (2k: 74.9 to 86.4). AIRUN_NO_MMA_VERIFY=1 goes back.
-
-[X] - commit `5abae8e` | `Dspofu` - `Claude` | Prefill over a q4_0/q8_0 cache at head_dim 256 ran at half the f16 rate at 128k; rows now staged raw by cp.async
-  - 27B q4_0, 128k prompt: 1189 to 1790 t/s in bench; with the user's serve command 1440 to 2096.
-
-[X] - commit `772e19c` | `Dspofu` - `Claude` | Dense IQ prefill on int8 tensor cores (MMQ) from 64 tokens: IQ2_S, IQ3_XXS (cp.async) and IQ3_S, codebook in shared memory, fused gate/up
-  - 27B IQ2_M on the 3060, pp512: 139 to 492 t/s (llama-bench 509), pp128 91 to 443. Perplexity unchanged (11.70 both paths). AIRUN_NO_IQ_MMQ=1 goes back.
-
-[X] - commit `772e19c` | `Dspofu` - `Claude` | MoE files the kernels misread were loaded and wrote "!!!!"; now refused with a message
-  - Per-expert NVFP4 `.scale` sidecars (F32[n_experts]) and gate/up experts of different types. Qwen3.6-35B-A3B-NVFP4-MTP-HQ has both. Support is open (see Warn).
-
-[X] - commit `09ab5c4` | `Dspofu` - `Claude` | Web UI and API take documents: text files in any encoding and PDFs; scanned pages go to the vision model as images
-  - Attach button always visible; /extract for the page; file / input_file / document parts in the APIs; request limit 64 MiB. Scans in JPEG, CCITT, Flate; not JBIG2 / JPEG 2000.
-
-[X] - commit `09ab5c4` | `Dspofu` - `Claude` | --mmproj on a full 12 GB card failed ("0 B free") or, forced, paged the model to RAM
-  - WDDM over-reports free VRAM; with vision the plan uses NVML's free memory plus a 320 MiB margin. 27B IQ2_M + vision: loads, ~13 tok/s instead of failing.
-
-[X] - commit `d951d88` | `Dspofu` - `Claude` | FFN split allowed up to 3/4 of the feed-forward in RAM (was 1/2)
-  - 27B Q4_K_M on the 3060: 6.1 to 6.5 tok/s, 11.7 to 13.0 with --draft 3. Q8_0 (needs more) unchanged at 2.8 / 5.4: bound by RAM bandwidth.
-
-[X] - commit `d951d88` | `Dspofu` - `Claude` | Decode attention on fp16 tensor cores (sm_80+), quantized KV staged raw
-  - 35B-A3B Q4_K_M on the 3060, 256k ctx, q4_0 KV, 160k filled: 16.2 to 49.6 tok/s. New selftest: random-cache split decode against the CPU.
-
-[X] - commit `d951d88` | `Dspofu` - `Claude` | Dense IQ types on integer kernels up to 63 tokens (matvec_iq_kernel), draft vocabulary 64k by default
-  - 27B IQ2_M on the 3060, 400 tokens: decode 4.5 to 24.8 tok/s; --draft 3 3.5 to ~46 tok/s (code) / ~42 (Portuguese); 32-token prefill 12 to ~71 tok/s.
-
-[X] - commit `12e1276` | `Dspofu` - `Claude` | Docs cleanup: AGENTS.md rewritten as current state, rules against doc junk, Tasks.md
-  - Also documents NVFP4 on GPUs without FP4 tensor cores in the README.
+[X] - commit `47e0391` | `Dspofu` - `Claude` | Qwen4-35B-A3B GGUFs load: fused `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` tensors read as their parts; the template's `{% generation %}` tag parses
+  - `--draft` on qwen4exp is ignored with a note (its MTP head is not implemented).
 
 ## Warn
 
@@ -185,22 +129,17 @@ Newest first. Move an entry between sections instead of duplicating it.
 - commit `76bf586` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S with experts streamed from disk decodes at ~3-12 tok/s, bound by the drive: ~35 experts (~70 MB) missing from VRAM per token, read at 400-800 MB/s
   - Predicting the next layers' experts and reading them ahead was slower (AGENTS.md §12). More RAM, a faster NVMe or a smaller quant is what helps.
 
-- commit `-` | `Dspofu` - `Claude` | 27B chat replies on two 5060 Ti decode at 59-65 tok/s (`--draft 4`/`6`, 400-600 tokens), at the edge of 65; the layer split keeps each GPU idle while the other runs
+- commit `-` | `Dspofu` - `Claude` | 27B chat replies on two 5060 Ti decode at 59-65 tok/s (`--draft 4`/`6`); the layer split keeps each GPU idle while the other runs
   - Step 49 ms where the weights allow ~33: verify matvecs at 80-86% of DRAM bandwidth, the 4 drafts ~4.5 ms serial on the head GPU. Code replies reach 71-80.
 
-- commit `-` | `Dspofu` - `Claude` | The 5070 Ti (PCI bus 06) fell off the bus while serving ("GPU is lost", nvidia-smi); earlier freezes logged TDRs mostly on bus 03 (5060 Ti, display card)
-  - 27B serve `--parallel 4 -c 248144`, twice on 2026-11-25 (after ~40 h, then 1.5 h after a reboot): each time slot 0 in sampled decode (temp 0.7, no MTP) at 86.7k/87.4k context, 265 and 1367 tokens in. No driver event logged. Power/slot or a hung kernel at long context: not separated yet.
-  - Again 2026-11-30 with the card at 250 W and BIOS defaults, at 9.6k-23k context, ~50 s into 100% load (210-235 W, 75 C), PCIe replays 0 up to the loss: not long-context specific.
-  - After that loss, disabling and re-enabling the device left it absent from PCI enumeration (Code 45) until a reboot: the card dropped its link, which points to the card or its power, not to software.
-
 - commit `-` | `Dspofu` - `Claude` | A slot with 2 of 16 KV caches in RAM decoded at 20 tok/s at 128k, slower than one with 8 (37.8); not explained
-  - 27B q4_0 `--draft 4`, 5070 Ti: ~280 ms a verify pass, where copying 2 x 151 MB should cost ~15 ms. The current plan avoids it for slot 0.
+  - 27B q4_0 `--draft 4`: ~280 ms a verify pass, where copying 2 x 151 MB should cost ~15 ms. The current plan avoids it for slot 0.
   - Two 5060 Ti (second on PCIe x1), `serve -c 248144 --draft 6`, 16k chats: `--parallel 4` (26 of 64 slot caches in RAM) 10-14 tok/s off slot 0, `--parallel 2` (all in VRAM) 54-67. Measured before `a278cc5` (slots swap conversations); not rerun since.
 
 - commit `-` | `Dspofu` - `Claude` | At long context `fill_fastest_first` leaves the prefill pipeline unbalanced
-  - 27B q4_0, `-c 131328`: 55 of 64 layers on the 5070 Ti, 128k prefill 1790 t/s; `--tensor-split 40,24` gives 2434 (its decode cost not measured).
+  - 27B q4_0, `-c 131328`: 55 of 64 layers on the faster card, 128k prefill 1790 t/s; `--tensor-split 40,24` gives 2434 (its decode cost not measured).
 
-- commit `772e19c` | `Dspofu` - `Claude` | MoE kernels cannot apply per-expert NVFP4 scales nor read gate/up of different types (such files are refused)
+- commit `772e19c` | `Dspofu` - `Claude` | MoE kernels cannot apply per-expert NVFP4 scales nor read gate/up of different types; such files are refused at load (`--expert-cache` included)
   - Qwen3.6-35B-A3B-NVFP4-MTP-HQ needs both: layers 32-39 have gate NVFP4 and up Q4_K.
 
 - commit `-` | `Dspofu` - `Claude` | 35B-A3B Q4_K_M decode measured 63.6 tok/s (natural text, q8_0 KV) where 73-75 was recorded; not bisected
@@ -208,7 +147,5 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 - commit `631bba0` | `Dspofu` - `-` | Stream-K MMQ under 32 tokens brought a 5070 Ti down (TDR); cause not found
   - Stream-K now starts at 32 tokens. If a card is lost again, try `AIRUN_NO_MMQ_STREAMK=1` first.
-- commit `-` | `Dspofu` - `-` | `--expert-cache` with Qwen3.6-35B-A3B-NVFP4-MTP-HQ fails on the first request
-  - "gate and up experts must share a type and layout".
-- commit `-` | `Dspofu` - `-` | MoE with experts in RAM and batches of 2–15 tokens is not deterministic across runs
-  - Sum order depends on residency; `AIRUN_MOE_OVERLAP=0` makes it deterministic.
+
+- commit `-` | `Dspofu` - `Claude` | A 5070 Ti dropped off the PCI bus under sustained load (three times, 9.6k-87k context, no driver event); it stayed absent until a reboot, which points to the card or its power, not to software

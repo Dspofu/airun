@@ -1144,6 +1144,49 @@ __global__ __launch_bounds__(128) void moe_mma_down_kernel(
     }
 }
 
+// A batch of exchanges in one launch: job j swaps start[j + 1] - start[j]
+// 16-byte units between a[j] and b[j] (an expert's VRAM slot and its host
+// copy, in mapped memory). Each thread loads both sides of its units before
+// storing either, so no stage area is needed and the PCIe reads (host to
+// GPU) and writes (GPU to host) are in flight together: the link carries
+// both directions at once. The three copy phases of a swap (slot to stage,
+// host to slot, stage to host) ran one direction at a time.
+__global__ void moe_swap_jobs_kernel(const unsigned long long* __restrict__ a,
+                                     const unsigned long long* __restrict__ b,
+                                     const unsigned long long* __restrict__ start, const int n_jobs) {
+    const unsigned long long total = start[n_jobs];
+    const unsigned long long per = (total + gridDim.x - 1) / gridDim.x;
+    unsigned long long lo = (unsigned long long)blockIdx.x * per;
+    const unsigned long long hi = min(total, lo + per);
+    int j = 0;
+    while (j + 1 < n_jobs && start[j + 1] <= lo) ++j;
+    const size_t step = blockDim.x;
+    while (lo < hi && j < n_jobs) {
+        const unsigned long long end = min(hi, start[j + 1]);
+        if (end > lo) {
+            const size_t off = (size_t)(lo - start[j]);
+            const size_t len = (size_t)(end - lo);
+            uint4* pa = (uint4*)a[j] + off;
+            uint4* pb = (uint4*)b[j] + off;
+            size_t i = threadIdx.x;
+            for (; i + 3 * step < len; i += 4 * step) {
+                uint4 va[4], vb[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) { va[u] = pa[i + u * step]; vb[u] = pb[i + u * step]; }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) { pa[i + u * step] = vb[u]; pb[i + u * step] = va[u]; }
+            }
+            for (; i < len; i += step) {
+                const uint4 va = pa[i], vb = pb[i];
+                pa[i] = vb;
+                pb[i] = va;
+            }
+            lo = end;
+        }
+        ++j;
+    }
+}
+
 // counts[e] += how often the batch routed to expert e.
 // A batch of copies in one launch: job j moves start[j + 1] - start[j]
 // 16-byte units from src[j] to dst[j] (16-byte aligned device addresses, any
@@ -1833,6 +1876,14 @@ airun_status airun_moe_copy_jobs(const void* src, const void* dst, const void* s
     if (n_jobs <= 0) return AIRUN_OK;
     moe_copy_jobs_kernel<<<blocks > 0 ? blocks : 1, 256, 0, stream>>>(
         (const unsigned long long*)src, (const unsigned long long*)dst, (const unsigned long long*)start, n_jobs);
+    AIRUN_CHECK_LAUNCH();
+}
+
+airun_status airun_moe_swap_jobs(const void* a, const void* b, const void* start, int32_t n_jobs, int32_t blocks,
+                                 cudaStream_t stream) {
+    if (n_jobs <= 0) return AIRUN_OK;
+    moe_swap_jobs_kernel<<<blocks > 0 ? blocks : 1, 256, 0, stream>>>(
+        (const unsigned long long*)a, (const unsigned long long*)b, (const unsigned long long*)start, n_jobs);
     AIRUN_CHECK_LAUNCH();
 }
 

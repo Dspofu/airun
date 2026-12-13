@@ -112,3 +112,87 @@ fn disk_read_methods() {
         }
     }
 }
+
+/// Batches of 16 random 90-byte reads (a decode step's PLE rows) from
+/// AIRUN_DISK_BENCH_FILE, one positional read per thread as PleTable's reader
+/// issues them, by how the file is opened. Each case reads offsets of its
+/// own, mostly pages the file cache has not seen; the file should be larger
+/// than the free RAM (Qwen4 Flash-Next's second shard, its PLE table):
+///
+///     $env:AIRUN_DISK_BENCH_FILE="E:\...-00002-of-00002.gguf"
+///     cargo test --release -p airun-core --test disk_bench small -- --ignored --nocapture
+#[test]
+#[ignore]
+fn small_random_reads() {
+    let Ok(path) = std::env::var("AIRUN_DISK_BENCH_FILE") else {
+        eprintln!("set AIRUN_DISK_BENCH_FILE to a large file on the disk to measure");
+        return;
+    };
+    let len = std::fs::metadata(&path).unwrap().len();
+    let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // (name, CreateFile flags): buffered; FILE_FLAG_RANDOM_ACCESS (no
+    // read-ahead); FILE_FLAG_NO_BUFFERING (a sector-aligned 4 KiB read
+    // around the row, past the file cache).
+    #[allow(unused_mut)]
+    let mut cases: Vec<(&str, u32)> = vec![("buffered", 0)];
+    #[cfg(windows)]
+    cases.push(("FILE_FLAG_RANDOM_ACCESS", 0x1000_0000));
+    #[cfg(windows)]
+    cases.push(("FILE_FLAG_NO_BUFFERING", 0x2000_0000));
+    for round in 0..2 {
+        for &(name, flags) in &cases {
+            let files: Vec<std::fs::File> = (0..16).map(|_| {
+                let mut o = std::fs::OpenOptions::new();
+                o.read(true);
+                #[cfg(windows)]
+                std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, flags);
+                let _ = flags;
+                o.open(&path).unwrap()
+            }).collect();
+            let steps = 200;
+            let offs: Vec<u64> = (0..steps * 16).map(|_| next() % (len - 4096)).collect();
+            let start = std::sync::Barrier::new(17);
+            let end = std::sync::Barrier::new(17);
+            let mut times = Vec::with_capacity(steps);
+            // Threads that live for the case, as PleTable's reader threads do.
+            std::thread::scope(|s| {
+                for (i, f) in files.iter().enumerate() {
+                    let (offs, start, end) = (&offs, &start, &end);
+                    s.spawn(move || {
+                        // 4 KiB-aligned for the unbuffered case.
+                        #[repr(align(4096))]
+                        struct Page([u8; 4096]);
+                        let mut page = Page([0u8; 4096]);
+                        let unbuffered = flags == 0x2000_0000;
+                        for step in 0..steps {
+                            let off = offs[step * 16 + i];
+                            let (at, buf) = if unbuffered { (off & !4095, &mut page.0[..]) } else { (off, &mut page.0[..90]) };
+                            start.wait();
+                            #[cfg(windows)]
+                            std::os::windows::fs::FileExt::seek_read(f, buf, at).unwrap();
+                            #[cfg(unix)]
+                            std::os::unix::fs::FileExt::read_at(f, buf, at).unwrap();
+                            std::hint::black_box(&page.0);
+                            end.wait();
+                        }
+                    });
+                }
+                for _ in 0..steps {
+                    start.wait();
+                    let t = std::time::Instant::now();
+                    end.wait();
+                    times.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+            });
+            times.sort_by(f64::total_cmp);
+            eprintln!("round {round} {name:<24} 16 reads: p50 {:.2} ms, p90 {:.2} ms, mean {:.2} ms", times[steps / 2],
+                times[steps * 9 / 10], times.iter().sum::<f64>() / steps as f64);
+        }
+    }
+}
