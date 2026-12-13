@@ -19,6 +19,8 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | On Windows the pin cap was 2/5 of the installed RAM, so Qwen4 Flash-Next on 64 GB read 2.3 of its 27.8 GiB of RAM experts from the file (~16 tok/s); it is now 4/5 of the free RAM, past which Windows refused (46 of 54.6 GiB free, `pcie_bench pin_limit`)
+
 [X] - commit `pending` | `Dspofu` - `Claude` | An expert rebalance held the decode ~15-25 ms every 8 tokens: the swaps are one in-place exchange kernel (both PCIe directions, 4 blocks: ~11 GB/s each way where 16 gave 7.9), an eighth of them run after each step, while the first GPU waits for the second
   - Qwen4 Flash-Next on two RTX 5060 Ti, the user's `serve -c 248144 --kv-type q4_0 --mmproj` command, all fixes of this commit, alternated twice with HEAD (Edge and Roblox open): 34.0 -> 40.5 tok/s.
 

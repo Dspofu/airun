@@ -496,10 +496,10 @@ pub fn load(
                     }
                 }
             }
-            // Past what the system lets one process pin (2/5 of the RAM on
-            // Windows) the experts are read from the file too.
+            // Past what the system lets one process pin (4/5 of the free RAM
+            // on Windows) the experts are read from the file too.
             let pinnable = crate::disk::pinnable_ram();
-            if let Some(budget) = ram_budget.filter(|&b| mapped_expert_bytes > b.min(pinnable)) {
+            if let Some(budget) = ram_budget.map(|b| b.min(pinnable)).filter(|&b| mapped_expert_bytes > b) {
                 if disk_offload {
                     crate::model::stream_experts();
                     // A pinned RAM tier between the VRAM slots and the file
@@ -516,26 +516,26 @@ pub fn load(
                     // sets the tier's size whatever this says.
                     const EXPERT_RAM_SPARE: u64 = 3 << 29;
                     const EXPERT_RAM_COVER: f64 = 0.85;
-                    let fits = budget.saturating_sub(EXPERT_RAM_SPARE).min(pinnable);
+                    let fits = budget.saturating_sub(EXPERT_RAM_SPARE);
                     let worth = fits as f64 >= EXPERT_RAM_COVER * mapped_expert_bytes as f64;
                     crate::model::set_expert_ram(if worth { fits } else { 0 });
                     let tier = crate::model::expert_ram();
                     if tier > 0 {
-                        eprintln!("note: the experts that do not fit in VRAM need {} of RAM, {} is free past the \
-                                   reserve: up to {} of the most routed stay pinned in RAM and the rest are read \
+                        eprintln!("note: the experts that do not fit in VRAM need {} of RAM, {} can be pinned past \
+                                   the reserve: up to {} of the most routed stay pinned in RAM and the rest are read \
                                    from the model file as they are routed ({disk_why})",
                             airun_cuda::human_bytes(mapped_expert_bytes), airun_cuda::human_bytes(budget),
                             airun_cuda::human_bytes(tier));
                     } else {
-                        eprintln!("note: the experts that do not fit in VRAM need {} of RAM, {} is free past the \
-                                   reserve: they are read from the model file as they are routed ({disk_why}). \
+                        eprintln!("note: the experts that do not fit in VRAM need {} of RAM, {} can be pinned past \
+                                   the reserve: they are read from the model file as they are routed ({disk_why}). \
                                    More free RAM, or a smaller quantization, is what makes this model faster here",
                             airun_cuda::human_bytes(mapped_expert_bytes), airun_cuda::human_bytes(budget));
                     }
                     mapped_expert_bytes = tier;
                 } else {
-                    eprintln!("note: the experts that do not fit in VRAM need {} of pinned RAM, and only {} is \
-                               free past the reserve; if loading fails or the system starts paging, drop \
+                    eprintln!("note: the experts that do not fit in VRAM need {} of pinned RAM, and only {} can \
+                               be pinned past the reserve; if loading fails or the system starts paging, drop \
                                --no-disk-offload to read them from the SSD",
                         airun_cuda::human_bytes(mapped_expert_bytes), airun_cuda::human_bytes(budget));
                 }

@@ -173,11 +173,15 @@ fn process_memory_impl() -> Option<(u64, Option<u64>)> {
     Some((kb * 1024, None))
 }
 
-/// The most RAM one process may pin. Windows refused to pin past ~43% of
-/// the RAM (32 GB machine), so there it is 2/5 of it; Linux pins up to what
-/// is free, which the loader checks against `--ram-reserve` anyway.
+/// The most RAM one process may pin. Windows refused past ~85% of the RAM
+/// free at the start: 13.75 of 16 GiB free on a 32 GB machine, 46 of 54.6 on
+/// a 64 GB one (`pcie_bench pin_limit`), so there it is 4/5 of what is free.
+/// 2/5 of the installed RAM, as before, sent 2.3 of Qwen4 Flash-Next's 27.8
+/// GiB of RAM experts to the file on the 64 GB machine (~43 -> ~16 tok/s).
+/// Linux pins up to what is free, which the loader checks against
+/// `--ram-reserve` anyway.
 pub fn pinnable_ram() -> u64 {
-    if cfg!(windows) { total_ram().map_or(u64::MAX, |t| t / 5 * 2) } else { u64::MAX }
+    if cfg!(windows) { available_ram().map_or(u64::MAX, |a| a / 5 * 4) } else { u64::MAX }
 }
 
 /// RAM kept free for the system and other programs when deciding what the

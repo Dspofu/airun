@@ -120,3 +120,25 @@ fn swap_bandwidth() {
     println!("DMA both ways at once (two streams):        {:8.1} us  {:5.1} GB/s each way", s * 1e6,
         bytes as f64 / s / 1e9);
 }
+
+/// How much page-locked RAM one process gets before the driver refuses: 1 GiB
+/// buffers (as the expert tables pin one per tensor) until one fails, stopping
+/// at AIRUN_PIN_PROBE_MAX GiB (default 48). Compare the total with the RAM:
+/// the loader's cap on Windows (`disk::pinnable_ram`) rests on it.
+/// `cargo test -p airun-cuda --test pcie_bench pin_limit -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn pin_limit() {
+    let max: usize = std::env::var("AIRUN_PIN_PROBE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+    let mut held = Vec::new();
+    while held.len() < max {
+        match PinnedBuffer::<u8>::new(1 << 30) {
+            Ok(b) => held.push(b),
+            Err(e) => {
+                println!("refused after {} GiB: {e}", held.len());
+                return;
+            }
+        }
+    }
+    println!("pinned {} GiB without a refusal", held.len());
+}

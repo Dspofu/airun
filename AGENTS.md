@@ -620,8 +620,10 @@ Every one of these has already produced a wrong conclusion here.
   `PrefetchVirtualMemory`/`madvise` reads the next layers, already at the
   SSD's ceiling. If the MoE experts do not fit the budget either, all of them
   are streamed from the file (no half-mapped state); on Windows the budget is
-  capped at 2/5 of the installed RAM, where it stopped pinning
-  (`disk::pinnable_ram`; Linux pins up to the free RAM). Streaming is much
+  capped at 4/5 of the free RAM, past which it stopped pinning
+  (`disk::pinnable_ram`, `pcie_bench pin_limit`; Linux pins up to the free
+  RAM). A cap of 2/5 of the installed RAM streamed 2.3 of Qwen4 Flash-Next's
+  27.8 GiB of RAM experts on a 64 GB machine (~43 -> ~16 tok/s). Streaming is much
   slower than mapped experts, and more so with MTP: Qwen4-35B-A3B Q4_K_M on
   one 12 GB GPU and 30 GB RAM, `--draft 6`, 18.7 tok/s streamed (the cap
   applied on Linux too) against 35.0 mapped. With an explicit
