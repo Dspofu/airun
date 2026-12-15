@@ -348,7 +348,7 @@ there are no server flags for them.
 | `--host <ip>` | `127.0.0.1` | Bind address. Use `0.0.0.0` to expose on the network. |
 | `--port <N>` | `8080` | Port. |
 | `--parallel <N>` (or `--np`) | `1` | How many requests are served at once. See [Several requests at once](#several-requests-at-once). |
-| `--api-key <key>` | — | Requires `Authorization: Bearer <key>`. Also read from the `AIRUN_API_KEY` variable. **Without this flag there is no authentication at all** — do not use `--host 0.0.0.0` without it. |
+| `--api-key <key>` | — | Requires `Authorization: Bearer <key>`. Also read from the `AIRUN_API_KEY` variable. **Without this flag there is no authentication at all** — do not use `--host 0.0.0.0` without it. The web UI asks for the key in a dialog and keeps it in the browser (change or clear it in its Settings); `/`, `/health` and `/props` stay open. |
 | `--served-model-name <name>` (or `--alias`) | the name in the file | Name shown in `/v1/models`. Without the option, it comes from the GGUF metadata; if absent, from the file name. |
 | `--default-max-tokens <N>` | `512` | Limit for OpenAI requests that do not set one. The native `/completion` generates to the end, like llama-server. |
 | `--reasoning-format <deepseek\|none>` | `deepseek` | Where chat responses' thinking (`<think>`) goes: in `reasoning_content` (llama-server's default) or in `content`. The request's `reasoning_format` takes priority. |

@@ -138,7 +138,8 @@ Get-Content prompt.txt | airun run model.gguf --stats                # prompt fr
 airun serve model.gguf --port 8080 --api-key my-key
 ```
 
-Open `http://localhost:8080/` for the built-in chat, or use any OpenAI,
+Open `http://localhost:8080/` for the built-in chat (with `--api-key` it asks
+for the key once and keeps it in the browser), or use any OpenAI,
 Anthropic or llama.cpp client:
 
 ```bash

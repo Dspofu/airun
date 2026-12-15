@@ -19,6 +19,8 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | With `serve --api-key` the web UI had no prompt for the key and its requests failed with 401: it now asks in a dialog when `/props` reports `auth_required` or a call returns 401, keeps the key in the browser and sends it as a Bearer token on every call
+
 [X] - commit `318a380` | `Dspofu` - `Claude` | On Windows the pin cap was 2/5 of the installed RAM, so Qwen4 Flash-Next on 64 GB read 2.3 of its 27.8 GiB of RAM experts from the file (~16 tok/s); it is now 4/5 of the free RAM, past which Windows refused (46 of 54.6 GiB free, `pcie_bench pin_limit`)
 
 [X] - commit `56bd5bf` | `Dspofu` - `Claude` | An expert rebalance held the decode ~15-25 ms every 8 tokens: the swaps are one in-place exchange kernel (both PCIe directions, 4 blocks: ~11 GB/s each way where 16 gave 7.9), an eighth of them run after each step, while the first GPU waits for the second

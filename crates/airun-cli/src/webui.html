@@ -145,6 +145,11 @@ kbd { font: 12px ui-monospace, monospace; padding: 1px 6px; border: 1px solid va
 .tech-body dt { color: var(--faint); }
 .tech-body dd { margin: 0; text-align: right; font-weight: 650; color: var(--text);
                font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.key-body { padding: 12px 16px 16px; font-size: 13px; color: var(--muted); }
+.key-body p { margin: 0 0 10px; }
+.key-body .key-err { color: var(--err); }
+.key-body .field { margin-bottom: 10px; }
+.key-body .row { display: flex; justify-content: flex-end; gap: 8px; }
 .cursor::after { content: "▍"; color: var(--accent); animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 
@@ -355,7 +360,8 @@ details.think.live > summary { color: var(--think); }
       <div class="field"><label for="sys">system message</label>
         <textarea id="sys" placeholder="(none)"></textarea></div>
       <div class="field"><label for="apiKey">API key</label>
-        <input type="password" id="apiKey" placeholder="(not required)" autocomplete="off"></div>
+        <input type="password" id="apiKey" placeholder="(not required)" autocomplete="off">
+        <div class="note" id="apiKeyNote">Saved in this browser. Clear the field to forget it.</div></div>
       <h4>Data</h4>
       <div class="panel-actions">
         <button class="btn" id="exportChats">Export chats</button>
@@ -410,6 +416,7 @@ const ICONS = {
   external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
   spark: '<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',
   activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
 };
 const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ""}</svg>`;
 function paintIcons(root = document) {
@@ -930,6 +937,11 @@ async function generate(c, resume) {
         body: JSON.stringify(requestBody(c)), signal: controller.signal,
       });
     }
+    if (res.status === 401) {
+      const msg = keyError();
+      askKey(msg);
+      throw new Error(msg);
+    }
     if (!res.ok) {
       let detail = "HTTP " + res.status;
       try { const j = await res.json(); if (j?.error?.message) detail = j.error.message; } catch (_) {}
@@ -1030,6 +1042,7 @@ function renderChips() {
 async function readDoc(f) {
   const h = headers({ "Content-Type": "application/octet-stream" });
   const r = await fetch(`./extract?name=${encodeURIComponent(f.name)}`, { method: "POST", headers: h, body: f });
+  if (r.status === 401) { const msg = keyError(); askKey(msg); throw new Error(`${f.name}: ${msg.replace("send", "attach it")}`); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error?.message || `could not read ${f.name} (HTTP ${r.status})`);
   // Scanned PDF pages come back as images, for a model with vision to read.
@@ -1101,6 +1114,73 @@ function openTech(timings) {
   document.addEventListener("keydown", onKey);
   document.body.appendChild(m);
 }
+
+// --- API key ----------------------------------------------------------------------
+// A server started with --api-key reports `auth_required` in /props (which
+// needs no key). The key lives in the settings (localStorage) and headers()
+// sends it on every call; a 401 anywhere reopens this dialog.
+let keyPrompt = null;   // the open dialog's promise, so a burst of 401s opens one
+function askKey(error) {
+  if (keyPrompt) {
+    const e = document.querySelector(".key-modal .key-err");
+    if (error && e) { e.textContent = error; e.hidden = false; }
+    return keyPrompt;
+  }
+  const m = document.createElement("div");
+  m.className = "tech-modal key-modal";
+  m.innerHTML = `<div class="tech-panel" role="dialog" aria-modal="true" aria-labelledby="keyTitle">` +
+    `<header id="keyTitle">${icon("lock")}API key required` +
+    `<button class="ibtn close" title="Close (Esc)">${icon("x")}</button></header>` +
+    `<form class="key-body"><p>This server was started with <code>--api-key</code>. Enter that key to chat; ` +
+    `it is saved in this browser and can be changed or cleared later in Settings.</p>` +
+    `<p class="key-err" role="alert"></p>` +
+    `<div class="field"><input type="password" name="key" placeholder="API key" autocomplete="off"></div>` +
+    `<div class="row"><button type="button" class="btn close">Cancel</button>` +
+    `<button type="submit" class="btn primary">Save</button></div></form></div>`;
+  const field = m.querySelector("input");
+  const err = m.querySelector(".key-err");
+  field.value = $("apiKey").value;
+  err.textContent = error || "";
+  err.hidden = !error;
+  keyPrompt = new Promise((resolve) => {
+    const close = (saved) => {
+      m.remove();
+      document.removeEventListener("keydown", onKey, true);
+      keyPrompt = null;
+      resolve(saved);
+    };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(false); } };
+    m.addEventListener("click", (e) => { if (e.target === m || e.target.closest(".close")) close(false); });
+    m.querySelector("form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const key = field.value.trim();
+      if (!key) { err.hidden = false; err.textContent = "Enter the key the server was started with (--api-key)."; return; }
+      $("apiKey").value = key;
+      saveSettings();
+      // Check it now, so a typo shows here and not on the next message.
+      if (await keyRejected()) {
+        err.hidden = false;
+        err.textContent = "The server rejected this key. Check it against the --api-key the server was started with.";
+        field.select();
+        return;
+      }
+      close(true);
+      pollHardware();
+    });
+    document.addEventListener("keydown", onKey, true);
+  });
+  document.body.appendChild(m);
+  field.focus();
+  field.select();
+  return keyPrompt;
+}
+// True when the server answers 401 to the current key (a network error is not a rejection).
+async function keyRejected() {
+  try { return (await fetch("./v1/models", { headers: headers() })).status === 401; } catch (_) { return false; }
+}
+const WRONG_KEY = "The server rejected the API key. Enter the right one in the dialog, then send again.";
+const NO_KEY = "This server needs an API key. Enter it in the dialog, then send again.";
+const keyError = () => $("apiKey").value.trim() ? WRONG_KEY : NO_KEY;
 
 wrap.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
@@ -1402,6 +1482,8 @@ async function pollHardware() {
   try {
     const r = await fetch("./hardware", { headers: headers() });
     if (r.status === 404) { $("hwMini").hidden = true; $("hwBtn").hidden = true; hw.busy = false; return; }
+    // No valid key yet: the key dialog restarts the polling once one is saved.
+    if (r.status === 401) { hw.busy = false; return; }
     if (r.ok) {
       hw.last = await r.json();
       for (const g of hw.last.gpus) {
@@ -1445,6 +1527,9 @@ async function connect() {
     // A page reload draws the open chat before this arrives; repaint once so
     // its tech panels can show the context from the server's props.
     if (!propsRepainted) { propsRepainted = true; renderChat(); }
+    $("apiKey").placeholder = props.auth_required ? "required by this server" : "(not required)";
+    if (props.auth_required && (!$("apiKey").value.trim() || await keyRejected())) await askKey(
+      $("apiKey").value.trim() ? "The saved key was rejected. Enter the key the server was started with (--api-key)." : "");
   } catch (_) {
     $("status").className = "status err";
     $("modelName").textContent = "server offline";
@@ -1461,6 +1546,7 @@ async function resumePending() {
     try {
       const r = await fetch("./v1/streams/lookup", { method: "POST", headers: headers(),
         body: JSON.stringify({ conversation_ids: [c.id] }) });
+      if (r.status === 401) continue;   // no key yet: keep it pending for the next load
       alive = r.ok && (await r.json()).some((s) => s.conversation_id === c.id);
     } catch (_) {}
     const last = c.turns[c.turns.length - 1];
