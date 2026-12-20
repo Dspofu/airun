@@ -36,6 +36,8 @@ pub struct GpuTensor {
     /// stored as tiny per-block values that only become real weights once
     /// multiplied by it; without it the dequant is thousands of times too
     /// large and the hidden states overflow to NaN. 1.0 for every other type.
+    /// An up expert stack with per-expert scales also carries a power of 2
+    /// taken from them (`fold_expert_scale`).
     pub global_scale: f32,
     /// An expert stack's scale per expert (vllm/ModelOpt exports write a
     /// `<base>.scale` of n_experts values instead of one); None otherwise.
@@ -1975,6 +1977,28 @@ fn expert_scales_of(gguf: &GgufFile, name: &str, n_experts: usize) -> Result<Opt
     Ok(Some(v))
 }
 
+/// Moves the power of 2 nearest the geometric mean of an up stack's
+/// per-expert scales into its global scale. run_moe puts up's per-expert
+/// scales on the routing weights, after the expert's SwiGLU output `h` has
+/// been quantized for the down projection with an f16 scale per 32 values
+/// (block_q8a): without them `h` is ~1e4 times its real size (the scales are
+/// ~1e-4), and the first token of a text starting "#" on Qwen4-35B-A3B NVFP4
+/// (a layer-22 activation of 2e7, ~2e3 once scaled) overflowed that f16 to
+/// inf and every later logit to NaN. The kernels apply the global scale
+/// before the SwiGLU, so `h` keeps about its real size; a power of 2 moves
+/// exactly, and the results are otherwise bit for bit the same.
+fn fold_expert_scale(per_expert: &mut [f32], global: &mut f32) {
+    let logs: Vec<f64> = per_expert.iter().filter(|s| **s > 0.0).map(|&s| f64::from(s).log2()).collect();
+    if logs.is_empty() {
+        return;
+    }
+    let c = 2f32.powi((logs.iter().sum::<f64>() / logs.len() as f64).round() as i32);
+    for s in per_expert.iter_mut() {
+        *s /= c;
+    }
+    *global *= c;
+}
+
 /// An FP8 E4M3 matrix (vllm/ModelOpt exports, with a per-tensor
 /// `<base>.scale`): no kernel reads FP8, so it is decoded, multiplied by its
 /// scale and re-encoded as Q8_0 on the CPU threads, then uploaded. Q8_0 keeps
@@ -2122,7 +2146,13 @@ fn load_cached(
 
     // Expert stacks too: run_moe applies gate's and up's in the expert
     // kernels and folds down's into the routing weights.
-    let global_scale = global_scale_of(gguf, name);
+    let mut global_scale = global_scale_of(gguf, name);
+    let mut per_expert = per_expert;
+    if name.ends_with("ffn_up_exps.weight") {
+        if let Some(s) = per_expert.as_mut() {
+            fold_expert_scale(s, &mut global_scale);
+        }
+    }
     let expert_scale = match per_expert {
         Some(host) => Some(ExpertScale {
             dev: DeviceBuffer::from_slice(device, &host, stream)?,
@@ -2646,4 +2676,28 @@ fn validate_shapes(cfg: &Config, layers: &[LayerWeights], embd: &GpuTensor) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold_expert_scale;
+
+    #[test]
+    fn fold_expert_scale_moves_a_power_of_two_exactly() {
+        let orig = [6.0e-5f32, 1.2e-4, 6.4e-4, 3.3e-4];
+        let mut s = orig;
+        let mut g = 1.0f32;
+        fold_expert_scale(&mut s, &mut g);
+        // The geometric mean is 2^-12.3.
+        assert_eq!(g, 2f32.powi(-12));
+        for (a, b) in s.iter().zip(orig) {
+            assert_eq!(a * g, b, "the product must not move");
+            assert!((0.125..8.0).contains(a), "{a} should be near 1");
+        }
+        // Nothing to fold: unchanged.
+        let mut z = [0.0f32; 3];
+        let mut g = 0.5;
+        fold_expert_scale(&mut z, &mut g);
+        assert_eq!(g, 0.5);
+    }
 }

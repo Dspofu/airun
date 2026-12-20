@@ -98,6 +98,28 @@ unsafe extern "C" {
         stream: ffi::Stream,
     ) -> Status;
 
+    fn airun_matvec_q6k_group_takes(
+        w: *const *const c_void,
+        n_rows: *const i32,
+        count: i32,
+        xq: *const c_void,
+        k: i32,
+        n_tokens: i32,
+        row_bytes: u64,
+    ) -> i32;
+
+    fn airun_matvec_q6k_group(
+        w: *const *const c_void,
+        y: *const *mut c_void,
+        n_rows: *const i32,
+        count: i32,
+        xq: *const c_void,
+        k: i32,
+        n_tokens: i32,
+        row_bytes: u64,
+        stream: ffi::Stream,
+    ) -> Status;
+
     fn airun_matvec_q8(
         type_id: i32,
         w: *const c_void,
@@ -795,6 +817,66 @@ pub fn matvec_q8(
     #[cfg(not(airun_cuda))]
     {
         let _ = (w, xq, y, n_rows, n_tokens, row_bytes, stream);
+        Err(CudaError::NotBuiltWithCuda)
+    }
+}
+
+/// Most matrices [`matvec_q6k_group`] takes in one launch.
+pub const Q6K_GROUP_MAX: usize = 4;
+
+/// Whether [`matvec_q6k_group`] takes these Q6_K matrices (`w`, `n_rows` rows
+/// each) of width `k` and `row_bytes` against `n_tokens` quantized tokens at
+/// `xq`: 2..[`Q6K_GROUP_MAX`] of them, up to 8 tokens, each readable by the
+/// wide decode kernel. False without CUDA or with AIRUN_NO_Q6K_GROUP=1.
+pub fn matvec_q6k_group_takes(w: &[*const c_void], n_rows: &[usize], xq: *const c_void, k: usize, n_tokens: usize,
+    row_bytes: usize) -> bool {
+    if w.len() != n_rows.len() || w.len() < 2 || w.len() > Q6K_GROUP_MAX {
+        return false;
+    }
+    #[cfg(airun_cuda)]
+    {
+        let rows: Vec<i32> = n_rows.iter().map(|&r| r as i32).collect();
+        // SAFETY: reads only the two arrays, count entries each.
+        unsafe {
+            airun_matvec_q6k_group_takes(w.as_ptr(), rows.as_ptr(), w.len() as i32, xq, k as i32, n_tokens as i32,
+                row_bytes as u64) != 0
+        }
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (xq, k, n_tokens, row_bytes);
+        false
+    }
+}
+
+/// `y[i] = w[i] . x` for several Q6_K matrices of the same width against the
+/// same quantized activations ([`quantize_act`]), in one launch: the
+/// per-matrix results are [`matvec_q8`]'s. Check [`matvec_q6k_group_takes`]
+/// first.
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_q6k_group(w: &[*const c_void], y: &[*mut c_void], n_rows: &[usize], xq: *const c_void, k: usize,
+    n_tokens: usize, row_bytes: usize, stream: &Stream) -> Result<()> {
+    if w.len() != y.len() || w.len() != n_rows.len() {
+        return Err(bad_arg(format!("matvec_q6k_group got {} matrices, {} outputs and {} row counts; this is a bug",
+            w.len(), y.len(), n_rows.len())));
+    }
+    if !matvec_q6k_group_takes(w, n_rows, xq, k, n_tokens, row_bytes) {
+        return Err(bad_arg("matvec_q6k_group cannot take these matrices; check matvec_q6k_group_takes first"));
+    }
+    #[cfg(airun_cuda)]
+    {
+        let rows: Vec<i32> = n_rows.iter().map(|&r| r as i32).collect();
+        // SAFETY: each w[i] is a device matrix of n_rows[i] rows of row_bytes,
+        // each y[i] holds n_tokens * n_rows[i] floats, xq n_tokens * k / 32
+        // blocks; the arrays are read at launch.
+        unsafe {
+            ffi::check(airun_matvec_q6k_group(w.as_ptr(), y.as_ptr(), rows.as_ptr(), w.len() as i32, xq, k as i32,
+                n_tokens as i32, row_bytes as u64, stream.raw()))
+        }
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = stream;
         Err(CudaError::NotBuiltWithCuda)
     }
 }

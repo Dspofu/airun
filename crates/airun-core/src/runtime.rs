@@ -480,11 +480,17 @@ fn cpu_expert_layer(layer: &crate::model::LayerWeights, top_k: usize) -> Option<
     let r = |t: &GpuTensor| {
         let m = t.mapped.as_ref()?;
         let (host, dev, len) = m.host_region();
-        (crate::cpu::moe_expert_type(t.ty) && !t.scaled())
+        crate::cpu::moe_expert_type(t.ty)
             .then_some(crate::moe_cpu::TensorRef { ty: t.ty, host, dev, len, stride: t.expert_stride })
     };
     let (gate, up, down) = (r(gate_exps)?, r(up_exps)?, r(down_exps)?);
-    (gate.ty == up.ty && top_k <= crate::moe_cpu::SLOTS).then_some(crate::moe_cpu::LayerRef { gate, up, down })
+    // Scaled stacks (NVFP4 sidecars, ModelOpt's per-expert scales): run_moe
+    // puts down's and up's per-expert ones on the routing weights before the
+    // request is posted; the gate's and up's global ones and the gate's per
+    // expert go in before the SwiGLU, on the CPU as in the GPU's kernels.
+    let scales = (gate_exps.scaled() || up_exps.scaled())
+        .then(|| (gate_exps.global_scale, up_exps.global_scale, gate_exps.expert_scale.is_some()));
+    (gate.ty == up.ty && top_k <= crate::moe_cpu::SLOTS).then_some(crate::moe_cpu::LayerRef { gate, up, down, scales })
 }
 
 /// A decode's host-side experts copied while the layer's attention runs.
@@ -1015,8 +1021,7 @@ fn dense_ffn(st: &DeviceState, gate: &GpuTensor, up: &GpuTensor, down: &GpuTenso
         matvec_reuse(down, &st.gate, out, n, &st.q8act, stream)?;
         down_done = true;
     } else {
-        matvec(gate, &st.xb, &st.gate, n, &st.q8act, stream)?;
-        matvec_reuse(up, &st.xb, &st.up, n, &st.q8act, stream)?;
+        matvec_group(&[(gate, &st.gate), (up, &st.up)], &st.xb, n, &st.q8act, stream)?;
         ops::swiglu(st.gate.as_mut_ptr(), st.up.as_ptr(), n * gate.rows, stream)?;
     }
     if !down_done {
@@ -2314,12 +2319,13 @@ impl Runtime {
                 let mut outside: Vec<usize> = (0..ne).filter(|&e| place[e].is_err()).collect();
                 resident.sort_by(|&a, &b| sc[a].total_cmp(&sc[b]));
                 outside.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]));
+                let margin = if m.cpu.as_ref().is_some_and(|cx| cx.serves(layer)) { SWAP_MARGIN_CPU } else { SWAP_MARGIN };
                 for (&hot, &cold) in outside.iter().zip(&resident).take(max_swaps) {
                     // A swap moves both experts across PCIe, three times
                     // what one miss costs; it pays only when the hot expert
                     // is expected to be routed a few times more than the
                     // cold one (the scores count about the last 80 tokens).
-                    if sc[hot] <= sc[cold] * 1.25 + SWAP_MARGIN {
+                    if sc[hot] <= sc[cold] * 1.25 + margin {
                         break;
                     }
                     queue.push_back((si, layer, hot, cold));
@@ -5251,12 +5257,13 @@ impl Runtime {
         }
         hc::rmsnorm_grouped(h.xn.as_mut_ptr(), st.x.as_ptr(), mix.norm.as_ptr(), d, n * hcfg.count, hcfg.count,
             cfg.rms_eps, stream)?;
-        matvec(&mix.down, &h.xn, &h.lo, n, &st.q8act, stream)?;
         // inject reads the same xn: before `up` overwrites the quantized
         // activations, so a prompt quantizes the widest input once, not twice
-        // (it was ~a fifth of a Qwen4 prefill's quantize launches).
-        if let Some(inject) = &mix.inject {
-            matvec_reuse(inject, &h.xn, &h.inject, n, &st.q8act, stream)?;
+        // (it was ~a fifth of a Qwen4 prefill's quantize launches); with a few
+        // tokens the two go in one launch.
+        match &mix.inject {
+            Some(inject) => matvec_group(&[(&mix.down, &h.lo), (inject, &h.inject)], &h.xn, n, &st.q8act, stream)?,
+            None => matvec(&mix.down, &h.xn, &h.lo, n, &st.q8act, stream)?,
         }
         hc::silu_scale(h.lo.as_mut_ptr(), n * hcfg.low_rank, 1.0 / hcfg.count as f32, stream)?;
         matvec(&mix.up, &h.lo, &h.gate, n, &st.q8act, stream)?;
@@ -5276,8 +5283,7 @@ impl Runtime {
         let h = st.hc.as_ref().ok_or_else(|| CoreError::Other("hyper-connection model without its scratch".into()))?;
         let ps = h.ple.as_ref().ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
         let (d, nh) = (cfg.n_embd, hcfg.count);
-        matvec(&p.key, &ps.emb, &ps.key, n, &st.q8act, stream)?;
-        matvec_reuse(&p.value, &ps.emb, &ps.value, n, &st.q8act, stream)?;
+        matvec_group(&[(&p.key, &ps.key), (&p.value, &ps.value)], &ps.emb, n, &st.q8act, stream)?;
         hc::rmsnorm_grouped(ps.key.as_mut_ptr(), ps.key.as_ptr(), p.norm_key.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
         hc::rmsnorm_grouped(h.xn.as_mut_ptr(), st.x.as_ptr(), p.norm_query.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
         hc::ple_gate(ps.gated.as_mut_ptr(), ps.key.as_ptr(), h.xn.as_ptr(), ps.value.as_ptr(), n, nh, d, stream)?;
@@ -5546,7 +5552,8 @@ impl Runtime {
             let h = st.hybrid.as_ref().ok_or_else(|| {
                 CoreError::Other("gated attention needs the hybrid scratch buffers".into())
             })?;
-            matvec(&a.q, &st.xb, &h.q_wide, n, &st.q8act, stream)?;
+            // k and v read the same xb: one launch where the types allow.
+            matvec_group(&[(&a.q, &h.q_wide), (&a.k, &st.k), (&a.v, &st.v)], &st.xb, n, &st.q8act, stream)?;
             // AIRUN_ATTN_GATE_BLOCKED=1 selects the [all q][all gate] layout,
             // for files whose converter reordered the projection.
             let interleaved = std::env::var("AIRUN_ATTN_GATE_BLOCKED").is_err();
@@ -5583,11 +5590,7 @@ impl Runtime {
                 stream,
             )?;
         } else {
-            matvec(&a.q, &st.xb, &st.q, n, &st.q8act, stream)?;
-        }
-        if !fused_qkv {
-            matvec_reuse(&a.k, &st.xb, &st.k, n, &st.q8act, stream)?;
-            matvec_reuse(&a.v, &st.xb, &st.v, n, &st.q8act, stream)?;
+            matvec_group(&[(&a.q, &st.q), (&a.k, &st.k), (&a.v, &st.v)], &st.xb, n, &st.q8act, stream)?;
         }
 
 
@@ -5941,8 +5944,6 @@ impl Runtime {
         };
 
         // Projections.
-        matvec(&l.qkv, &st.xb, &h.qkv, n, &st.q8act, stream)?;
-        matvec_reuse(&l.gate, &st.xb, &h.z, n, &st.q8act, stream)?;
         // `ssm_alpha` feeds the decay and `ssm_beta` the update strength. The
         // upstream reference splits this projection as (b, a) in that order, so
         // a converter naming the halves positionally could swap them.
@@ -5952,8 +5953,17 @@ impl Runtime {
         } else {
             (&h.a, &h.b)
         };
-        matvec_reuse(&l.alpha, &st.xb, a_dst, n, &st.q8act, stream)?;
-        matvec_reuse(&l.beta, &st.xb, b_dst, n, &st.q8act, stream)?;
+        // Same-type projections in one launch where they can (Qwen4: qkv, gate
+        // and beta Q6_K, alpha F32).
+        let (mut joint, mut alone): (Vec<_>, Vec<_>) = (Vec::with_capacity(4), Vec::new());
+        joint.push((&l.qkv, &h.qkv));
+        for (w, out) in [(&l.gate, &h.z), (&l.alpha, a_dst), (&l.beta, b_dst)] {
+            if w.kernel_type() == l.qkv.kernel_type() { joint.push((w, out)) } else { alone.push((w, out)) }
+        }
+        matvec_group(&joint, &st.xb, n, &st.q8act, stream)?;
+        for (w, out) in alone {
+            matvec_reuse(w, &st.xb, out, n, &st.q8act, stream)?;
+        }
 
         // decay = exp(-exp(A) * softplus(a + dt_bias)), beta = sigmoid(b).
         hybrid::delta_gates(
@@ -6364,7 +6374,7 @@ impl Runtime {
                     sidx.as_mut_ptr(), list.as_mut_ptr(), n_list.as_mut_ptr(), stream)?;
                 hybrid::moe_cpu_post(m.ids.as_ptr(), m.weights.as_ptr(), sidx.as_mut_ptr(), n_list.as_ptr(),
                     cx.n_copy.as_mut_ptr(), cx.keep, k, n, gm.table.as_ptr(), um.table.as_ptr(), dm.table.as_ptr(),
-                    st.xb.as_ptr(), cfg.n_embd, cx.seq.as_mut_ptr(), layer, cx.mbox_dev(), stream)?;
+                    st.xb.as_ptr(), cfg.n_embd, cx.seq.as_mut_ptr(), layer, cx.mbox_dev(), gate_exps.escale_ptr(), stream)?;
                 Some(cx)
             }
             _ => None,
@@ -6458,16 +6468,20 @@ impl Runtime {
                         hybrid::moe_cpu_wait(cx.seq.as_ptr(), cx.mbox_dev(), st.xb2.as_mut_ptr(), cfg.n_embd,
                             sidx.as_mut_ptr(), k, n, stream)?;
                     }
+                    // The fallback pass goes on the float kernels: it
+                    // computes nothing unless the CPU was late, and the
+                    // integer ones would quantize both inputs first anyway
+                    // (two launches, ~2 us of every layer).
+                    let q8 = if only == 3 { std::ptr::null_mut() } else { m.q8.as_mut_ptr().cast() };
                     let only = if only == 3 { 1 } else { only };
                     let pass = |t: &GpuTensor| hybrid::Staged { sidx: sidx.as_ptr(), stride: t.expert_stride, only };
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
                         st.xb.as_ptr(), m.ids.as_ptr(), m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
                         gate_exps.row_bytes, Some((pass(gate_exps), areas[0].as_ptr(), areas[1].as_ptr())),
-                        m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale),
-                        gate_exps.escale_ptr(), stream)?;
+                        q8, (gate_exps.global_scale, up_exps.global_scale), gate_exps.escale_ptr(), stream)?;
                     hybrid::moe_down_tab(down_exps.kernel_type(), dm.table.as_ptr(), m.h.as_ptr(), m.ids.as_ptr(),
                         m.weights.as_ptr(), st.xb2.as_mut_ptr(), moe.expert_ff, cfg.n_embd, n, k, down_exps.row_bytes,
-                        Some((pass(down_exps), areas[2].as_ptr())), m.q8.as_mut_ptr().cast(), stream)?;
+                        Some((pass(down_exps), areas[2].as_ptr())), q8, stream)?;
                 }
                 return Ok(());
             }
@@ -7344,6 +7358,12 @@ fn rebalance_every() -> usize {
 const REBALANCE_DECAY: f32 = 0.9;
 /// Routings a swapped-in expert must be ahead of the one it evicts by.
 const SWAP_MARGIN: f32 = 4.0;
+/// [`SWAP_MARGIN`] for a layer whose decode misses the CPU computes
+/// (moe_cpu.rs): such a miss costs the GPU only its wait past the resident
+/// experts, not a copy, while a swap still crosses PCIe on the step's path.
+/// Qwen4-35B-A3B NVFP4 on one GPU, `--draft 3`: 4 -> 16 took a step ~14.8 ->
+/// ~14.0 ms; 64 did no better.
+const SWAP_MARGIN_CPU: f32 = 16.0;
 /// Rebalances between saves of the routing profile (also saved on drop).
 const PROFILE_SAVE_EVERY: usize = 64;
 
@@ -7507,6 +7527,37 @@ fn matvec(
     q8.fp4_valid.set(false);
     q8.host_valid.set(false);
     matvec_reuse(w, x, out, n, q8, stream)
+}
+
+/// [`matvec`] of several matrices against the same fresh `x`, each into its
+/// own buffer. Q6_K matrices of one width on the wide decode kernel (decode,
+/// verify) go in one launch; anything else runs one by one, as matvec and
+/// matvec_reuse would.
+fn matvec_group(ws: &[(&GpuTensor, &DeviceBuffer<f32>)], x: &DeviceBuffer<f32>, n: usize, q8: &QAct,
+    stream: &Stream) -> Result<()> {
+    q8.valid.set(false);
+    q8.fp4_valid.set(false);
+    q8.host_valid.set(false);
+    let Some(&(w0, _)) = ws.first() else { return Ok(()) };
+    let q6k = |w: &GpuTensor| w.kernel_type().0 == 14;   // Q6_K
+    let same = ws.len() >= 2 && ws.len() <= ops::Q6K_GROUP_MAX
+        && ws.iter().all(|&(w, _)| q6k(w) && w.k == w0.k && w.row_bytes == w0.row_bytes && w.global_scale == 1.0
+            && w.n_experts <= 1 && !on_cpu(w) && takes_q8(w, n));
+    if same {
+        let ptrs: Vec<*const std::ffi::c_void> = ws.iter().map(|(w, _)| w.ptr()).collect();
+        let rows: Vec<usize> = ws.iter().map(|(w, _)| w.rows).collect();
+        if ops::matvec_q6k_group_takes(&ptrs, &rows, q8.buf.as_ptr().cast(), w0.k, n, w0.row_bytes) {
+            ops::quantize_act(x.as_ptr(), q8.buf.as_mut_ptr(), n * w0.k, stream)?;
+            q8.valid.set(true);
+            let outs: Vec<*mut std::ffi::c_void> = ws.iter().map(|(_, o)| o.as_mut_ptr().cast()).collect();
+            return Ok(ops::matvec_q6k_group(&ptrs, &outs, &rows, q8.buf.as_ptr().cast(), w0.k, n, w0.row_bytes,
+                stream)?);
+        }
+    }
+    for &(w, out) in ws {
+        matvec_reuse(w, x, out, n, q8, stream)?;
+    }
+    Ok(())
 }
 
 /// Whether [`matvec_reuse`] multiplies `w` against `n` tokens on quantized

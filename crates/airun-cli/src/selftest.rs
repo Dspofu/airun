@@ -132,6 +132,7 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_matvec(args.device, &stream, &mut report)?;
     test_matvec_q8(args.device, &stream, &mut report)?;
     test_mmq_glu(args.device, &stream, &mut report)?;
+    test_q6k_group(args.device, &stream, &mut report)?;
     test_matmul_fp4(args.device, &stream, &mut report)?;
     test_matmul_fp4_glu(args.device, &stream, &mut report)?;
     test_matvec_batch(args.device, &stream, &mut report)?;
@@ -859,6 +860,51 @@ fn test_mmq_glu(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     }
     Ok(())
 }
+/// Several Q6_K matrices against the same activations in one launch
+/// (`matvec_q6k_group`): every matrix's rows must be the ones-by-one launches'
+/// bit for bit, row counts that leave a block part empty included.
+fn test_q6k_group(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    let ty = GgmlType::Q6_K;
+    let kty = ops::KernelType(ty.id() as i32);
+    let layout = ty.layout().unwrap();
+    for (k, rows) in [(2048usize, vec![512usize, 4, 66, 2]), (8192, vec![256, 4]), (512, vec![96, 2048, 30])] {
+        let row_bytes = k / layout.elements as usize * layout.bytes as usize;
+        for n_tokens in [1usize, 3, 8] {
+            let mut rng = Rng::new(0x6b_6000 + k as u64 + n_tokens as u64);
+            let mut d_w = Vec::new();
+            for &r in &rows {
+                d_w.push(DeviceBuffer::<u8>::from_slice(device, &random_blocks(&mut rng, ty, r * k / layout.elements as usize), stream)?);
+            }
+            let x = rng.floats(n_tokens * k);
+            let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+            let d_xq = DeviceBuffer::<u8>::new(device, n_tokens * k / 32 * 36)?;
+            ops::quantize_act(d_x.as_ptr(), d_xq.as_mut_ptr(), n_tokens * k, stream)?;
+            let ptrs: Vec<*const std::ffi::c_void> = d_w.iter().map(|b| b.as_ptr().cast()).collect();
+            let name = format!("Q6_K grouped matvec, k {k}, rows {rows:?}, {n_tokens} tokens");
+            if !ops::matvec_q6k_group_takes(&ptrs, &rows, d_xq.as_ptr().cast(), k, n_tokens, row_bytes) {
+                report.case(&name, "the grouped launch refused aligned matrices".into(), false);
+                continue;
+            }
+            let d_one: Vec<DeviceBuffer<f32>> =
+                rows.iter().map(|&r| DeviceBuffer::<f32>::new(device, n_tokens * r)).collect::<std::result::Result<_, _>>()?;
+            let d_all: Vec<DeviceBuffer<f32>> =
+                rows.iter().map(|&r| DeviceBuffer::<f32>::new(device, n_tokens * r)).collect::<std::result::Result<_, _>>()?;
+            for (i, &r) in rows.iter().enumerate() {
+                ops::matvec_q8(kty, d_w[i].as_ptr(), d_xq.as_ptr(), d_one[i].as_mut_ptr(), k, r, n_tokens, row_bytes, stream)?;
+            }
+            let outs: Vec<*mut std::ffi::c_void> = d_all.iter().map(|b| b.as_mut_ptr().cast()).collect();
+            ops::matvec_q6k_group(&ptrs, &outs, &rows, d_xq.as_ptr().cast(), k, n_tokens, row_bytes, stream)?;
+            let mut differ = 0usize;
+            for i in 0..rows.len() {
+                let (a, b) = (d_one[i].to_vec(stream)?, d_all[i].to_vec(stream)?);
+                differ += a.iter().zip(&b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            }
+            report.case(&name, format!("{differ} values differ from one launch a matrix"), differ == 0);
+        }
+    }
+    Ok(())
+}
+
 fn test_rmsnorm(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     const N: usize = 2048;
     const ROWS: usize = 5;

@@ -44,14 +44,17 @@ const K: usize = 24;
 const ADDR: usize = 64;
 const PE: usize = 3136;
 const PW: usize = 3648;
-const DONE: usize = 4160;
-const X: usize = 4224;
+/// The gate's scale of each listed expert (ModelOpt exports), else 1.
+const GS: usize = 4160;
+const DONE: usize = 4672;
+const X: usize = 4736;
 /// Experts one request can list, routed slots (tokens * top_k) and tokens it
 /// can have.
 pub const EXPERTS: usize = 128;
 pub const SLOTS: usize = airun_cuda::hybrid::MOE_CPU_SLOTS;
 pub const TOKENS: usize = airun_cuda::hybrid::MOE_CPU_TOKENS;
-const _: () = assert!(PE == ADDR + 24 * EXPERTS && PW == PE + 4 * SLOTS && DONE == PW + 4 * SLOTS && X == DONE + 64);
+const _: () = assert!(PE == ADDR + 24 * EXPERTS && PW == PE + 4 * SLOTS && GS == PW + 4 * SLOTS
+    && DONE == GS + 4 * EXPERTS && X == DONE + 64);
 
 /// How long the leader keeps spinning after its last request before it
 /// parks; a decode step's layers are well under a millisecond apart.
@@ -88,6 +91,12 @@ pub struct LayerRef {
     pub gate: TensorRef,
     pub up: TensorRef,
     pub down: TensorRef,
+    /// The scales that go in before the SwiGLU, as the GPU's expert kernels
+    /// apply them: the gate's and up's global ones (NVFP4 `.scale`
+    /// sidecars) and whether the gate has one per expert (posted with each
+    /// request). Up's and down's per-expert scales and down's global one are
+    /// on the routing weights already. None: all 1.
+    pub scales: Option<(f32, f32, bool)>,
 }
 
 struct Shared {
@@ -135,6 +144,11 @@ impl Shared {
             let a = |t: usize| self.read::<u64>(ADDR + 8 * (3 * j + t));
             set.push((lr.gate.expert(a(0))?, lr.up.expert(a(1))?, lr.down.expert(a(2))?));
         }
+        // Each listed expert's gate multiplier, and up's.
+        let scales = lr.scales.map(|(sg, su, per_expert)| {
+            let gm: Vec<f32> = (0..n).map(|j| if per_expert { sg * self.read::<f32>(GS + 4 * j) } else { sg }).collect();
+            (gm, su)
+        });
         let mut pairs = Vec::with_capacity(n);
         for s in 0..(tokens * top_k).min(SLOTS) {
             let e = self.read::<i32>(PE + 4 * s);
@@ -148,8 +162,8 @@ impl Shared {
         // SAFETY: the rows lie inside the mailbox; the GPU wrote them before
         // the sequence number this thread acquired.
         unsafe { std::ptr::copy_nonoverlapping((self.mbox + X) as *const f32, x.as_mut_ptr(), len) };
-        crate::cpu::moe_experts_tokens(lr.gate.ty, lr.down.ty, &set, &pairs, x, tokens, self.n_embd, self.ff,
-            &mut y[..len]).ok()?;
+        crate::cpu::moe_experts_scaled(lr.gate.ty, lr.down.ty, &set, &pairs, x, tokens, self.n_embd, self.ff,
+            scales.as_ref().map(|(gm, su)| (gm.as_slice(), *su)), &mut y[..len]).ok()?;
         Some(tokens)
     }
 }

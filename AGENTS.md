@@ -231,7 +231,15 @@ Every one of these has already produced a wrong conclusion here.
   pair a block, Qwen4's rank-256 hyper-connection up projections (2 halves)
   left 62 of 64 lanes idle at ~80 GB/s; shared, Qwen4-35B-A3B NVFP4 on one GPU
   decodes ~14% faster, bit-identical. `AIRUN_NO_Q6K_WIDE=1` keeps the
-  per-group kernels. The IQ types and Q2_0 take dp4a up to 63 tokens
+  per-group kernels. Matrices of one width that read the same input go in
+  one launch, each one's blocks after the previous one's (`matvec_group`,
+  `airun_matvec_q6k_group`, up to 4): the hc down and inject, the delta-net
+  qkv, gate and beta, attention q/k/v, the shared expert's gate and up. A
+  Qwen4 step ran ~530 Q6_K launches, the small ones mostly fixed cost
+  (inject 8192x4: ~3.5 us for 27 KB); ~200 fewer took ~0.6 ms off a ~15 ms
+  `--draft 3` step on Qwen4-35B-A3B, bit-identical.
+  `AIRUN_NO_Q6K_GROUP=1` launches them one by one. The IQ types and Q2_0
+  take dp4a up to 63 tokens
   (`AIRUN_FOR_EACH_Q8_DECODE_ONLY_TYPE`, `Q8_DECODE_ONLY_MAX`), in passes of
   up to 8. Their f32 kernel was compute-bound on the grid lookups, and a 27B
   IQ2_M in VRAM ran several times slower on it. From 64 tokens the grid
@@ -716,10 +724,22 @@ Every one of these has already produced a wrong conclusion here.
   memory need PCIe atomics. If the CPU answers late
   (50 ms), the GPU takes them back over PCIe; the generation must not abort.
   `AIRUN_MOE_CPU=0` turns it off. A layer qualifies only when all three
-  expert tensors have a CPU kernel (`moe_expert_type`); Q4_K/Q5_K, the
-  K-quant GGUFs' usual expert types, need the activation block sums
+  expert tensors have a CPU kernel (`moe_expert_type`, `moe_block`);
+  Q4_K/Q5_K, the K-quant GGUFs' usual expert types, need the activation
+  block sums
   (`block_sums`). Without them Qwen4-35B-A3B Q4_K_M sent every RAM expert
-  over PCIe: ~35 tok/s on an RTX 5060 8 GB, ~66 with them.
+  over PCIe: ~35 tok/s on an RTX 5060 8 GB, ~66 with them. NVFP4 stacks
+  qualify with their scales (`LayerRef::scales`): down's and up's per-expert
+  ones are already on the routing weights when the request is posted, the
+  gate's per-expert one goes in the mailbox beside each expert's address
+  (`MBOX_GS`: a host slot holds another expert after a swap, so the CPU cannot
+  tell the expert from the address), and the global ones go in before the
+  SwiGLU, as in the GPU kernels. Before, scaled stacks crossed PCIe: on
+  Qwen4-35B-A3B NVFP4 with ~100 of 256 experts a layer in RAM that copy was
+  ~4 ms of a ~19 ms `--draft 3` step; on the CPU decode is ~+30%. The pass
+  after the wait (the experts of a late answer, normally none) runs on the
+  float kernels, which skip quantizing their inputs, and its down launch
+  returns at once when no slot is left.
 - Qwen4-35B-A3B decode on an 8 GB GPU, per token: ~6 ms of Q8_0 matvecs over
   ~2.3 GB of non-expert weights (the output head near peak bandwidth, the
   rest ~290 GB/s), ~1.5 ms waiting for the CPU experts, ~1.7 ms of resident
@@ -752,7 +772,10 @@ Every one of these has already produced a wrong conclusion here.
   the 3060's layers read their missing experts at 0.8 GB/s every prompt pass
   (Qwen4-35B-A3B `--parallel 4 -c 248144`: a 17k-token prompt 965 -> 1633
   tok/s, 4 streams ~113 -> ~133 tok/s). A routing profile
-  (`expert_profile.rs`) seeds residency at load.
+  (`expert_profile.rs`) seeds residency at load. A layer whose misses the
+  CPU computes swaps only for a wider lead (`SWAP_MARGIN_CPU`, 16 routings
+  against 4): its misses cost the GPU no copy, and on one GPU the swaps sit
+  on the step's path (~0.8 ms of a ~15 ms `--draft 3` step; ~5% faster).
 - **KV lent to experts** (`kv_loan.rs`): KV rows a short conversation has not
   reached hold copies of hot experts, given back before any KV write reaches
   them (`kv_loan_guard`). Off with `--parallel` > 1, KV in RAM, QSA, or
@@ -784,7 +807,13 @@ Every one of these has already produced a wrong conclusion here.
   stack, `GpuTensor::expert_scale`): the gate's goes into the gate/up kernels
   (`gse`, indexed by expert id; by slot in the streamed slot cache, through
   `ExpertScale::by_slot`), up's and down's onto the routing weights
-  (`airun_moe_expert_scale`). Scaled stacks skip the CPU experts. Grouped
+  (`airun_moe_expert_scale`); the CPU experts take them too (above). Up's
+  leave the power of 2 nearest their geometric mean in its global scale
+  (`fold_expert_scale`), which the kernels apply before the SwiGLU: with all
+  of it on the routing weights the SwiGLU output was ~1e4 times its size, and
+  a first-token activation of Qwen4-35B-A3B NVFP4 (2e7) overflowed the down
+  projection's f16 activation scale (block_q8a), so any text starting with
+  `#` gave NaN logits. Moving a power of 2 is exact. Grouped
   MMQ takes NVFP4 stacks with their scales (`MmqGroups::gse`, `sg`, `su`:
   the gate's per-expert and global scales and up's global scale before the
   SwiGLU); through the fp16 grouped kernels they took ~7 of ~23 ms a layer

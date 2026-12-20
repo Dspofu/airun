@@ -559,6 +559,7 @@ fn int_row(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32], dsum: &[f32], 
         match ty {
             GgmlType::Q4_K => avx2::q4k_row4(w, k, q, d, dsum, t0, m),
             GgmlType::Q5_K => avx2::q5k_row4(w, k, q, d, dsum, t0, m),
+            GgmlType::NVFP4 => avx2::nvfp4_row4(w, k, q, d, t0, m),
             GgmlType::IQ4_NL => avx2::iq4nl_row4(w, k, q, d, t0, m),
             GgmlType::IQ4_XS => avx2::iq4xs_row4(w, k, q, d, t0, m),
             GgmlType::IQ2_S => avx2::iq2s_row4(w, k, q, d, t0, m),
@@ -578,8 +579,17 @@ fn int_row(ty: GgmlType, w: &[u8], k: usize, q: &[i8], d: &[f32], dsum: &[f32], 
 
 /// Types [`moe_experts`] multiplies.
 pub fn moe_expert_type(ty: GgmlType) -> bool {
-    has_avx2() && matches!(ty, GgmlType::IQ4_NL | GgmlType::IQ4_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS
-        | GgmlType::IQ3_S | GgmlType::Q2_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0)
+    has_avx2() && moe_block(ty).is_some()
+}
+
+/// The values [`int_row`] takes a row of `ty` in whole multiples of.
+fn moe_block(ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::NVFP4 => Some(64),
+        GgmlType::IQ4_NL | GgmlType::IQ4_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::IQ3_S | GgmlType::Q2_0
+        | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0 => int_kernel(ty),
+        _ => None,
+    }
 }
 
 /// Each 32-value block's scale times the sum of its int8 values: what the
@@ -613,7 +623,18 @@ pub fn moe_experts(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8]
 pub fn moe_experts_tokens(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8])],
                           pairs: &[(usize, usize, f32)], x: &[f32], n_tok: usize, k: usize, ff: usize,
                           y: &mut [f32]) -> Result<()> {
-    let (Some(ge), Some(de)) = (int_kernel(gty), int_kernel(dty)) else {
+    moe_experts_scaled(gty, dty, experts, pairs, x, n_tok, k, ff, None, y)
+}
+
+/// [`moe_experts_tokens`] with the scales that go in before the SwiGLU:
+/// `(gate, up)` multiplies expert j's gate rows by `gate[j]` and every up row
+/// by `up`, as the GPU's expert kernels apply a ModelOpt export's scales
+/// (`silu(g * gate[j]) * (u * up)`); the rest are on the pair weights.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_scaled(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8], &[u8])],
+                          pairs: &[(usize, usize, f32)], x: &[f32], n_tok: usize, k: usize, ff: usize,
+                          scales: Option<(&[f32], f32)>, y: &mut [f32]) -> Result<()> {
+    let (Some(ge), Some(de)) = (moe_block(gty), moe_block(dty)) else {
         return Err(CoreError::Other(format!("no CPU expert kernel for {gty}/{dty}; set AIRUN_MOE_CPU=0")));
     };
     if !moe_expert_type(gty) || !moe_expert_type(dty) || k % ge != 0 || ff % de != 0 || ff % 32 != 0
@@ -628,6 +649,9 @@ pub fn moe_experts_tokens(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8]
     let n = experts.len();
     if pairs.iter().any(|&(j, t, _)| j >= n || t >= n_tok) {
         return Err(CoreError::Other("a CPU expert request names an expert or a token it does not hold; this is a bug".into()));
+    }
+    if scales.is_some_and(|(g, _)| g.len() < n) {
+        return Err(CoreError::Other("a CPU expert request has fewer gate scales than experts; this is a bug".into()));
     }
     y[..n_tok * k].fill(0.0);
     if pairs.is_empty() {
@@ -690,13 +714,20 @@ pub fn moe_experts_tokens(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8]
                 let j = used[u];
                 let (p0, p1) = (starts[j], starts[j + 1]);
                 let (gw, uw) = (experts[j].0, experts[j].1);
+                let sc = scales.map(|(g, u)| (g[j], u));
                 for r in r0..r0 + GU {
                     let (gr, ur) = (&gw[r * g_row..(r + 1) * g_row], &uw[r * g_row..(r + 1) * g_row]);
                     let mut p = p0;
                     while p < p1 {
                         let m = (p1 - p).min(4);
-                        let g = int_row(gty, gr, k, pq, pd, pds, p, m);
-                        let v = int_row(gty, ur, k, pq, pd, pds, p, m);
+                        let mut g = int_row(gty, gr, k, pq, pd, pds, p, m);
+                        let mut v = int_row(gty, ur, k, pq, pd, pds, p, m);
+                        if let Some((sg, su)) = sc {
+                            for i in 0..m {
+                                g[i] *= sg;
+                                v[i] *= su;
+                            }
+                        }
                         for i in 0..m {
                             // SAFETY: (pair, r) belongs to this chunk only.
                             unsafe { *hp.0.add((p + i) * ff + r) = g[i] / (1.0 + (-g[i]).exp()) * v[i] };
@@ -1624,6 +1655,65 @@ mod tests {
                 assert!((y[r] - exact[r]).abs() <= 0.04 * mag[r] + 1e-3 * peak,
                     "{gty}/{dty} row {r}: {} vs {} (magnitude {})", y[r], exact[r], mag[r]);
             }
+        }
+    }
+
+    /// NVFP4 experts with a ModelOpt export's scales (moe_experts_scaled, as
+    /// moe_cpu serves Qwen4-35B-A3B NVFP4): `silu(g * gate[j]) * (u * up)`
+    /// through down, against dequantize + f32, over several tokens.
+    #[test]
+    fn moe_experts_scaled_nvfp4_match_dequantized() {
+        if !has_avx2() {
+            return;
+        }
+        let mut seed = 0x7F4A_7C15_9E37_79B9u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (k, ff, ty) = (512usize, 256usize, GgmlType::NVFP4);
+        let (g_row, d_row) = (k / 64 * 36, ff / 64 * 36);
+        let mut mat = |rows: usize, row: usize| -> Vec<u8> {
+            // Scales in a sane UE4M3 range, random nibbles.
+            (0..rows * row).map(|i| if i % 36 < 4 { 0x30 + (next() % 16) as u8 } else { next() as u8 }).collect()
+        };
+        let experts: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> =
+            (0..3).map(|_| (mat(ff, g_row), mat(ff, g_row), mat(k, d_row))).collect();
+        let set: Vec<(&[u8], &[u8], &[u8])> = experts.iter().map(|e| (&e.0[..], &e.1[..], &e.2[..])).collect();
+        let n_tok = 3;
+        let x: Vec<f32> = (0..n_tok * k).map(|i| ((i * 7919) % 2001) as f32 / 2000.0 - 0.5).collect();
+        let pairs = [(1, 0, 0.5f32), (0, 0, 0.25), (1, 1, 0.4), (2, 1, 0.3), (2, 2, 0.6)];
+        let (gate, up) = ([0.03f32, 0.011, 0.02], 0.017f32);
+        let mut y = vec![0f32; n_tok * k];
+        moe_experts_scaled(ty, ty, &set, &pairs, &x, n_tok, k, ff, Some((&gate, up)), &mut y).unwrap();
+        let row = |w: &[u8], r: usize, n: usize, rb: usize| {
+            let mut v = vec![0f32; n];
+            airun_gguf::dequant::dequantize(ty, &w[r * rb..(r + 1) * rb], n, &mut v).unwrap();
+            v
+        };
+        let mut exact = vec![0f32; n_tok * k];
+        let mut mag = vec![0f32; n_tok * k];
+        for &(j, t, w) in &pairs {
+            let (e, xs) = (&experts[j], &x[t * k..(t + 1) * k]);
+            let h: Vec<f32> = (0..ff).map(|r| {
+                let g = gate[j] * row(&e.0, r, k, g_row).iter().zip(xs).map(|(a, b)| a * b).sum::<f32>();
+                let u = up * row(&e.1, r, k, g_row).iter().zip(xs).map(|(a, b)| a * b).sum::<f32>();
+                g / (1.0 + (-g).exp()) * u
+            }).collect();
+            for r in 0..k {
+                let dr = row(&e.2, r, ff, d_row);
+                exact[t * k + r] += w * dr.iter().zip(&h).map(|(a, b)| a * b).sum::<f32>();
+                mag[t * k + r] += w * dr.iter().zip(&h).map(|(a, b)| (a * b).abs()).sum::<f32>();
+            }
+        }
+        let peak = mag.iter().fold(0f32, |m, v| m.max(*v));
+        assert!(peak > 0.0, "the test data multiplies to zero");
+        for i in 0..n_tok * k {
+            // Two int8 roundings (x, then h) on the way.
+            assert!((y[i] - exact[i]).abs() <= 0.04 * mag[i] + 1e-3 * peak,
+                "token {} row {}: {} vs {} (magnitude {})", i / k, i % k, y[i], exact[i], mag[i]);
         }
     }
 

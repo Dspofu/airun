@@ -1308,22 +1308,47 @@ __global__ __launch_bounds__(WIDE_THREADS) void matvec_q8_wide_multi_kernel(
 // idle and ran at ~80 GB/s. Each lane still sums the halves it did before and
 // the lanes past the row's halves hold zeros, so the sums are bit-identical
 // to one pair a block.
+//
+// One launch takes up to Q6K_MATS matrices of the same width against the same
+// activations (Q6kMats, airun_matvec_q6k_group): the blocks of each follow the
+// previous one's. A Qwen4 layer ran ~13 Q6_K launches a step, the small ones
+// (hc inject 8192x4, ssm_beta, the shared expert, k/v) mostly fixed cost.
 #define Q6K_WIDE_THREADS 64
+#define Q6K_MATS 4
+struct Q6kMats {
+    const uint8_t* w[Q6K_MATS];
+    float* y[Q6K_MATS];
+    int rows[Q6K_MATS];
+    int first[Q6K_MATS];   // each matrix's first block
+    int count;
+};
+
 template <int R, int NT, int TPR>
 __global__ __launch_bounds__(Q6K_WIDE_THREADS) void matvec_q6k_wide_kernel(
-    const uint8_t* __restrict__ w,
+    const Q6kMats mats,
     const block_q8a* __restrict__ xq,
-    float* __restrict__ y,
     const int K,
-    const int n_rows,
     const int n_tokens,
     const size_t row_bytes) {
     AIRUN_PDL_WAIT();
 
     static_assert(TPR >= 2 && TPR <= Q6K_WIDE_THREADS && (TPR & (TPR - 1)) == 0, "TPR: a power of 2 up to the block");
+    // Which matrix this block reads: constant indices, so no local copy.
+    const uint8_t* w = mats.w[0];
+    float* y = mats.y[0];
+    int n_rows = mats.rows[0], first = 0;
+#pragma unroll
+    for (int i = 1; i < Q6K_MATS; ++i) {
+        if (i < mats.count && (int)blockIdx.x >= mats.first[i]) {
+            w = mats.w[i];
+            y = mats.y[i];
+            n_rows = mats.rows[i];
+            first = mats.first[i];
+        }
+    }
     constexpr int G = Q6K_WIDE_THREADS / TPR;
     const int sub = threadIdx.x % TPR;
-    const int row0 = (blockIdx.x * G + threadIdx.x / TPR) * R;
+    const int row0 = (((int)blockIdx.x - first) * G + threadIdx.x / TPR) * R;
     const int halves = K / 128;
     const int groups = K / 32;
     float acc[R][NT];
@@ -2181,6 +2206,39 @@ static bool q6k_wide_ok(const void* w, const void* xq, int k, int n_rows, uint64
     }
     return cached == 0 && k % 256 == 0 && (uintptr_t)w % 4 == 0 && (uintptr_t)xq % 16 == 0 &&
            ((uint64_t)n_rows * row_bytes) % 4 == 0;
+}
+
+// matvec_q6k_wide_kernel over mats (1..8 tokens): each matrix's blocks after
+// the previous one's. The caller checked every matrix with q6k_wide_ok.
+static void launch_q6k_wide(Q6kMats& mats, const void* xq, int k, int n_tokens, uint64_t row_bytes,
+                            cudaStream_t stream) {
+    constexpr int R = 2;
+    // Lanes per row pair: the next power of 2 of its halves (see the kernel).
+    const int halves = k / 128;
+    int tpr = 2;
+    while (tpr < halves && tpr < Q6K_WIDE_THREADS) tpr *= 2;
+    const int rows_per_block = Q6K_WIDE_THREADS / tpr * R;
+    int blocks = 0;
+    for (int i = 0; i < mats.count; ++i) {
+        mats.first[i] = blocks;
+        blocks += (mats.rows[i] + rows_per_block - 1) / rows_per_block;
+    }
+#define Q6K_LAUNCH(NT, TPR) matvec_q6k_wide_kernel<R, NT, TPR><<<blocks, Q6K_WIDE_THREADS, 0, stream>>>( \
+        mats, (const block_q8a*)xq, k, n_tokens, (size_t)row_bytes)
+#define Q6K_TPR(NT) switch (tpr) {                \
+        case 2: Q6K_LAUNCH(NT, 2); break;          \
+        case 4: Q6K_LAUNCH(NT, 4); break;          \
+        case 8: Q6K_LAUNCH(NT, 8); break;          \
+        case 16: Q6K_LAUNCH(NT, 16); break;        \
+        case 32: Q6K_LAUNCH(NT, 32); break;        \
+        default: Q6K_LAUNCH(NT, Q6K_WIDE_THREADS); \
+    }
+    if (n_tokens == 1) Q6K_TPR(1)
+    else if (n_tokens == 2) Q6K_TPR(2)
+    else if (n_tokens <= 4) Q6K_TPR(4)
+    else Q6K_TPR(8)
+#undef Q6K_TPR
+#undef Q6K_LAUNCH
 }
 
 // AIRUN_NO_Q8_MULTI=1 sends 2..8-token batches back to the tiled kernel.
@@ -3169,6 +3227,41 @@ airun_status airun_quantize_act(
     AIRUN_CHECK_LAUNCH();
 }
 
+// 1 when airun_matvec_q6k_group takes these count Q6_K matrices of width k
+// against n_tokens tokens: 2..Q6K_MATS of them, 1..8 tokens, each readable by
+// the wide kernel. Otherwise the caller runs them one by one.
+// AIRUN_NO_Q6K_GROUP=1 always says no.
+int32_t airun_matvec_q6k_group_takes(const void* const* w, const int32_t* n_rows, int32_t count,
+                                     const void* xq, int32_t k, int32_t n_tokens, uint64_t row_bytes) {
+    static int off = -1;
+    if (off < 0) {
+        const char* v = getenv("AIRUN_NO_Q6K_GROUP");
+        off = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    if (off || count < 2 || count > Q6K_MATS || n_tokens < 1 || n_tokens > 8) return 0;
+    for (int i = 0; i < count; ++i)
+        if (n_rows[i] <= 0 || !q6k_wide_ok(w[i], xq, k, n_rows[i], row_bytes)) return 0;
+    return 1;
+}
+
+// y[i] = w[i] . x for count Q6_K matrices of the same width and row size, x
+// quantized once (block_q8a), in one launch. Check
+// airun_matvec_q6k_group_takes first.
+airun_status airun_matvec_q6k_group(const void* const* w, void* const* y, const int32_t* n_rows, int32_t count,
+                                    const void* xq, int32_t k, int32_t n_tokens, uint64_t row_bytes,
+                                    cudaStream_t stream) {
+    if (!airun_matvec_q6k_group_takes(w, n_rows, count, xq, k, n_tokens, row_bytes)) return AIRUN_ERR_BAD_TYPE;
+    Q6kMats mats = {};
+    for (int i = 0; i < count; ++i) {
+        mats.w[i] = (const uint8_t*)w[i];
+        mats.y[i] = (float*)y[i];
+        mats.rows[i] = n_rows[i];
+    }
+    mats.count = count;
+    launch_q6k_wide(mats, xq, k, n_tokens, row_bytes, stream);
+    AIRUN_CHECK_LAUNCH();
+}
+
 airun_status airun_matvec_q8(
     int32_t type_id,
     const void* w,
@@ -3271,29 +3364,12 @@ airun_status airun_matvec_q8(
         matvec_q8_wide_kernel<AIRUN_TYPE_NVFP4, R><<<(n_rows + R - 1) / R, WIDE_THREADS, 0, stream>>>(
             (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, (size_t)row_bytes);
     } else if (n_tokens <= 8 && type_id == AIRUN_TYPE_Q6_K && q6k_wide_ok(w, xq, k, n_rows, row_bytes)) {
-        constexpr int R = 2;
-        // Lanes per row pair: the next power of 2 of its halves (see the kernel).
-        const int halves = k / 128;
-        int tpr = 2;
-        while (tpr < halves && tpr < Q6K_WIDE_THREADS) tpr *= 2;
-        const int rows_per_block = Q6K_WIDE_THREADS / tpr * R;
-        const int blocks = (n_rows + rows_per_block - 1) / rows_per_block;
-#define Q6K_LAUNCH(NT, TPR) matvec_q6k_wide_kernel<R, NT, TPR><<<blocks, Q6K_WIDE_THREADS, 0, stream>>>( \
-            (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, n_tokens, (size_t)row_bytes)
-#define Q6K_TPR(NT) switch (tpr) {                    \
-            case 2: Q6K_LAUNCH(NT, 2); break;          \
-            case 4: Q6K_LAUNCH(NT, 4); break;          \
-            case 8: Q6K_LAUNCH(NT, 8); break;          \
-            case 16: Q6K_LAUNCH(NT, 16); break;        \
-            case 32: Q6K_LAUNCH(NT, 32); break;        \
-            default: Q6K_LAUNCH(NT, Q6K_WIDE_THREADS); \
-        }
-        if (n_tokens == 1) Q6K_TPR(1)
-        else if (n_tokens == 2) Q6K_TPR(2)
-        else if (n_tokens <= 4) Q6K_TPR(4)
-        else Q6K_TPR(8)
-#undef Q6K_TPR
-#undef Q6K_LAUNCH
+        Q6kMats mats = {};
+        mats.w[0] = (const uint8_t*)w;
+        mats.y[0] = (float*)y;
+        mats.rows[0] = n_rows;
+        mats.count = 1;
+        launch_q6k_wide(mats, xq, k, n_tokens, row_bytes, stream);
     } else if (n_tokens == 1 && !getenv("AIRUN_Q8_DECODE_MULTI")) {
         const int warps = (n_rows + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
         const dim3 grid((warps + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, 1);

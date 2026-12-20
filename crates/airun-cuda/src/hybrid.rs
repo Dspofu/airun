@@ -190,7 +190,7 @@ unsafe extern "C" {
     fn airun_moe_cpu_post(ids: *const c_void, weights: *const c_void, sidx: *mut c_void, n_list: *const c_void,
         n_copy: *mut c_void, keep: i32, top_k: i32, n_tokens: i32, gate_tab: *const c_void, up_tab: *const c_void,
         down_tab: *const c_void, x: *const c_void, n_embd: i32, seq: *mut c_void, layer: i32, mbox: *mut c_void,
-        stream: ffi::Stream) -> Status;
+        gse: *const c_void, stream: ffi::Stream) -> Status;
     fn airun_moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, n_embd: i32, sidx: *mut c_void,
         top_k: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_copy_jobs(src: *const c_void, dst: *const c_void, start: *const c_void, n_jobs: i32, blocks: i32,
@@ -1078,22 +1078,25 @@ pub fn moe_mmq(gate: &ExpertWeights, up: &ExpertWeights, down: &ExpertWeights, x
 /// and the rows `x`, into the mapped mailbox `mbox`, and are re-marked in
 /// `sidx` so no expert kernel here computes them; `n_copy` gets how many
 /// experts the GPU keeps (to copy over PCIe as before). `seq` (three u32 on
-/// the device) numbers the request. At most MOE_CPU_TOKENS tokens and
-/// MOE_CPU_SLOTS slots; `n_embd` a multiple of 4. See airun-core's moe_cpu.rs.
+/// the device) numbers the request. `gse`, the gate's per-expert scales
+/// (F32 per expert) or null, gives each listed expert's into the mailbox.
+/// At most MOE_CPU_TOKENS tokens and MOE_CPU_SLOTS slots; `n_embd` a
+/// multiple of 4. See airun-core's moe_cpu.rs.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_cpu_post(ids: *const c_void, weights: *const c_void, sidx: *mut c_void, n_list: *const c_void,
     n_copy: *mut c_void, keep: u32, top_k: usize, n_tokens: usize, gate_tab: *const c_void, up_tab: *const c_void,
     down_tab: *const c_void, x: *const c_void, n_embd: usize, seq: *mut c_void, layer: usize, mbox: *mut c_void,
-    stream: &Stream) -> Result<()> {
+    gse: *const c_void, stream: &Stream) -> Result<()> {
     #[cfg(airun_cuda)]
     // SAFETY: ids/weights/sidx hold n_tokens * top_k entries, the tables one
-    // address per expert, x n_tokens rows of n_embd floats; mbox is the mapped
-    // mailbox of moe_cpu.rs, sized for MOE_CPU_TOKENS rows of n_embd.
+    // address per expert (gse, when set, one float), x n_tokens rows of
+    // n_embd floats; mbox is the mapped mailbox of moe_cpu.rs, sized for
+    // MOE_CPU_TOKENS rows of n_embd.
     unsafe { ffi::check(airun_moe_cpu_post(ids, weights, sidx, n_list, n_copy, keep as i32, top_k as i32,
-        n_tokens as i32, gate_tab, up_tab, down_tab, x, n_embd as i32, seq, layer as i32, mbox, stream.raw())) }
+        n_tokens as i32, gate_tab, up_tab, down_tab, x, n_embd as i32, seq, layer as i32, mbox, gse, stream.raw())) }
     #[cfg(not(airun_cuda))]
     needs_cuda!(ids, weights, sidx, n_list, n_copy, keep, top_k, n_tokens, gate_tab, up_tab, down_tab, x, n_embd,
-        seq, layer, mbox, stream)
+        seq, layer, mbox, gse, stream)
 }
 
 /// Waits for the CPU's answer to the last [`moe_cpu_post`] and adds its

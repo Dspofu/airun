@@ -278,6 +278,9 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_down_kernel(
         my_row = d_base + (size_t)row * row_bytes;
         if (st <= -2 || (only != 0 && (only == 2) != (st >= 0))) my_row = nullptr;   // another pass's slot
     }
+    // No slot of this token in this pass (the pass after the CPU's answer,
+    // normally empty): y stays as it is.
+    if (!__any_sync(0xffffffffu, my_row != nullptr)) return;
     const int groups = ff / 32;
     const int pairs = top_k * groups;
     float total = 0.0f;
@@ -597,6 +600,7 @@ __global__ __launch_bounds__(32 * MOE_ROWS_PER_BLOCK) void moe_down_q8_kernel(
         my_row = d_base + (size_t)row * row_bytes;
         if (st <= -2 || (only != 0 && (only == 2) != (st >= 0))) my_row = nullptr;
     }
+    if (!__any_sync(0xffffffffu, my_row != nullptr)) return;   // as moe_down_kernel
     const int groups = ff / 32;
     const int pairs = top_k * groups;
     float total = 0.0f;
@@ -1249,8 +1253,9 @@ __global__ void moe_copy_jobs_kernel(const unsigned long long* __restrict__ src,
 #define MBOX_ADDR  64     // u64 [MBOX_EXPERTS][3]: gate, up, down as the tables give them
 #define MBOX_PE    3136   // i32 [MBOX_PAIRS]: the slot's listed expert, -1 when not the CPU's
 #define MBOX_PW    3648   // f32 [MBOX_PAIRS]: the slot's routing weight
-#define MBOX_DONE  4160   // u32, CPU -> GPU, written last
-#define MBOX_X     4224   // f32 [MBOX_TOKENS][n_embd] input rows, then as many result rows
+#define MBOX_GS    4160   // f32 [MBOX_EXPERTS]: the gate's scale of each listed expert (ModelOpt), else 1
+#define MBOX_DONE  4672   // u32, CPU -> GPU, written last
+#define MBOX_X     4736   // f32 [MBOX_TOKENS][n_embd] input rows, then as many result rows
 // A request takes the CPU ~0.2 ms; one it has not answered in 50 ms (its
 // threads descheduled by other programs) the GPU computes itself, well
 // inside Windows' 2 s watchdog, which would reset the GPU.
@@ -1284,7 +1289,7 @@ __global__ void moe_cpu_post_kernel(
     const int n_tokens, const unsigned long long* __restrict__ gate_tab,
     const unsigned long long* __restrict__ up_tab, const unsigned long long* __restrict__ down_tab,
     const float* __restrict__ x, const int n_embd, unsigned int* __restrict__ seq, const int layer,
-    uint8_t* __restrict__ mbox) {
+    uint8_t* __restrict__ mbox, const float* __restrict__ gse) {
     AIRUN_PDL_WAIT();
     const int listed = n_list[0];
     const int slots = n_tokens * top_k;
@@ -1321,14 +1326,18 @@ __global__ void moe_cpu_post_kernel(
     volatile unsigned long long* addr = (volatile unsigned long long*)(mbox + MBOX_ADDR);
     volatile int* pe = (volatile int*)(mbox + MBOX_PE);
     volatile float* pw = (volatile float*)(mbox + MBOX_PW);
+    volatile float* gs = (volatile float*)(mbox + MBOX_GS);
     for (int s = threadIdx.x; s < slots; s += blockDim.x) {
         const int c = sidx[s] - g;
         if (c >= 0 && c < MBOX_EXPERTS) {
-            // Every slot of the expert writes the same three addresses.
+            // Every slot of the expert writes the same three addresses (and
+            // scale): the host slot an expert sits in moves with the swaps,
+            // so the CPU cannot tell the expert from its address.
             const int e = ids[s];
             addr[3 * c + 0] = gate_tab[e];
             addr[3 * c + 1] = up_tab[e];
             addr[3 * c + 2] = down_tab[e];
+            gs[c] = gse ? gse[e] : 1.0f;
             pe[s] = c;
             pw[s] = weights[s];
             sidx[s] = -2 - c;
@@ -1860,13 +1869,13 @@ airun_status airun_moe_grouped(
 airun_status airun_moe_cpu_post(const void* ids, const void* weights, void* sidx, const void* n_list,
                                 void* n_copy, int32_t keep, int32_t top_k, int32_t n_tokens, const void* gate_tab,
                                 const void* up_tab, const void* down_tab, const void* x, int32_t n_embd, void* seq,
-                                int32_t layer, void* mbox, cudaStream_t stream) {
+                                int32_t layer, void* mbox, const void* gse, cudaStream_t stream) {
     if (top_k <= 0 || n_tokens <= 0 || n_tokens > MBOX_TOKENS || n_tokens * top_k > MBOX_PAIRS
         || n_embd % 4 != 0 || keep < 0 || keep > 256) return AIRUN_ERR_BAD_ARG;
     moe_cpu_post_kernel<<<1, 256, 0, stream>>>((const int32_t*)ids, (const float*)weights, (int32_t*)sidx,
         (const int32_t*)n_list, (int32_t*)n_copy, keep, top_k, n_tokens, (const unsigned long long*)gate_tab,
         (const unsigned long long*)up_tab, (const unsigned long long*)down_tab, (const float*)x, n_embd,
-        (unsigned int*)seq, layer, (uint8_t*)mbox);
+        (unsigned int*)seq, layer, (uint8_t*)mbox, (const float*)gse);
     AIRUN_CHECK_LAUNCH();
 }
 
