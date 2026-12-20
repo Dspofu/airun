@@ -1213,8 +1213,6 @@ impl Runtime {
         -> Result<()> {
         let cfg = &self.model.config;
         let ssm = cfg.ssm.as_ref().expect("speculation runs on hybrids");
-        let silu = std::env::var("AIRUN_SSM_NO_CONV_SILU").is_err();
-        let reverse = std::env::var("AIRUN_SSM_CONV_REVERSE").is_ok();
         let (qd, kd, vd, nv) = (ssm.qkv_dim(), ssm.k_dim(), ssm.v_dim(), ssm.n_v_heads);
         {
             let st = &self.states[si];
@@ -1238,17 +1236,18 @@ impl Runtime {
                     }
                 }
             }
-            let h = st.hybrid.as_ref().expect("hybrid scratch on a hybrid model");
             for (local, sh) in st.stash.iter().enumerate() {
                 let Some(sh) = sh else { continue };
-                let Block::Linear(l) = &self.model.layers[st.layers[local]].block else { continue };
+                if !matches!(self.model.layers[st.layers[local]].block, Block::Linear(_)) {
+                    continue;
+                }
                 for (b, ((slot, _), &(m, _))) in rows.iter().zip(accept).enumerate() {
                     let LayerState::Delta { state, conv } = self.slot_state(*slot, si, local) else { continue };
                     let r = b * t;
-                    let bytes = m * qd * std::mem::size_of::<f32>();
-                    ops::copy_2d(h.qkv.as_mut_ptr(), bytes, sh.raw.offset_ptr(r * qd), bytes, bytes, 1, &st.stream)?;
-                    hybrid::causal_conv1d_ex(h.qkv.as_mut_ptr(), l.conv1d.as_ptr(), conv.as_mut_ptr(), m, qd,
-                        ssm.conv_kernel, silu, reverse, true, &st.stream)?;
+                    // The verify convolved these rows; only the history
+                    // advances, over the accepted ones (as in commit_device).
+                    hybrid::conv_state_push(sh.raw.offset_ptr(r * qd), conv.as_mut_ptr(), m, qd, ssm.conv_kernel,
+                        &st.stream)?;
                     hybrid::delta_rule_ex(state.as_mut_ptr(), sh.q.offset_ptr(r * kd), sh.k.offset_ptr(r * kd),
                         sh.v.offset_ptr(r * vd), sh.decay.offset_ptr(r * nv), sh.beta.offset_ptr(r * nv),
                         st.attn.as_mut_ptr(), m, ssm.n_k_heads, nv, ssm.head_k_dim(), ssm.head_v_dim(), true,
@@ -1504,10 +1503,9 @@ impl Runtime {
         let k = self.draft_now();
         let m = toks.len();
         let ahead = self.ple_ahead();
-        if ahead {
-            // The slots read_ahead polls; the graph's copies overwrite them.
-            self.spec.as_mut().expect("set up by spec_init").picks_host.as_mut_slice()[..k].fill(-1);
-        }
+        // The slots read_ahead and the wait below poll; the graph's copies
+        // overwrite them.
+        self.spec.as_mut().expect("set up by spec_init").picks_host.as_mut_slice()[..k].fill(-1);
         let taken = {
             let sp = self.spec.as_mut().expect("set up by spec_init");
             if sp.agraphs.len() < m {
@@ -1530,22 +1528,22 @@ impl Runtime {
         for i in 0..m + k {
             g.positions.as_mut_slice()[i] = (pos0 + i) as i32;
         }
-        // Everything after the commit runs on the output device, where the
-        // head lives. With one GPU the commit goes into the graph too; split
-        // across GPUs it touches every device, so it is queued on their own
-        // streams (no wait: each stream orders it before its next pass): the
-        // other devices' beside the drafts, the output device's after them --
-        // the drafts do not read it, and queued first it held them back
-        // ~0.15-0.25 ms a step (Qwen4-35B-A3B over two GPUs), where behind
-        // them it runs beside the next pass's first device.
+        // The drafts run on the output device, where the head lives. The
+        // commit touches every device and the drafts do not read it, so it
+        // is queued on each device's stream after this graph (no wait: each
+        // stream orders it before its next pass): the other devices' beside
+        // the drafts, the output device's right behind them. Queued first it
+        // held the drafts back -- ~0.15-0.25 ms a step over two GPUs; on one
+        // GPU the last draft, and so the read of its PLE rows, came the whole
+        // commit later. Behind them it runs while the host reads those rows
+        // and queues the verify.
         let si = self.states.len() - 1;
-        let with_commit = si == 0;
         device::set_device(self.states[si].device)?;
         let built = if g.graph.is_none() {
             // SAFETY of the capture: everything queued lives in `self` or `g`,
             // and `g` goes back into `self.spec` below.
             airun_cuda::Graph::begin_capture(&self.states[si].stream)?;
-            let queued = self.queue_advance(m, g.tokens.as_slice(), g.positions.as_slice(), with_commit);
+            let queued = self.queue_advance(m, g.tokens.as_slice(), g.positions.as_slice());
             let ended = airun_cuda::Graph::end_capture(&self.states[si].stream);
             queued.and_then(|_| Ok(ended?)).map(|gr| g.graph = Some(gr))
         } else {
@@ -1556,15 +1554,15 @@ impl Runtime {
         });
         self.spec.as_mut().expect("set up by spec_init").agraphs[m - 1] = Some(g);
         launched?;
-        if !with_commit {
-            self.commit_graphed(m, 0..si)?;
-        }
+        self.commit_graphed(m, 0..si + 1)?;
         if ahead {
             self.ple_read_ahead(prev, toks, k)?;
         }
-        self.states[si].stream.synchronize()?;
-        if !with_commit {
-            self.commit_graphed(m, si..si + 1)?;
+        // The drafts once the graph's last copy lands, the commit still
+        // running behind it; the whole stream if that copy does not show up.
+        if self.wait_pick(k - 1)?.is_none() {
+            device::set_device(self.states[si].device)?;
+            self.states[si].stream.synchronize()?;
         }
         Ok(self.sp().picks_host.as_slice()[..k].iter().map(|&t| t as u32).collect())
     }
@@ -1627,16 +1625,13 @@ impl Runtime {
         }
     }
 
-    /// The advance on the output device's stream; `with_commit` includes the
-    /// delta-net commit, which is only capturable when that is the one device.
-    fn queue_advance(&mut self, m: usize, toks: &[i32], positions: &[i32], with_commit: bool) -> Result<()> {
+    /// The advance on the output device's stream: the drafts, without the
+    /// delta-net commit (advance_graphed queues it after them).
+    fn queue_advance(&mut self, m: usize, toks: &[i32], positions: &[i32]) -> Result<()> {
         let k = self.draft_now();
         let si = self.states.len() - 1;
         let d = self.hidden_rows(&self.states[si]).1;
         let row = d * std::mem::size_of::<f32>();
-        if with_commit {
-            self.commit(m)?;
-        }
         self.stage_h(false, m)?;
         self.save_pending(m - 1)?;
         {
@@ -1838,17 +1833,19 @@ impl Runtime {
                         hcfg.count * cfg.n_embd, pc.conv_kernel, pc.ngram, &st.stream)?;
                 }
             }
-            let h = st.hybrid.as_ref().expect("hybrid scratch on a hybrid model");
             for (local, sh) in st.stash.iter().enumerate() {
                 let Some(sh) = sh else { continue };
                 let LayerState::Delta { state, conv } = &st.states[local] else { continue };
-                let Block::Linear(l) = &self.model.layers[st.layers[local]].block else { continue };
-                // The convolution's outputs land in scratch and are dropped;
-                // only its history advances.
-                copy_rows(&h.qkv, &sh.raw, m * ssm.qkv_dim(), &st.stream)?;
-                hybrid::causal_conv1d_ex(h.qkv.as_mut_ptr(), l.conv1d.as_ptr(), conv.as_mut_ptr(), m,
-                    ssm.qkv_dim(), ssm.conv_kernel, std::env::var("AIRUN_SSM_NO_CONV_SILU").is_err(),
-                    std::env::var("AIRUN_SSM_CONV_REVERSE").is_ok(), true, &st.stream)?;
+                if !matches!(self.model.layers[st.layers[local]].block, Block::Linear(_)) {
+                    continue;
+                }
+                // The verify convolved these rows and its outputs are in the
+                // stash: only the history advances, over the accepted rows,
+                // straight from the raw inputs. Re-running the convolution
+                // in place over a copy of them cost 20-45 us a layer on an
+                // RTX 5060 Ti, against ~2 us for the decode's one token.
+                hybrid::conv_state_push(sh.raw.as_ptr(), conv.as_mut_ptr(), m, ssm.qkv_dim(), ssm.conv_kernel,
+                    &st.stream)?;
                 hybrid::delta_rule_ex(state.as_mut_ptr(), sh.q.as_ptr(), sh.k.as_ptr(), sh.v.as_ptr(),
                     sh.decay.as_ptr(), sh.beta.as_ptr(), st.attn.as_mut_ptr(), m, ssm.n_k_heads,
                     ssm.n_v_heads, ssm.head_k_dim(), ssm.head_v_dim(), true, &st.stream)?;

@@ -14,6 +14,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## In progress
 
+[ ] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B NVFP4 decode on one RTX 5060 Ti 16 GB (163 of 256 experts a layer in VRAM, the rest in pinned RAM): the step ran at ~half of what its bytes allow
+  - Done: Q6_K decode kernel gives a row pair lanes for its halves only (narrow matrices left up to 62 of 64 lanes idle), decode ~+14%; `--draft`: the commit pushes each convolution history from the stashed rows instead of re-running the convolution (~1 ms a step) and runs after the drafts, so the last draft's PLE rows are read beside it (with the Q6_K kernel, `--draft 3` ~+12-17%); hc inject matrices and exactly-BF16 routers/alpha as BF16 at load, opt-in (`AIRUN_HC_INJECT_BF16=1`, `AIRUN_BF16_EXACT=1`; they lower MTP acceptance, see Warn). Left (a `--draft 3` step ~19 ms, ~2.7 ms of it GPU idle): the sampling top-k is launched after the verify's sync, one more host round trip (~0.4 ms): put `topk_rows` and its copy in the verify graph (`verify_candidates`, `verify_sharded`); host gaps between the drafts and the verify (~0.6 ms) and between the top-k and the drafts; six stash copies (memcpy nodes) per delta-net layer in the verify (~5 us a layer): one kernel; Q6_K at 4 tokens ~270 GB/s against ~320 at 1, worst on small matrices (shared expert, hc up/down, inject): fuse same-input matvecs; MoE: the empty second pass (~5.5 us a layer), router + expert scale + count in one launch (-80 launches), down kernel ~300 GB/s; PLE reads (~0.6 ms per 16 rows, the drive's latency); the draft head (64k Q8_0 rows, ~60% of a draft); top-64 sampling (~125 us); ~2400 kernels a decode step.
+
 [ ] - commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next decode over two RTX 5060 Ti, experts in RAM: per token the first GPU waits ~4 ms on the CPU experts beside ~12 ms of matvecs near DRAM bandwidth, and idles ~3.4 ms while the second GPU runs its layers
   - Left: the IQ3_XXS CPU kernel is compute-bound (codebook loads, ~64 uops a 32-weight block); ~0.4 ms a token of PLE read the GPU waits on (SSD-bound; RANDOM_ACCESS same, NO_BUFFERING 4x slower); split attention still launches 6144 mostly empty blocks (~20 us a layer); ~2000 kernels a token on the first GPU.
 
@@ -126,6 +129,12 @@ Newest first. Move an entry between sections instead of duplicating it.
   - `--draft` on qwen4exp is ignored with a note (its MTP head is not implemented).
 
 ## Warn
+
+- commit `pending` | `Dspofu` - `Claude` | With `AIRUN_HC_INJECT_BF16=1 AIRUN_BF16_EXACT=1` Qwen4-35B-A3B NVFP4's MTP drafts are accepted less often (~38% -> ~30% of drafted tokens at `--draft 3`, temperature 0.7, same binary and seeds), while plain decode stays level and token-by-token perplexity holds (5.45 against 5.48)
+  - Both are off by default until explained. Suspects: the fused hc mix (`rmsnorm_grouped_fused`) or the BF16 router at the verify's 4 tokens, or the MTP layer's IQ4_XS inject turned BF16 (the perplexity check feeds one token at a time and never runs the head). Next: each flag alone against both off, several seeds, alternated.
+
+- commit `-` | `Dspofu` - `Claude` | `airun perplexity --chunk 8 --batched` on Qwen4-35B-A3B NVFP4 (`AIRUN_MOE_OVERLAP=0`) reports a NaN perplexity; not looked into
+  - Seen with the BF16 conversions off (the default), so it predates them; scoring the same text one token at a time gives 5.48.
 
 - commit `-` | `Dspofu` - `Claude` | The memory plan leaves out the QSA indexer's per-batch scratch on Qwen4 GPUs: block scores (64 x ctx/4 floats) and the cell mask or lists (batch x max(ctx/32, top_k + ratio) words), ~80 MB a GPU at 248k context
   - `plan::scratch_bytes` counts only the indexer's queries and keys and has no context argument; on a GPU planned to the last ~100 MB of its budget the load could fail. Not changed: the user's 3-GPU layout has room for it.

@@ -1301,8 +1301,15 @@ __global__ __launch_bounds__(WIDE_THREADS) void matvec_q8_wide_multi_kernel(
 // Needs K % 256 == 0 (always, for Q6_K), xq 16-byte aligned, and a matrix that
 // starts and ends on a 4-byte boundary so the aligned words stay inside it;
 // dispatch checks.
+//
+// TPR lanes take a row pair's halves: the next power of 2 of the row's
+// halves, up to the whole block. With one pair a block, a row of 256 values
+// (2 halves, Qwen4's hyper-connection up projections) left 62 of 64 lanes
+// idle and ran at ~80 GB/s. Each lane still sums the halves it did before and
+// the lanes past the row's halves hold zeros, so the sums are bit-identical
+// to one pair a block.
 #define Q6K_WIDE_THREADS 64
-template <int R, int NT>
+template <int R, int NT, int TPR>
 __global__ __launch_bounds__(Q6K_WIDE_THREADS) void matvec_q6k_wide_kernel(
     const uint8_t* __restrict__ w,
     const block_q8a* __restrict__ xq,
@@ -1313,7 +1320,10 @@ __global__ __launch_bounds__(Q6K_WIDE_THREADS) void matvec_q6k_wide_kernel(
     const size_t row_bytes) {
     AIRUN_PDL_WAIT();
 
-    const int row0 = blockIdx.x * R;
+    static_assert(TPR >= 2 && TPR <= Q6K_WIDE_THREADS && (TPR & (TPR - 1)) == 0, "TPR: a power of 2 up to the block");
+    constexpr int G = Q6K_WIDE_THREADS / TPR;
+    const int sub = threadIdx.x % TPR;
+    const int row0 = (blockIdx.x * G + threadIdx.x / TPR) * R;
     const int halves = K / 128;
     const int groups = K / 32;
     float acc[R][NT];
@@ -1322,7 +1332,7 @@ __global__ __launch_bounds__(Q6K_WIDE_THREADS) void matvec_q6k_wide_kernel(
 #pragma unroll
         for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
 
-    for (int hb = threadIdx.x; hb < halves; hb += Q6K_WIDE_THREADS) {
+    for (int hb = sub; hb < halves; hb += TPR) {
         // Every row's words are requested before any is used (see q8_0_load).
         uint32_t rl[R][17], rh[R][9], rt[R][3], sh[R];
         float d[R];
@@ -1408,23 +1418,42 @@ __global__ __launch_bounds__(Q6K_WIDE_THREADS) void matvec_q6k_wide_kernel(
         }
     }
 
-    __shared__ float red[R][NT][Q6K_WIDE_THREADS / 32];
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    if constexpr (TPR == Q6K_WIDE_THREADS) {
+        __shared__ float red[R][NT][Q6K_WIDE_THREADS / 32];
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
 #pragma unroll
-    for (int r = 0; r < R; ++r)
+        for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const float s = warp_reduce_sum(acc[r][t]);
-            if (lane == 0) red[r][t][warp] = s;
+            for (int t = 0; t < NT; ++t) {
+                const float s = warp_reduce_sum(acc[r][t]);
+                if (lane == 0) red[r][t][warp] = s;
+            }
+        __syncthreads();
+        if (threadIdx.x < R * NT) {
+            const int r = threadIdx.x / NT, t = threadIdx.x % NT;
+            if (row0 + r < n_rows && t < n_tokens) {
+                float s = 0.0f;
+#pragma unroll
+                for (int i = 0; i < Q6K_WIDE_THREADS / 32; ++i) s += red[r][t][i];
+                y[(size_t)t * n_rows + row0 + r] = s;
+            }
         }
-    __syncthreads();
-    if (threadIdx.x < R * NT) {
-        const int r = threadIdx.x / NT, t = threadIdx.x % NT;
-        if (row0 + r < n_rows && t < n_tokens) {
-            float s = 0.0f;
+    } else {
+        // The same butterfly as warp_reduce_sum, whose steps past TPR only
+        // added the idle lanes' zeros.
 #pragma unroll
-            for (int i = 0; i < Q6K_WIDE_THREADS / 32; ++i) s += red[r][t][i];
-            y[(size_t)t * n_rows + row0 + r] = s;
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+#pragma unroll
+                for (int off = TPR / 2; off > 0; off >>= 1)
+                    acc[r][t] += __shfl_xor_sync(0xffffffff, acc[r][t], off);
+        if (sub == 0) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int t = 0; t < NT; ++t)
+                    if (row0 + r < n_rows && t < n_tokens) y[(size_t)t * n_rows + row0 + r] = acc[r][t];
         }
     }
 }
@@ -3243,13 +3272,27 @@ airun_status airun_matvec_q8(
             (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, (size_t)row_bytes);
     } else if (n_tokens <= 8 && type_id == AIRUN_TYPE_Q6_K && q6k_wide_ok(w, xq, k, n_rows, row_bytes)) {
         constexpr int R = 2;
-        const int blocks = (n_rows + R - 1) / R;
-#define Q6K_LAUNCH(NT) matvec_q6k_wide_kernel<R, NT><<<blocks, Q6K_WIDE_THREADS, 0, stream>>>( \
+        // Lanes per row pair: the next power of 2 of its halves (see the kernel).
+        const int halves = k / 128;
+        int tpr = 2;
+        while (tpr < halves && tpr < Q6K_WIDE_THREADS) tpr *= 2;
+        const int rows_per_block = Q6K_WIDE_THREADS / tpr * R;
+        const int blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+#define Q6K_LAUNCH(NT, TPR) matvec_q6k_wide_kernel<R, NT, TPR><<<blocks, Q6K_WIDE_THREADS, 0, stream>>>( \
             (const uint8_t*)w, (const block_q8a*)xq, (float*)y, k, n_rows, n_tokens, (size_t)row_bytes)
-        if (n_tokens == 1) Q6K_LAUNCH(1);
-        else if (n_tokens == 2) Q6K_LAUNCH(2);
-        else if (n_tokens <= 4) Q6K_LAUNCH(4);
-        else Q6K_LAUNCH(8);
+#define Q6K_TPR(NT) switch (tpr) {                    \
+            case 2: Q6K_LAUNCH(NT, 2); break;          \
+            case 4: Q6K_LAUNCH(NT, 4); break;          \
+            case 8: Q6K_LAUNCH(NT, 8); break;          \
+            case 16: Q6K_LAUNCH(NT, 16); break;        \
+            case 32: Q6K_LAUNCH(NT, 32); break;        \
+            default: Q6K_LAUNCH(NT, Q6K_WIDE_THREADS); \
+        }
+        if (n_tokens == 1) Q6K_TPR(1)
+        else if (n_tokens == 2) Q6K_TPR(2)
+        else if (n_tokens <= 4) Q6K_TPR(4)
+        else Q6K_TPR(8)
+#undef Q6K_TPR
 #undef Q6K_LAUNCH
     } else if (n_tokens == 1 && !getenv("AIRUN_Q8_DECODE_MULTI")) {
         const int warps = (n_rows + ROWS_PER_WARP - 1) / ROWS_PER_WARP;

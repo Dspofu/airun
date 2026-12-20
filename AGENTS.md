@@ -224,7 +224,14 @@ Every one of these has already produced a wrong conclusion here.
   reference), except NVFP4 and Q6_K, which take the integer path at every
   size (`KernelType::prefers_q8_decode`): at 4.5–6.5 bits the f32 vector each
   warp rereads weighs more than the weights. `AIRUN_Q6K_F32_DECODE=1` puts
-  Q6_K back on f32. The IQ types and Q2_0 take dp4a up to 63 tokens
+  Q6_K back on f32. Q6_K at 1–8 tokens runs `matvec_q6k_wide_kernel`: a
+  thread takes half a superblock (aligned word loads, every byte read once),
+  and a row pair takes as many lanes of the 64-thread block as its halves
+  rounded up to a power of 2, the rest of the block taking more pairs. With a
+  pair a block, Qwen4's rank-256 hyper-connection up projections (2 halves)
+  left 62 of 64 lanes idle at ~80 GB/s; shared, Qwen4-35B-A3B NVFP4 on one GPU
+  decodes ~14% faster, bit-identical. `AIRUN_NO_Q6K_WIDE=1` keeps the
+  per-group kernels. The IQ types and Q2_0 take dp4a up to 63 tokens
   (`AIRUN_FOR_EACH_Q8_DECODE_ONLY_TYPE`, `Q8_DECODE_ONLY_MAX`), in passes of
   up to 8. Their f32 kernel was compute-bound on the grid lookups, and a 27B
   IQ2_M in VRAM ran several times slower on it. From 64 tokens the grid
@@ -826,7 +833,11 @@ Every one of these has already produced a wrong conclusion here.
 - The head is block `n_run_layers()` (`block_count` counts it), or a separate
   `mtp-*.gguf` (`--mtp`). The verify runs the delta-net without writing state
   (`DeltaStash`) and `commit` pushes only the accepted tokens
-  (`test_delta_defer` requires bit equality). The verify replays per GPU in
+  (`test_delta_defer` requires bit equality): the delta rule over them, and
+  each convolution's history straight from the stashed raw rows
+  (`conv_state_push`; re-running the convolution in place over a copy of
+  them, its outputs dropped, cost 20–45 µs a layer, ~1 ms a step on
+  Qwen4-35B-A3B). The verify replays per GPU in
   the decode step's pieces (`ShardedVerifyGraph`, one GPU included; as one
   graph a GPU, the first waited ~3.4 ms of every verify for the host to submit
   all of it; `AIRUN_NO_VERIFY_SHARD_GRAPHS=1` issues a split verify launch by
@@ -834,10 +845,14 @@ Every one of these has already produced a wrong conclusion here.
   graph on the output GPU; while it drafts, the host reads the next verify's
   PLE rows (`ple_read_ahead`: the main model's token at once, each draft but
   the last as the graph copies it out), so the verify reads only the last
-  draft's (~1.5% of a step on new text, `AIRUN_NO_PLE_AHEAD=1`). Split, the
-  commit is a graph per GPU on its own stream: the other GPUs' beside the
-  drafts, the output GPU's queued after them (the drafts do not read it;
-  queued first it held them back ~0.15–0.25 ms a step).
+  draft's (~1.5% of a step on new text, `AIRUN_NO_PLE_AHEAD=1`). The commit
+  is a graph per GPU on its own stream, queued after the advance (the drafts
+  do not read it): the other GPUs' beside the drafts, the output GPU's
+  behind them. The host goes on once the last draft's copy lands, so that
+  draft's PLE rows are read while the commit and the verify's first layer
+  run. Queued first, the commit held the drafts back: ~0.15–0.25 ms a step
+  over two GPUs, and on one GPU the last PLE read came the whole commit
+  later.
 - **With temperature** (`Sampler::sample_draft`): the draft is accepted with
   the probability the sampling chain gives it, else the token comes from the
   distribution without it. Mirostat has no MTP.
@@ -1080,6 +1095,12 @@ built for it work unchanged:
     back mid-pass; every graph path, MTP's verify, head and advance included,
     checks `Runtime::uploads_experts` (otherwise CUDA error 900/901 on the
     first draft, seen on one GPU where the experts stream from the file).
+21. **The default `perplexity` never runs the MTP path.** It feeds the text
+    one token at a time through the main model only; a change that reaches
+    the verify's few-token kernels or the MTP head needs a `--draft`
+    acceptance check too (same binary and seeds, variants alternated).
+    Converting the hc inject matrices and routers to BF16 held perplexity and
+    cut Qwen4-35B-A3B NVFP4's draft acceptance by about a fifth.
 
 ---
 
@@ -1119,6 +1140,11 @@ Measured; do not repeat without a new reason.
 - Expert prefetch before the FFN (`AIRUN_EXPERT_PREFETCH=1`): predicts 72% of
   copies but the copies beside attention slow the other kernels.
 - A Q8_0 copy of a Q5_K output head for MTP (more bytes, not fewer).
+- A 32k draft vocabulary for Qwen4-35B-A3B NVFP4 (`AIRUN_DRAFT_VOCAB`; 64k by
+  default): within noise on prose.
+- Holding `matvec_q6k_wide_kernel`'s 4-token variant to 96 registers with
+  `__launch_bounds__` minimum blocks: its accumulators spill to the stack and
+  it ran ~20x slower.
 - Longer drafts than 4–5 (acceptance falls, the multi-token kernel takes 8).
 - MTP with MoE experts in RAM.
 - A raised CPU spin wait (`AIRUN_CPU_SPIN_US`): spinning threads starve the

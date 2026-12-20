@@ -711,6 +711,17 @@ airun_status airun_causal_conv1d_oop(
     AIRUN_CHECK_LAUNCH();
 }
 
+// The history after `n_tokens` inputs, without the convolution: a
+// speculative commit's outputs were computed by the verify and are dropped.
+airun_status airun_conv_state_push(const void* x, void* state, int32_t n_tokens, int32_t channels,
+    int32_t kernel, cudaStream_t stream) {
+    if (n_tokens <= 0 || channels <= 0) return AIRUN_OK;
+    if (kernel < 1 || kernel > 8) return AIRUN_ERR_BAD_ARG;
+    conv_state_push_kernel<<<(channels + 255) / 256, 256, 0, stream>>>(
+        (const float*)x, (float*)state, n_tokens, channels, kernel);
+    AIRUN_CHECK_LAUNCH();
+}
+
 airun_status airun_l2norm(
     void* x, int32_t rows, int32_t head_dim, float eps, cudaStream_t stream) {
 

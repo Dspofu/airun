@@ -671,6 +671,9 @@ measured again after the 2026-09-26 fix and is the best.
 | `AIRUN_EMBED_ON_GPU=1` | Keeps the embedding table in VRAM. By default it stays in pinned RAM (as in llama.cpp) when not tied to the output head: ~0.8 GiB less on a 250k vocabulary. |
 | `AIRUN_NO_FP4=1` | NVFP4 prefill on the int8 MMQ (8-bit activations) instead of Blackwell's FP4 tensor cores (4-bit activations). Slower, slightly more exact. |
 | `AIRUN_NO_Q8_WIDE=1` | NVFP4 decode and verify go back to the one-warp-per-four-rows kernels. |
+| `AIRUN_NO_Q6K_WIDE=1` | Q6_K decode and verify (1–8 tokens) go back to the per-group kernels instead of the one that takes half a superblock a thread. |
+| `AIRUN_HC_INJECT_BF16=1` | Converts a quantized hyper-connection inject matrix to BF16 at load, so a step of up to 64 tokens takes it inside the norm's launch instead of a matvec and two quantizes of its own (80 launches a token fewer on Qwen4-35B-A3B NVFP4). Off by default: with `AIRUN_BF16_EXACT=1` too, that model's MTP drafts were accepted about a fifth less often (see Tasks.md, Warn). |
+| `AIRUN_BF16_EXACT=1` | Uploads the F32 MoE routers and delta-net alpha projections as BF16 when every value already is one: the same values in half the bytes, on a faster kernel. Off by default (see `AIRUN_HC_INJECT_BF16`). |
 | `AIRUN_NO_Q8_MULTI=1` | Batches of 2–8 tokens go back to the tiled kernel instead of the one that decodes each group once for all tokens. |
 | `AIRUN_SPEC_TIMING=1` | Prints the mean verify, commit and draft time per speculative step. |
 | `AIRUN_MATVEC_F32=1` | Every matvec on the exact f32 path (the reference one). Without it, decode is already exact; small batches use dp4a over Q8 activations and large ones int8 tensor cores (MMQ) — both validated in the selftest by a backward error bound and end to end by perplexity. Use it when "identical to the reference" matters more than speed. |

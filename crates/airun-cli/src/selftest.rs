@@ -549,8 +549,12 @@ fn test_matvec_q8(device: i32, stream: &Stream, report: &mut Report) -> Result<(
     // at 256, 16 at 512); 96 rows are too few to fill a GPU with the warp
     // kernel, so K = 2048 and 4096 take matvec_q8_narrow_kernel (64 and 128
     // threads a row) and K = 1024 keeps matvec_q8_multi_kernel.
+    // Q6_K's decode kernel gives a row pair 2 lanes at K = 256, 16 at 2048 and
+    // the whole block from 8192 (its shared-memory sum); 96 rows leave the
+    // 64-row blocks of K = 256 half filled.
     for (n_tokens, k) in [(1usize, 512usize), (3, 512), (8, 512), (12, 512), (16, 512), (100, 512), (100, 544), (300, 512),
-                          (1, 17408), (3, 17408), (3, 256), (3, 1024), (3, 2048), (5, 4096)] {
+                          (1, 17408), (3, 17408), (3, 256), (3, 1024), (3, 2048), (5, 4096),
+                          (1, 256), (1, 2048), (1, 8192)] {
     let odd_k = k == 544;
     for &ty in TYPES {
         let kty = ops::KernelType(ty.id() as i32);
@@ -1387,13 +1391,28 @@ fn test_delta_defer(device: i32, stream: &Stream, report: &mut Report) -> Result
         && x.to_vec(stream)?[..M * CH] == x_ref.to_vec(stream)?[..M * CH];
     let scratch = DeviceBuffer::<f32>::new(device, N * NV * DV)?;
     delta(&s, &scratch, M, true)?;
+    // The commit advances the history from the raw rows without convolving
+    // (spec::commit_device).
     let x2 = up(&raw)?;
-    conv(&x2, &h, M, true)?;
+    airun_cuda::hybrid::conv_state_push(x2.as_ptr(), h.as_mut_ptr(), M, CH, KER, stream)?;
     let same_state = s.to_vec(stream)? == s_ref.to_vec(stream)? && h.to_vec(stream)? == h_ref.to_vec(stream)?;
 
     report.case("delta rule + conv: verify leaves state, commit replays it",
         format!("state untouched {untouched}, history untouched {hist_untouched}, outputs equal {same_out},                  committed state equal {same_state}"),
         untouched && hist_untouched && same_out && same_state);
+
+    // The pushed history against the in-place convolution's, for fewer rows
+    // than the history holds (part of the old one stays) and for more.
+    let mut pushed_equal = true;
+    for m in 1..=N {
+        let (xa, ha) = (up(&raw)?, up(&hist0)?);
+        conv(&xa, &ha, m, true)?;
+        let (xb, hb) = (up(&raw)?, up(&hist0)?);
+        airun_cuda::hybrid::conv_state_push(xb.as_ptr(), hb.as_mut_ptr(), m, CH, KER, stream)?;
+        pushed_equal &= ha.to_vec(stream)? == hb.to_vec(stream)?;
+    }
+    report.case("conv history push equals the in-place convolution's, 1-4 rows",
+        format!("bit-equal {pushed_equal}"), pushed_equal);
     Ok(())
 }
 

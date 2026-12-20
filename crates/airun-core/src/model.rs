@@ -1128,7 +1128,11 @@ impl Model {
                 let need: usize = gguf.tensors().iter()
                     .filter(|t| t.name.starts_with(&prefix) && !t.name.contains("_exps.")).map(|t| {
                     let ffn = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"].iter().any(|s| t.name.ends_with(s));
-                    let bytes = t.nbytes as usize;
+                    let bytes = if hc_inject_to_bf16(t) || bf16_exact(gguf, t) {
+                        t.n_elements() as usize * 2
+                    } else {
+                        t.nbytes as usize
+                    };
                     // A fused tensor loads as two parts, each 256-aligned.
                     let parts = if ["attn_qkv_gate.weight", "ssm_beta_alpha.weight", "_down_inject.weight"].iter().any(|s| t.name.ends_with(s)) {
                         2
@@ -1171,7 +1175,7 @@ impl Model {
                         cursor.set(cursor.get() + len.div_ceil(256) * 256);
                         Ok(t)
                     }
-                    None => load_packed(gguf, n, dev, stream, &config),
+                    None => load_bf16_exact(gguf, n, dev, stream, &config),
                 }
             };
 
@@ -1357,11 +1361,83 @@ fn load_hc_mix(gguf: &Arc<GgufFile>, prefix: &str, dev: i32, stream: &Stream, co
         down: load_hc_matrix(gguf, &format!("{prefix}_down.weight"), dev, stream, config)?,
         up: load_hc_matrix(gguf, &format!("{prefix}_up.weight"), dev, stream, config)?,
         inject: if inject {
-            Some(load_packed(gguf, &format!("{prefix}_inject.weight"), dev, stream, config)?)
+            Some(load_hc_inject(gguf, &format!("{prefix}_inject.weight"), dev, stream, config)?)
         } else {
             None
         },
     })
+}
+
+/// A hyper-connection inject matrix (`hc` rows of `hc * d`), converted to
+/// BF16 at load when stored quantized: a mix of a few tokens (decode, MTP
+/// verify and drafts) then takes it inside its norm's launch
+/// (rmsnorm_grouped_fused_kernel reads BF16) instead of a four-row matvec of
+/// its own and two quantizes, 80 launches a token on Qwen4-35B-A3B NVFP4,
+/// whose injects are Q6_K. Off unless AIRUN_HC_INJECT_BF16=1: on that model,
+/// with AIRUN_BF16_EXACT=1 too, plain decode stayed level and perplexity
+/// held, but the MTP drafts were accepted about a fifth less often
+/// (`--draft 3`), for a cause not yet found.
+fn load_hc_inject(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, config: &Config) -> Result<GpuTensor> {
+    let info = tensor_info(gguf, name, &config.arch_name)?;
+    if !hc_inject_to_bf16(info) {
+        return load_packed(gguf, name, dev, stream, config);
+    }
+    requantize(gguf, info, airun_gguf::GgmlType::BF16, 1.0, dev, stream)
+        .or_else(|_| load_packed(gguf, name, dev, stream, config))
+}
+
+/// An F32 matrix whose every value is a BF16 (a converter widened a BF16
+/// checkpoint), uploaded as BF16: the same values in half the bytes, which a
+/// decode reads with a kernel that keeps every lane busy (the F32 one gave a
+/// 2048-wide row's 64 groups to 128 threads). Taken for the MoE router and the
+/// delta-net alpha projection. Off unless AIRUN_BF16_EXACT=1 (see
+/// [`load_hc_inject`] for why).
+fn load_bf16_exact(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, config: &Config) -> Result<GpuTensor> {
+    let info = tensor_info(gguf, name, &config.arch_name)?;
+    if !bf16_exact(gguf, info) {
+        return load_packed(gguf, name, dev, stream, config);
+    }
+    let src = gguf.tensor_bytes(info)?;
+    let half: Vec<u8> = src.chunks_exact(4).flat_map(|b| [b[2], b[3]]).collect();
+    gguf.release_bytes(src);
+    let (k, rows) = (info.row_size() as usize, info.n_rows() as usize);
+    Ok(GpuTensor {
+        data: upload_packed(dev, &half, stream)?,
+        host_experts: None,
+        mapped: None,
+        ty: airun_gguf::GgmlType::BF16,
+        k,
+        rows,
+        row_bytes: 2 * k,
+        expert_stride: 0,
+        n_experts: 1,
+        device: dev,
+        global_scale: 1.0,
+        expert_scale: None,
+        ram: None,
+    })
+}
+
+/// Whether [`load_bf16_exact`] takes this tensor: a 2-D F32 matrix of one of
+/// the names it serves, each value's low 16 bits zero.
+fn bf16_exact(gguf: &GgufFile, info: &airun_gguf::TensorInfo) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("AIRUN_BF16_EXACT").is_ok_and(|v| v.trim() == "1"))
+        || info.ty != airun_gguf::GgmlType::F32 || info.dims.len() != 2 || info.row_size() % 8 != 0
+        || !["ffn_gate_inp.weight", "ssm_alpha.weight"].iter().any(|s| info.name.ends_with(s)) {
+        return false;
+    }
+    let Ok(src) = gguf.tensor_bytes(info) else { return false };
+    src.chunks_exact(4).all(|b| b[0] == 0 && b[1] == 0)
+}
+
+/// Whether [`load_hc_inject`] converts this tensor to BF16 (the layer arena
+/// counts it at that size).
+fn hc_inject_to_bf16(info: &airun_gguf::TensorInfo) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AIRUN_HC_INJECT_BF16").is_ok_and(|v| v.trim() == "1"))
+        && info.name.ends_with("_inject.weight") && !info.name.ends_with("_down_inject.weight")
+        && info.ty != airun_gguf::GgmlType::BF16 && info.dims.len() == 2
 }
 
 /// A hyper-connection mix matrix; a BF16 one is converted to Q8_0 at load:
@@ -1582,7 +1658,7 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
                 }
             };
             FfnWeights::Moe {
-                router: load_packed(gguf, &name("ffn_gate_inp.weight"), dev, stream, config)?,
+                router: load_bf16_exact(gguf, &name("ffn_gate_inp.weight"), dev, stream, config)?,
                 gate_exps: experts("ffn_gate_exps.weight")?,
                 up_exps: experts("ffn_up_exps.weight")?,
                 down_exps: experts("ffn_down_exps.weight")?,

@@ -39,6 +39,9 @@ unsafe extern "C" {
         state: *mut c_void, n_tokens: i32, channels: i32, kernel: i32, apply_silu: i32,
         reverse: i32, keep_state: i32, stream: ffi::Stream) -> Status;
 
+    fn airun_conv_state_push(x: *const c_void, state: *mut c_void, n_tokens: i32, channels: i32, kernel: i32,
+        stream: ffi::Stream) -> Status;
+
     fn airun_delta_gates(
         a: *const c_void,
         b: *const c_void,
@@ -321,6 +324,24 @@ pub fn causal_conv1d_oop(x: *const c_void, out: *mut c_void, weight: *const c_vo
     }
     #[cfg(not(airun_cuda))]
     needs_cuda!(x, out, weight, state, n_tokens, channels, apply_silu, reverse, keep_state, stream)
+}
+
+/// Advances a convolution's history by `n_tokens` inputs of `x` (the last
+/// `kernel - 1` of them, reaching into the old history when fewer arrived)
+/// without convolving: what [`causal_conv1d_ex`] with `keep_state` leaves in
+/// `state`, bit for bit.
+pub fn conv_state_push(x: *const c_void, state: *mut c_void, n_tokens: usize, channels: usize, kernel: usize,
+    stream: &Stream) -> Result<()> {
+    if !(1..=8).contains(&kernel) {
+        return Err(bad_arg(format!("convolution kernel width {kernel} is outside the supported 1..=8")));
+    }
+    #[cfg(airun_cuda)]
+    // SAFETY: x holds n_tokens * channels floats; state channels * (kernel - 1).
+    unsafe {
+        ffi::check(airun_conv_state_push(x, state, n_tokens as i32, channels as i32, kernel as i32, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(x, state, n_tokens, channels, stream)
 }
 
 /// Normalizes each of `rows` vectors of `head_dim` to unit length.
