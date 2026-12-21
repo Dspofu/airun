@@ -22,7 +22,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | On one GPU behind a slow host link (PCIe x1, ~0.9 GB/s), adaptive expert residency made decode 3-4x slower: prompt passes fed the swap scores, so the first decode rebalances copied ~900 experts across the link on the step's path
+[X] - commit `970550b` | `Dspofu` - `Claude` | On one GPU behind a slow host link (PCIe x1, ~0.9 GB/s), adaptive expert residency made decode 3-4x slower: prompt passes fed the swap scores, so the first decode rebalances copied ~900 experts across the link on the step's path
   - Prompt passes stay out of the swap scores (still in the routing profile and hit stats); a swap needs a score gap that pays its copy at the measured swap bandwidth against a miss's measured cost (CPU or link), the old margin as a floor. Qwen4-35B-A3B NVFP4 on the x1 GPU: code prompt decode ~27 -> ~89 tok/s, `--draft 3` ~50 -> ~118-139, `serve --parallel 4` ~71 -> ~100; the x8 GPU ~80 -> ~92 (code), chat and two GPUs level. `AIRUN_PROMPT_SCORES=1 AIRUN_NO_SWAP_COST=1` restore the old rule. Left: a last prompt chunk of <=16 tokens counts as decode; the ~10 ms rebalance waits on the running step (`counts.to_vec`), make it an async copy.
 
 [X] - commit `b512ad1` | `Dspofu` - `Claude` | Every rebuild took minutes: `release` runs fat LTO on one codegen unit (a one-line Rust edit ~100 s) and `build.rs` recompiled every `.cu` when any kernel file changed (~75 s, bound by `matmul.cu`)
