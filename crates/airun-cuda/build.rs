@@ -150,6 +150,10 @@ fn main() {
     jobs.push((fp4_src, fp4_obj.clone(), fp4));
 
     let objects: Vec<PathBuf> = jobs.iter().map(|(_, obj, _)| obj.clone()).collect();
+    // Cargo reruns this script when any file under kernels/ changes, so only
+    // the units whose source, headers or command changed are compiled again.
+    let headers = newest_header(&kernels_dir);
+    jobs.retain(|(src, obj, cmd)| !up_to_date(src, obj, cmd, headers));
     compile_parallel(jobs, &nvcc);
 
     let (fp4_objs, kernel_objs): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -366,11 +370,18 @@ fn compile_parallel(mut jobs: Vec<(PathBuf, PathBuf, Command)>, nvcc: &Path) {
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                let Some((src, _obj, cmd)) = queue.lock().unwrap().next() else { break };
+                let Some((src, obj, cmd)) = queue.lock().unwrap().next() else { break };
                 let name = src.file_name().unwrap().to_string_lossy().into_owned();
                 let start = std::time::Instant::now();
+                let stamp = stamp_path(&obj);
+                let line = command_line(&cmd);
+                // A unit that fails (or is interrupted) leaves no stamp, so it is built again.
+                let _ = std::fs::remove_file(&stamp);
                 match run_nvcc(cmd, nvcc) {
-                    Ok(()) => println!("nvcc {name}: {:.1}s", start.elapsed().as_secs_f32()),
+                    Ok(()) => {
+                        let _ = std::fs::write(&stamp, line);
+                        println!("nvcc {name}: {:.1}s", start.elapsed().as_secs_f32())
+                    }
                     Err(log) => {
                         for line in log.lines() {
                             println!("cargo:warning=nvcc {name}: {line}");
@@ -389,6 +400,54 @@ fn compile_parallel(mut jobs: Vec<(PathBuf, PathBuf, Command)>, nvcc: &Path) {
             failed.join(", ")
         );
     }
+}
+
+/// The file beside an object that records the nvcc command it was built with.
+fn stamp_path(obj: &Path) -> PathBuf {
+    let mut s = obj.as_os_str().to_owned();
+    s.push(".cmd");
+    PathBuf::from(s)
+}
+
+/// nvcc's program, arguments and environment overrides, as one comparable string.
+fn command_line(cmd: &Command) -> String {
+    let mut s = format!("{:?}", cmd.get_program());
+    for a in cmd.get_args() {
+        s.push_str(&format!(" {a:?}"));
+    }
+    for (k, v) in cmd.get_envs() {
+        s.push_str(&format!(" env {k:?}={v:?}"));
+    }
+    s
+}
+
+/// Modification time of the newest header (.cuh) under `dir`. Every unit
+/// includes some of them, so a changed header rebuilds all units.
+fn newest_header(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "cuh") {
+                let t = e.metadata().and_then(|m| m.modified()).ok();
+                newest = newest.max(t);
+            }
+        }
+    }
+    newest
+}
+
+/// Whether `obj` was built by this same command and is newer than its source
+/// and every header.
+fn up_to_date(src: &Path, obj: &Path, cmd: &Command, headers: Option<std::time::SystemTime>) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let (Some(o), Some(s)) = (modified(obj), modified(src)) else { return false };
+    let same_cmd = std::fs::read_to_string(stamp_path(obj)).is_ok_and(|l| l == command_line(cmd));
+    same_cmd && o >= s && headers.is_none_or(|h| o >= h)
 }
 
 /// Packs compiled objects into a static library (nvcc drives lib.exe / ar).

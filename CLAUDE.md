@@ -49,6 +49,9 @@ procedure. This file is only the summary.
 - During development, build only for your GPU:
   `$env:AIRUN_CUDA_ARCHS="120"` (or `"86,120"`, etc.). Remove it for the final
   build.
+- While iterating, `cargo build --profile dev-fast` (binary in
+  `target/dev-fast/`) rebuilds a small Rust edit in seconds; measure and
+  commit with `--release` ([AGENTS.md §5](AGENTS.md#5-how-to-verify-your-work)).
 
 GPUs of different generations in the same PC work together; without P2P
 between the cards, copies between GPUs go through RAM.

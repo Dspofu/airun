@@ -138,6 +138,16 @@ cargo build --release
 
 On Windows the binary is `.\target\release\airun.exe`.
 
+**Iterate with `--profile dev-fast`, measure and commit with `release`.**
+`release` uses fat LTO and one codegen unit, so any Rust change recompiles
+the whole program on one core. `dev-fast` (binary in `target/dev-fast/`)
+keeps `-O3` without LTO, with parallel and incremental codegen: a small Rust
+edit rebuilds in seconds, and its CPU-side code (CPU experts, sampler) runs a
+few percent slower. Kernels are the same in both. `build.rs` recompiles only
+the `.cu` units whose source or nvcc command changed (a stamp `<obj>.cmd`
+beside each object); a changed `.cuh` rebuilds them all. `matmul.cu` is the
+longest unit.
+
 If the selftest passes but generation turns to garbage, the bug is in the
 *runtime* (order of operations, KV cache format, RoPE), not in the kernels.
 
