@@ -633,6 +633,13 @@ impl CpuExperts {
         })
     }
 
+    /// The measured CPU time, in ns, of one decode miss: an expert of a
+    /// request and its one (token, expert) pair; 0 before it is measured.
+    pub fn miss_ns(&self) -> f32 {
+        f32::from_bits(self.shared.word(EXPERT_NS).load(Ordering::Relaxed))
+            + f32::from_bits(self.shared.word(PAIR_NS).load(Ordering::Relaxed))
+    }
+
     /// Whether model layer `layer`'s host-side experts go through here.
     pub fn serves(&self, layer: usize) -> bool {
         self.serves.get(layer).copied().unwrap_or(false)

@@ -341,6 +341,14 @@ struct MoeScratch {
     stage: Option<([DeviceBuffer<u8>; 3], DeviceBuffer<i32>, DeviceBuffer<i32>, DeviceBuffer<i32>)>,
     /// ... and the routed experts found in VRAM vs in host memory.
     mapped_hits: std::cell::Cell<(u64, u64)>,
+    /// ... the counts of prompt passes, kept out of `scores` (see
+    /// `CountFlush`) ...
+    flush: Option<std::cell::RefCell<CountFlush>>,
+    /// ... and what a swap costs: ns per byte of the expert moved in, from
+    /// the link's measured copy speed until the swaps time themselves (and
+    /// whether they have), and the two events that time them.
+    link_ns: std::cell::Cell<Option<(f64, bool)>>,
+    swap_events: Option<(airun_cuda::Event, airun_cuda::Event)>,
     /// Expert-major batches (see hybrid::moe_grouped): per-expert counts,
     /// offsets, the sorted pairs, and per-pair down projections.
     /// (counts, offsets, perm, ypair, fp16 activations) of the expert-major batch path.
@@ -359,6 +367,50 @@ struct MoeScratch {
     /// With mapped experts: a decode token's host-side experts multiplied on
     /// the CPU (moe_cpu.rs) instead of copied into `stage`.
     cpu: Option<crate::moe_cpu::CpuExperts>,
+}
+
+/// Routing counts copied out of a GPU's `counts` at the edges of each prompt
+/// pass, so a rebalance tells the prompt's routing (into the profile and the
+/// hit rate only) from the decode's (also into `scores`). The copies are
+/// queued on the GPU's stream and read after the rebalance's synchronization:
+/// successive prompt chunks still overlap across GPUs.
+///
+/// A prompt routes unlike the reply that follows it (2.5k tokens of code on
+/// Qwen4-35B-A3B NVFP4 took the decode's misses from ~7% to 11-15%), and its
+/// counts, a few hundred routings an expert, outweighed the decode's for
+/// dozens of rebalances: the first decode windows chose ~900 swaps, which on
+/// a GPU with a PCIe x1 link held decode at ~25 tok/s against ~85.
+struct CountFlush {
+    /// FLUSH_SLOTS copies of `counts`.
+    slots: airun_cuda::PinnedBuffer<u32>,
+    /// Per queued copy, whether it was a prompt pass's.
+    prompt: Vec<bool>,
+    len: usize,
+    /// The copies read so far, split by kind.
+    decode_sum: Vec<u32>,
+    prompt_sum: Vec<u32>,
+}
+
+/// Copies of `counts` a rebalance window holds before one is read early.
+const FLUSH_SLOTS: usize = 16;
+
+impl CountFlush {
+    fn new(len: usize) -> Result<Self> {
+        Ok(Self { slots: airun_cuda::PinnedBuffer::new(FLUSH_SLOTS * len)?, prompt: Vec::with_capacity(FLUSH_SLOTS),
+            len, decode_sum: vec![0; len], prompt_sum: vec![0; len] })
+    }
+
+    /// Adds the queued copies to the sums; the stream that wrote them must be
+    /// synchronized.
+    fn drain(&mut self) {
+        for (i, &p) in self.prompt.iter().enumerate() {
+            let sum = if p { &mut self.prompt_sum } else { &mut self.decode_sum };
+            for (d, &s) in sum.iter_mut().zip(&self.slots.as_slice()[i * self.len..(i + 1) * self.len]) {
+                *d = d.saturating_add(s);
+            }
+        }
+        self.prompt.clear();
+    }
 }
 
 /// A rebalance's expert moves as two batched launches: every swap as one
@@ -1284,6 +1336,11 @@ pub struct Runtime {
     /// run a forward pass (see `run_swaps`).
     pending_swaps: std::collections::VecDeque<(usize, usize, usize, usize)>,
     swap_share: usize,
+    /// Set by a prompt pass for the rebalance that follows it (see
+    /// `CountFlush`).
+    prompt_pass: bool,
+    /// Whether the GPUs' `counts` hold decode passes not yet copied out.
+    counts_decode: bool,
     /// Rebalances so far; every PROFILE_SAVE_EVERY of them saves the profile.
     rebalances: usize,
     /// Experts in the KV cache's unused rows (see kv_loan.rs).
@@ -1500,6 +1557,17 @@ impl Runtime {
                         None
                     },
                     mapped_hits: std::cell::Cell::new((0, 0)),
+                    flush: if mapped_layers > 0 && prompts_off_board() {
+                        Some(std::cell::RefCell::new(CountFlush::new(mapped_layers * moe.n_experts)?))
+                    } else {
+                        None
+                    },
+                    link_ns: std::cell::Cell::new(None),
+                    swap_events: if mapped_layers > 0 {
+                        Some((airun_cuda::Event::new()?, airun_cuda::Event::new()?))
+                    } else {
+                        None
+                    },
                     grouped: if b >= MOE_MMQ_MIN {
                         Some((DeviceBuffer::new(dev, moe.n_experts)?, DeviceBuffer::new(dev, moe.n_experts + 1)?,
                               DeviceBuffer::new(dev, b * moe.n_experts_used)?,
@@ -1783,6 +1851,8 @@ impl Runtime {
             since_rebalance: 0,
             pending_swaps: std::collections::VecDeque::new(),
             swap_share: 0,
+            prompt_pass: false,
+            counts_decode: false,
             rebalances: 0,
             loan: None,
         };
@@ -2300,27 +2370,59 @@ impl Runtime {
     /// layers accumulated on the device. Every few forward passes it reads the
     /// counts back (a synchronization) and chooses the swaps; they then run a
     /// share a pass ([`Self::run_swaps`]), each moving three experts each way
-    /// across PCIe.
+    /// across PCIe. A prompt pass sets `prompt_pass` first: its counts go
+    /// into the routing profile and the hit rate, not into the scores the
+    /// swaps are chosen by (see `CountFlush`).
     pub(crate) fn rebalance_experts(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.prompt_pass) {
+            self.flush_counts(true)?;
+        } else {
+            self.counts_decode = true;
+        }
         self.since_rebalance += 1;
         if self.since_rebalance < rebalance_every() {
             return self.run_swaps();
         }
         self.since_rebalance = 0;
+        self.counts_decode = false;
         self.rebalances += 1;
         let max_swaps = max_swaps();
         let Some(ne) = self.model.config.moe.as_ref().map(|m| m.n_experts) else { return Ok(()) };
         let timing = host_timing().then(std::time::Instant::now);
+        let cost = swap_cost();
         // Swaps the last rebalance left are chosen again from the new scores.
         let mut queue = std::collections::VecDeque::new();
         for (si, st) in self.states.iter().enumerate() {
             let Some(m) = &st.moe else { continue };
             let (Some(counts), Some(_)) = (&m.counts, &m.staging) else { continue };
             device::set_device(st.device)?;
-            let host = counts.to_vec(&st.stream)?;
+            // The decode passes since the last copy, then those copied out
+            // around prompt passes.
+            let mut host = counts.to_vec(&st.stream)?;
             counts.fill_zero(&st.stream)?;
+            let prompt_host = match &m.flush {
+                Some(f) => {
+                    let mut f = f.borrow_mut();
+                    f.drain();
+                    for (d, s) in host.iter_mut().zip(f.decode_sum.iter_mut()) {
+                        *d = d.saturating_add(std::mem::take(s));
+                    }
+                    f.prompt_sum.iter().any(|&x| x > 0).then(|| {
+                        let len = f.len;
+                        std::mem::replace(&mut f.prompt_sum, vec![0; len])
+                    })
+                }
+                None => None,
+            };
+            // A window of prompt passes alone leaves the scores as they were
+            // (not even decayed): it says nothing of what the decode routes.
+            let decoded = m.flush.is_none() || host.iter().any(|&x| x > 0);
             let mut scores = m.scores.borrow_mut();
             let (mut hits, mut misses) = m.mapped_hits.get();
+            // What a swap costs, per byte of the expert moved in, and what a
+            // copied miss costs.
+            let swap_ns = if cost { swap_ns_per_byte(m, st.device) } else { None };
+            let copy_ns = if cost { crate::loader::h2d_gbps(st.device) } else { None }.filter(|&g| g > 0.0).map(|g| 1.0 / g);
             // The tables of layers whose loans filled, in one launch.
             let mut batch = SwapBatch::default();
             for (local, &layer) in st.layers.iter().enumerate() {
@@ -2330,29 +2432,50 @@ impl Runtime {
                 let Some(gm) = &gate_exps.mapped else { continue };
                 let sc = &mut scores[local * ne..(local + 1) * ne];
                 let c = &host[local * ne..(local + 1) * ne];
+                let p = prompt_host.as_ref().map(|p| &p[local * ne..(local + 1) * ne]);
                 let place = gm.place.borrow().clone();
                 for e in 0..ne {
-                    if place[e].is_ok() { hits += u64::from(c[e]) } else { misses += u64::from(c[e]) }
-                    sc[e] = sc[e] * REBALANCE_DECAY + c[e] as f32;
+                    let all = u64::from(c[e]) + p.map_or(0, |p| u64::from(p[e]));
+                    if place[e].is_ok() { hits += all } else { misses += all }
+                    if decoded {
+                        sc[e] = sc[e] * REBALANCE_DECAY + c[e] as f32;
+                    }
                 }
-                if let Some(p) = &self.model.expert_profile {
-                    p.borrow_mut().add(layer, c);
+                if let Some(prof) = &self.model.expert_profile {
+                    match p {
+                        Some(p) => prof.borrow_mut().add(layer, &c.iter().zip(p).map(|(a, b)| a.saturating_add(*b))
+                            .collect::<Vec<u32>>()),
+                        None => prof.borrow_mut().add(layer, c),
+                    }
                 }
+                let cpu = m.cpu.as_ref().is_some_and(|cx| cx.serves(layer));
+                // Routings an expert brought in must win by to repay its
+                // move: the move's time over a miss's. A miss the CPU
+                // computes costs its measured time; any other copies the
+                // expert into VRAM.
+                let bytes = (gate_exps.expert_stride + up_exps.expert_stride + down_exps.expert_stride) as f64;
+                let miss = m.cpu.as_ref().filter(|_| cpu).map(|cx| f64::from(cx.miss_ns())).filter(|&x| x > 0.0)
+                    .or(copy_ns.map(|ns| bytes * ns));
+                let lead = match (swap_ns, miss) {
+                    (Some(ns), Some(miss)) if miss > 0.0 => (bytes * ns / miss) as f32,
+                    _ => 0.0,
+                };
                 // A free loan takes a hot expert for one copy, a third of a
                 // swap's.
-                let filled = self.loan_fill(st, layer, sc, max_swaps, SWAP_MARGIN)?;
+                let filled = self.loan_fill(st, layer, sc, max_swaps, SWAP_MARGIN.max(lead))?;
                 let place = if filled > 0 { gm.place.borrow().clone() } else { place };
                 let mut resident: Vec<usize> = (0..ne).filter(|&e| place[e].is_ok()).collect();
                 let mut outside: Vec<usize> = (0..ne).filter(|&e| place[e].is_err()).collect();
                 resident.sort_by(|&a, &b| sc[a].total_cmp(&sc[b]));
                 outside.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]));
-                let margin = if m.cpu.as_ref().is_some_and(|cx| cx.serves(layer)) { SWAP_MARGIN_CPU } else { SWAP_MARGIN };
+                let margin = if cpu { SWAP_MARGIN_CPU } else { SWAP_MARGIN };
                 for (&hot, &cold) in outside.iter().zip(&resident).take(max_swaps) {
                     // A swap moves both experts across PCIe, three times
                     // what one miss costs; it pays only when the hot expert
                     // is expected to be routed a few times more than the
-                    // cold one (the scores count about the last 80 tokens).
-                    if sc[hot] <= sc[cold] * 1.25 + margin {
+                    // cold one (the scores count about the last 80 tokens),
+                    // and by more than the swap's time in misses.
+                    if sc[hot] <= sc[cold] * 1.25 + margin || sc[hot] - sc[cold] < lead {
                         break;
                     }
                     queue.push_back((si, layer, hot, cold));
@@ -2371,15 +2494,52 @@ impl Runtime {
         if let Some(t) = timing {
             let (h, m) = self.states.iter().filter_map(|s| s.moe.as_ref())
                 .fold((0, 0), |(h, m), s| { let (a, b) = s.mapped_hits.get(); (h + a, m + b) });
-            eprintln!("host: rebalance {:.2} ms, {} swaps chosen, {} a pass; hit rate {:.1}% since load",
+            let links: Vec<String> = self.states.iter().filter_map(|s| s.moe.as_ref()?.link_ns.get()
+                .map(|(ns, measured)| format!("{:.2} GB/s{}", 1.0 / ns, if measured { "" } else { " (link)" })))
+                .collect();
+            eprintln!("host: rebalance {:.2} ms, {} swaps chosen, {} a pass; hit rate {:.1}% since load; swaps at {}",
                 t.elapsed().as_secs_f64() * 1e3, self.pending_swaps.len(), self.swap_share,
-                100.0 * h as f64 / (h + m).max(1) as f64);
+                100.0 * h as f64 / (h + m).max(1) as f64, if links.is_empty() { "-".into() } else { links.join(", ") });
         }
         self.loan_filled();
         if self.rebalances % PROFILE_SAVE_EVERY == 0 {
             self.save_expert_profile();
         }
         self.run_swaps()
+    }
+
+    /// Copies the GPUs' routing counts out and zeroes them, without waiting:
+    /// after a prompt pass (`prompt`), or before one if decode passes are
+    /// pending. See `CountFlush`.
+    fn flush_counts(&mut self, prompt: bool) -> Result<()> {
+        if !prompt && !std::mem::take(&mut self.counts_decode) {
+            return Ok(());
+        }
+        for st in &self.states {
+            let Some(m) = &st.moe else { continue };
+            let (Some(counts), Some(f)) = (&m.counts, &m.flush) else { continue };
+            let mut f = f.borrow_mut();
+            device::set_device(st.device)?;
+            if f.prompt.len() == FLUSH_SLOTS {
+                st.stream.synchronize()?;
+                f.drain();
+            }
+            let (i, len) = (f.prompt.len(), f.len);
+            // Read only after the stream is synchronized (rebalance, drain).
+            counts.copy_to_host(&mut f.slots.as_mut_slice()[i * len..(i + 1) * len], &st.stream)?;
+            counts.fill_zero(&st.stream)?;
+            f.prompt.push(prompt);
+        }
+        Ok(())
+    }
+
+    /// Called before a prompt pass is queued, which then sets `prompt_pass`
+    /// for its rebalance: the decode passes before it keep their counts.
+    fn prompt_begins(&mut self) -> Result<()> {
+        if prompts_off_board() {
+            self.flush_counts(false)?;
+        }
+        Ok(())
     }
 
     /// Runs the next share of the swaps the last rebalance chose: per GPU one
@@ -2401,6 +2561,9 @@ impl Runtime {
             let Some(staging) = st.moe.as_ref().and_then(|m| m.staging.as_ref()) else { continue };
             let mut batch = SwapBatch::default();
             let mut layers: Vec<usize> = Vec::new();
+            // Bytes moved in on this GPU, for its swap speed.
+            let mut moved = 0usize;
+            let events = st.moe.as_ref().and_then(|m| m.swap_events.as_ref());
             for &(_, layer, hot, cold) in share.iter().filter(|s| s.0 == si) {
                 let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn else {
                     continue;
@@ -2414,6 +2577,9 @@ impl Runtime {
                 }
                 if layers.is_empty() {
                     device::set_device(st.device)?;
+                    if let Some((start, _)) = events {
+                        start.record(&st.stream)?;
+                    }
                 }
                 for t in [gate_exps, up_exps, down_exps] {
                     let tm = t.mapped.as_ref().ok_or_else(|| CoreError::Other(
@@ -2423,6 +2589,7 @@ impl Runtime {
                         None => tm.swap(&t.data, t.expert_stride, hot, cold, staging, &st.stream)?,
                     }
                     bytes += t.expert_stride;
+                    moved += t.expert_stride;
                 }
                 if !layers.contains(&layer) {
                     layers.push(layer);
@@ -2438,8 +2605,21 @@ impl Runtime {
             }
             // Kept until the stream is synchronized below.
             let _jobs = batch.launch(st.device, &st.stream)?;
+            if let Some((_, end)) = events {
+                end.record(&st.stream)?;
+            }
             // The table mirrors are reused by the next publish.
             st.stream.synchronize()?;
+            // The swaps' own time (the start waited for the pass's layers),
+            // averaged over the last few shares.
+            if let (Some((start, end)), Some(m), true) = (events, st.moe.as_ref(), moved > 0) {
+                let ns = f64::from(airun_cuda::Event::elapsed_ms(start, end)?) * 1e6 / moved as f64;
+                let avg = match m.link_ns.get() {
+                    Some((old, true)) => 0.75 * old + 0.25 * ns,
+                    _ => ns,
+                };
+                m.link_ns.set(Some((avg, true)));
+            }
         }
         if let Some(t) = timing {
             eprintln!("host: {n} expert swaps, {:.1} MB each way, in {:.2} ms", bytes as f64 / 1e6,
@@ -2567,7 +2747,14 @@ impl Runtime {
     /// Runs `tokens` through the model, leaving the last one's logits on the
     /// device.
     fn step(&mut self, tokens: &[u32]) -> Result<()> {
+        // Past what a decode pass can be (a token, a verify, batched rows):
+        // a prompt chunk, whose routing stays out of the swap scores.
+        let prompt = tokens.len() > crate::moe_cpu::TOKENS;
+        if prompt {
+            self.prompt_begins()?;
+        }
         self.step_inner(tokens)?;
+        self.prompt_pass = prompt;
         self.rebalance_experts()
     }
 
@@ -2724,6 +2911,7 @@ impl Runtime {
     pub(crate) fn step_layered(&mut self, tokens: &[u32],
                                after: &mut dyn FnMut(&mut Self, &[u32], usize) -> Result<()>) -> Result<()> {
         self.kv_loan_guard(self.n_past + tokens.len())?;
+        self.prompt_begins()?;
         let cfg = self.model.config.clone();
         if let Some(sp) = self.spec.as_mut() {
             sp.synced = false;
@@ -2907,6 +3095,7 @@ impl Runtime {
         self.n_past = start + tokens.len();
         result?;
         self.history.extend_from_slice(tokens);
+        self.prompt_pass = true;
         self.rebalance_experts()
     }
 
@@ -4007,6 +4196,7 @@ impl Runtime {
                 sp.synced = false;
             }
         }
+        self.prompt_begins()?;
         let start_slot = self.n_past;
         let before = self.rope_shift;
         let t0 = self.n_past as i32 - self.rope_shift;
@@ -4043,6 +4233,7 @@ impl Runtime {
             }
             self.n_past += len;
             self.history.extend_from_slice(&img.ids[i0..i0 + len]);
+            self.prompt_pass = true;
             self.rebalance_experts()?;
             i0 += len;
         }
@@ -7442,7 +7633,35 @@ fn rebalance_every() -> usize {
         .filter(|&n: &usize| n > 0).unwrap_or(8))
 }
 const REBALANCE_DECAY: f32 = 0.9;
-/// Routings a swapped-in expert must be ahead of the one it evicts by.
+/// Whether prompt passes' routing stays out of the swap scores (see
+/// `CountFlush`); AIRUN_PROMPT_SCORES=1 counts it again.
+fn prompts_off_board() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("AIRUN_PROMPT_SCORES").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// Whether a swap must also win back its time in misses (`rebalance_experts`);
+/// AIRUN_NO_SWAP_COST=1 leaves only the margins.
+fn swap_cost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("AIRUN_NO_SWAP_COST").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// A swap's time per byte of the expert it moves in on `m`'s GPU: what
+/// `run_swaps` measured, else the link's pinned copy speed (a swap moves the
+/// evicted expert out at the same time; on a PCIe x1 link the swaps ran at
+/// ~3/4 of it).
+fn swap_ns_per_byte(m: &MoeScratch, dev: i32) -> Option<f64> {
+    if let Some((ns, _)) = m.link_ns.get() {
+        return Some(ns);
+    }
+    let ns = crate::loader::h2d_gbps(dev).filter(|&g| g > 0.0).map(|g| 1.0 / g)?;
+    m.link_ns.set(Some((ns, false)));
+    Some(ns)
+}
+/// Routings a swapped-in expert must be ahead of the one it evicts by, at
+/// least; the measured cost of a swap against a miss may ask for more
+/// (`rebalance_experts`).
 const SWAP_MARGIN: f32 = 4.0;
 /// [`SWAP_MARGIN`] for a layer whose decode misses the CPU computes
 /// (moe_cpu.rs): such a miss costs the GPU only its wait past the resident

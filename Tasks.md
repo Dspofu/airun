@@ -22,6 +22,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | On one GPU behind a slow host link (PCIe x1, ~0.9 GB/s), adaptive expert residency made decode 3-4x slower: prompt passes fed the swap scores, so the first decode rebalances copied ~900 experts across the link on the step's path
+  - Prompt passes stay out of the swap scores (still in the routing profile and hit stats); a swap needs a score gap that pays its copy at the measured swap bandwidth against a miss's measured cost (CPU or link), the old margin as a floor. Qwen4-35B-A3B NVFP4 on the x1 GPU: code prompt decode ~27 -> ~89 tok/s, `--draft 3` ~50 -> ~118-139, `serve --parallel 4` ~71 -> ~100; the x8 GPU ~80 -> ~92 (code), chat and two GPUs level. `AIRUN_PROMPT_SCORES=1 AIRUN_NO_SWAP_COST=1` restore the old rule. Left: a last prompt chunk of <=16 tokens counts as decode; the ~10 ms rebalance waits on the running step (`counts.to_vec`), make it an async copy.
+
 [X] - commit `b512ad1` | `Dspofu` - `Claude` | Every rebuild took minutes: `release` runs fat LTO on one codegen unit (a one-line Rust edit ~100 s) and `build.rs` recompiled every `.cu` when any kernel file changed (~75 s, bound by `matmul.cu`)
   - `dev-fast` profile (no LTO, 16 units, incremental): a small Rust edit ~8 s, prefill ~1% and decode ~4% slower than `release`; `build.rs` recompiles only changed units (stamp of the nvcc command beside each object): `ssm.cu` ~3 s, `moe.cu` ~32 s, a `.cuh` still rebuilds all. Left: split `matmul.cu`.
 
@@ -142,9 +145,6 @@ Newest first. Move an entry between sections instead of duplicating it.
   - `--draft` on qwen4exp is ignored with a note (its MTP head is not implemented).
 
 ## Warn
-
-- commit `-` | `Dspofu` - `Claude` | On one GPU behind a slow host link (PCIe x1, ~0.9 GB/s), adaptive expert residency makes decode 3-4x slower: Qwen4-35B-A3B NVFP4, 2.5k-token code prompt, 96 tokens decode at ~20-27 tok/s with swaps, ~76 with `AIRUN_MAX_SWAPS=0` (same on main and with the prompt CPU-expert change)
-  - The swaps copy experts across the link on the step's path while the CPU already serves the misses in ~70 us a request; the rebalance should weigh a swap's copy against the measured host-to-device bandwidth (now measured with one GPU too) and the CPU path's cost.
 
 - commit `78c2562` | `Dspofu` - `Claude` | With `AIRUN_HC_INJECT_BF16=1 AIRUN_BF16_EXACT=1` Qwen4-35B-A3B NVFP4's MTP drafts are accepted less often (~38% -> ~30% of drafted tokens at `--draft 3`, temperature 0.7, same binary and seeds), while plain decode stays level and token-by-token perplexity holds (5.45 against 5.48)
   - Both are off by default until explained. Suspects: the fused hc mix (`rmsnorm_grouped_fused`) or the BF16 router at the verify's 4 tokens, or the MTP layer's IQ4_XS inject turned BF16 (the perplexity check feeds one token at a time and never runs the head). Next: each flag alone against both off, several seeds, alternated.

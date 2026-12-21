@@ -829,6 +829,22 @@ Every one of these has already produced a wrong conclusion here.
   CPU computes swaps only for a wider lead (`SWAP_MARGIN_CPU`, 16 routings
   against 4): its misses cost the GPU no copy, and on one GPU the swaps sit
   on the step's path (~0.8 ms of a ~15 ms `--draft 3` step; ~5% faster).
+  Prompt passes (`step` over `MOE_CPU_TOKENS` tokens, `step_layered`,
+  `prefill_image`) feed the profile and the hit rate but not the scores
+  (`CountFlush`: `counts` copied out around each prompt pass without a
+  wait, so prompt chunks still overlap across GPUs; a window of prompt
+  passes alone does not decay the scores). A prompt routes unlike its reply,
+  and its hundreds of routings an expert outweighed the decode's for dozens
+  of rebalances: after 2.5k tokens of code the first decode windows chose
+  ~900 swaps. A swap must also win back its time: the hot expert's lead
+  times a miss's cost (the CPU's measured `miss_ns` where it serves the
+  layer, else the expert's copy at the link's speed) at least the swap's
+  time (expert bytes at the speed `run_swaps` measures with events,
+  starting from `loader::h2d_gbps`); the same bound gates `loan_fill`. On a
+  PCIe x1 link (a swap ~2.5 ms, a CPU miss ~25 us) this all but stops the
+  decode's swaps; on x8 the margins stay the tighter bound. Together:
+  2.5k-token code prompt, one 5060 Ti, decode on x1 ~25 -> ~90 tok/s.
+  `AIRUN_PROMPT_SCORES=1` and `AIRUN_NO_SWAP_COST=1` restore each half.
 - **KV lent to experts** (`kv_loan.rs`): KV rows a short conversation has not
   reached hold copies of hot experts, given back before any KV write reaches
   them (`kv_loan_guard`). Off with `--parallel` > 1, KV in RAM, QSA, or
