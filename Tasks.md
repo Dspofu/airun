@@ -22,7 +22,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | Every rebuild took minutes: `release` runs fat LTO on one codegen unit (a one-line Rust edit ~100 s) and `build.rs` recompiled every `.cu` when any kernel file changed (~75 s, bound by `matmul.cu`)
+[X] - commit `b512ad1` | `Dspofu` - `Claude` | Every rebuild took minutes: `release` runs fat LTO on one codegen unit (a one-line Rust edit ~100 s) and `build.rs` recompiled every `.cu` when any kernel file changed (~75 s, bound by `matmul.cu`)
   - `dev-fast` profile (no LTO, 16 units, incremental): a small Rust edit ~8 s, prefill ~1% and decode ~4% slower than `release`; `build.rs` recompiles only changed units (stamp of the nvcc command beside each object): `ssm.cu` ~3 s, `moe.cu` ~32 s, a `.cuh` still rebuilds all. Left: split `matmul.cu`.
 
 [X] - commit `4374f6d` | `Dspofu` - `Claude` | Qwen4-35B-A3B NVFP4 on one RTX 5060 Ti behind a PCIe x1 link (~0.9 GB/s host-to-device): prompts prefilled at ~97-155 tok/s with the link saturated, because grouped prompt batches (16+ tokens) read every routed RAM expert across it and the CPU expert path took only passes of up to 16 tokens; grouped passes now hand RAM experts to the CPU, chosen per expert on the GPU from the measured link bandwidth (now measured with one GPU too) and the CPU's measured cost per pair and per expert
