@@ -615,7 +615,19 @@ pub fn load(
         if opts.kv_type != airun_cuda::ops::KvType::F16 {
             placement.notes.push(format!("KV cache {}", opts.kv_type.name()));
         }
-        place_on_disk(&mut placement, &sizes, &gguf, &config, ram_budget, mapped_expert_bytes, disk_offload,
+        // Each GPU with experts in RAM also keeps the CPU's prompt area
+        // pinned and its scratch (moe_cpu.rs), counted with the experts.
+        let prompt_ram = match (&expert_slots, config.moe.as_ref()) {
+            (Some(slots), Some(moe)) if mapped_expert_bytes > 0 && crate::model::experts_mapped() => {
+                let gpus = placement.shards.iter()
+                    .filter(|sh| sh.layers.iter().any(|&l| slots.get(l).is_some_and(|&n| n < moe.n_experts)))
+                    .count() as u64;
+                gpus * crate::moe_cpu::prompt_host_bytes(config.n_embd, moe.expert_ff, moe.n_experts,
+                    moe.n_experts_used, batch)
+            }
+            _ => 0,
+        };
+        place_on_disk(&mut placement, &sizes, &gguf, &config, ram_budget, mapped_expert_bytes + prompt_ram, disk_offload,
             opts.kv_type == airun_cuda::ops::KvType::Q4_0)?;
         split_ffn_plan(&mut placement, &gguf, &config, batch);
         // AIRUN_SHOW_PLAN=1: the memory plan as `bench` prints it, from any command.
@@ -1331,12 +1343,10 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
         return ExpertFit::NotNeeded;
     }
 
-    let mut slow: Vec<bool> = if used.len() > 1 {
-        let gbps: Vec<Option<f64>> = used.iter().map(|d| measure_h2d_gbps(d.ordinal)).collect();
-        slow_links(&gbps)
-    } else {
-        vec![false]
-    };
+    // Measured on one GPU too, before the weights take the VRAM: the CPU
+    // weighs it against its own speed for prompt batches (moe_cpu.rs).
+    let gbps: Vec<Option<f64>> = used.iter().map(|d| h2d_gbps(d.ordinal)).collect();
+    let mut slow: Vec<bool> = if used.len() > 1 { slow_links(&gbps) } else { vec![false] };
     // Slow-link GPUs take the last layers, so they go last in the order the
     // planner lays layers out in. On two identical cards the performance
     // order falls back to the ordinal, and a slow-link card at ordinal 0 used
@@ -1453,13 +1463,28 @@ fn slow_links(gbps: &[Option<f64>]) -> Vec<bool> {
     gbps.iter().map(|g| g.is_some_and(|g| g < SLOW_LINK_GBPS && 2.0 * g < best)).collect()
 }
 
-/// Pinned host-to-device bandwidth of `ordinal`, from a few 64 MiB copies.
-fn measure_h2d_gbps(ordinal: i32) -> Option<f64> {
-    const BYTES: usize = 64 << 20;
+/// Pinned host-to-device bandwidth of `ordinal` in GB/s, measured once per
+/// process (see [`measure_h2d_gbps`]).
+pub fn h2d_gbps(ordinal: i32) -> Option<f64> {
+    static SEEN: std::sync::Mutex<Vec<(i32, Option<f64>)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, g)) = seen.iter().find(|(o, _)| *o == ordinal) {
+        return g;
+    }
+    // Once the weights are in, 64 MiB of VRAM may not be free: smaller
+    // copies then, which still give the link's speed within a few percent.
+    let g = measure_h2d_gbps(ordinal, 64 << 20).or_else(|| measure_h2d_gbps(ordinal, 8 << 20));
+    seen.push((ordinal, g));
+    g
+}
+
+/// Pinned host-to-device bandwidth of `ordinal`, from a few copies of
+/// `bytes`; leaves `ordinal` the current device.
+fn measure_h2d_gbps(ordinal: i32, bytes: usize) -> Option<f64> {
     device::set_device(ordinal).ok()?;
     let stream = Stream::new(ordinal).ok()?;
-    let host = airun_cuda::PinnedBuffer::<u8>::new(BYTES).ok()?;
-    let dev = airun_cuda::DeviceBuffer::<u8>::new(ordinal, BYTES).ok()?;
+    let host = airun_cuda::PinnedBuffer::<u8>::new(bytes).ok()?;
+    let dev = airun_cuda::DeviceBuffer::<u8>::new(ordinal, bytes).ok()?;
     dev.copy_from_host_at(0, host.as_slice(), &stream).ok()?;
     stream.synchronize().ok()?;
     let t = std::time::Instant::now();
@@ -1467,7 +1492,7 @@ fn measure_h2d_gbps(ordinal: i32) -> Option<f64> {
         dev.copy_from_host_at(0, host.as_slice(), &stream).ok()?;
     }
     stream.synchronize().ok()?;
-    Some(3.0 * BYTES as f64 / t.elapsed().as_secs_f64() / 1e9)
+    Some(3.0 * bytes as f64 / t.elapsed().as_secs_f64() / 1e9)
 }
 
 /// The progress stage after each of Model::load's steps (index = steps done):

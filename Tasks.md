@@ -22,6 +22,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4-35B-A3B NVFP4 on one RTX 5060 Ti behind a PCIe x1 link (~0.9 GB/s host-to-device): prompts prefilled at ~97-155 tok/s with the link saturated, because grouped prompt batches (16+ tokens) read every routed RAM expert across it and the CPU expert path took only passes of up to 16 tokens; grouped passes now hand RAM experts to the CPU, chosen per expert on the GPU from the measured link bandwidth (now measured with one GPU too) and the CPU's measured cost per pair and per expert
+  - Code prompts, serve, A/B alternated: x1 card ~500/2k/8.7k tokens 97/154/717 -> ~888/981/1028 tok/s; x8 card 991/1324/2185 -> ~1863/1992/2277; two GPUs holding the model whole unchanged; decode unchanged; perplexity within noise. Prompt scratch capped (~32 MiB) and counted by the planner; prefill with CPU experts is not bit-reproducible across runs (`AIRUN_NO_MOE_CPU_PROMPT=1` restores the old path bit for bit). Left: the span path does not weigh the CPU, and `airun bench` prefill skips `layered_take`.
+
 [X] - commit `f234e1c` | `Dspofu` - `Claude` | Qwen4-35B-A3B NVFP4 on one RTX 5060 Ti 16 GB: the experts missing from VRAM crossed PCIe (~4 ms of a ~19 ms `--draft 3` step) because the CPU expert path refused NVFP4 and scaled stacks; they run on the CPU now (NVFP4 in the expert kernels, the gate's per-expert scale posted with each request)
   - Perplexity unchanged (README head, 1060 tokens: 3.58 -> 3.60). Also: a layer whose misses the CPU computes swaps only for a lead of 16 routings, not 4 (the swaps sit on the step's path on one GPU: step ~14.8 -> ~14.0 ms); the pass after the CPU's answer runs on the float kernels and its down launch returns when no slot is left. With the next entry, HEAD vs this, alternated (temp 0.7): `--draft 3` ~114/115/104 -> ~157/137/158 tok/s (chat/story/code), without drafts ~88/93/80 -> ~105/106/102.
 
@@ -136,6 +139,9 @@ Newest first. Move an entry between sections instead of duplicating it.
   - `--draft` on qwen4exp is ignored with a note (its MTP head is not implemented).
 
 ## Warn
+
+- commit `-` | `Dspofu` - `Claude` | On one GPU behind a slow host link (PCIe x1, ~0.9 GB/s), adaptive expert residency makes decode 3-4x slower: Qwen4-35B-A3B NVFP4, 2.5k-token code prompt, 96 tokens decode at ~20-27 tok/s with swaps, ~76 with `AIRUN_MAX_SWAPS=0` (same on main and with the prompt CPU-expert change)
+  - The swaps copy experts across the link on the step's path while the CPU already serves the misses in ~70 us a request; the rebalance should weigh a swap's copy against the measured host-to-device bandwidth (now measured with one GPU too) and the CPU path's cost.
 
 - commit `78c2562` | `Dspofu` - `Claude` | With `AIRUN_HC_INJECT_BF16=1 AIRUN_BF16_EXACT=1` Qwen4-35B-A3B NVFP4's MTP drafts are accepted less often (~38% -> ~30% of drafted tokens at `--draft 3`, temperature 0.7, same binary and seeds), while plain decode stays level and token-by-token perplexity holds (5.45 against 5.48)
   - Both are off by default until explained. Suspects: the fused hc mix (`rmsnorm_grouped_fused`) or the BF16 router at the verify's 4 tokens, or the MTP layer's IQ4_XS inject turned BF16 (the perplexity check feeds one token at a time and never runs the head). Next: each flag alone against both off, several seeds, alternated.

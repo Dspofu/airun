@@ -193,6 +193,15 @@ unsafe extern "C" {
         gse: *const c_void, stream: ffi::Stream) -> Status;
     fn airun_moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, n_embd: i32, sidx: *mut c_void,
         top_k: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
+    fn airun_moe_grouped_mma(n_tokens: i32, k: i32, ff: i32, gate_row_bytes: u64, down_row_bytes: u64) -> i32;
+    fn airun_moe_cpu_pf_post(offsets: *const c_void, perm: *const c_void, weights: *const c_void,
+        ids: *const c_void, resident: *const c_void, gate_tab: *const c_void, up_tab: *const c_void,
+        down_tab: *const c_void, gse: *const c_void, x: *const c_void, n_tokens: i32, top_k: i32, n_experts: i32,
+        n_embd: i32, layer: i32, pf: *const MoeCpuPf, stream: ffi::Stream) -> Status;
+    fn airun_moe_cpu_pf_wait(ids: *const c_void, weights: *mut c_void, n_tokens: i32, top_k: i32, n_experts: i32,
+        pf: *const MoeCpuPf, stream: ffi::Stream) -> Status;
+    fn airun_moe_cpu_pf_add(y: *mut c_void, n_tokens: i32, n_embd: i32, pf: *const MoeCpuPf,
+        stream: ffi::Stream) -> Status;
     fn airun_moe_copy_jobs(src: *const c_void, dst: *const c_void, start: *const c_void, n_jobs: i32, blocks: i32,
         stream: ffi::Stream) -> Status;
     fn airun_moe_swap_jobs(a: *const c_void, b: *const c_void, start: *const c_void, n_jobs: i32, blocks: i32,
@@ -1120,6 +1129,108 @@ pub fn moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, n_emb
 /// MBOX_PAIRS in moe.cu).
 pub const MOE_CPU_TOKENS: usize = 16;
 pub const MOE_CPU_SLOTS: usize = 128;
+
+/// A prompt batch's CPU expert request (`MoeCpuPf` in moe.cu, field for
+/// field): the mailbox, the prompt area's arrays in mapped host memory (as
+/// device addresses), the device scratch, capacities and the link's and an
+/// expert's sizes the plan weighs. See airun-core's moe_cpu.rs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MoeCpuPf {
+    pub mbox: *mut c_void,
+    /// u64 [n_experts][3]: gate, up, down of each listed expert.
+    pub addr: *mut c_void,
+    /// f32 [n_experts]: each listed expert's gate scale.
+    pub gs: *mut c_void,
+    /// i32, i32, f32 [cap_pairs]: each pair's listed expert, posted row and weight.
+    pub pe: *mut c_void,
+    pub pr: *mut c_void,
+    pub pw: *mut c_void,
+    /// f32 [cap_tokens][n_embd]: the posted rows, then the CPU's sums.
+    pub x: *mut c_void,
+    pub y: *mut c_void,
+    /// Device u8 [n_experts]: this pass's residency map (2: the CPU's), and
+    /// the fallback pass's after the wait.
+    pub res: *mut c_void,
+    pub fb: *mut c_void,
+    /// Device i32 [cap_tokens]: token -> posted row and back.
+    pub rowmap: *mut c_void,
+    pub rowtok: *mut c_void,
+    /// Device u32 [6], shared with the decode requests (`seq` there).
+    pub seq: *mut c_void,
+    pub cap_tokens: i32,
+    pub cap_pairs: i32,
+    /// Nanoseconds per byte over the GPU's host link.
+    pub link_ns_per_byte: f32,
+    /// Bytes of one expert's gate, up and down.
+    pub expert_bytes: f32,
+}
+
+// Mirrored by the static_assert beside MoeCpuPf in moe.cu.
+const _: () = assert!(std::mem::size_of::<MoeCpuPf>() == 13 * 8 + 4 * 4);
+
+/// Whether [`moe_grouped`] runs `n_tokens` on its tensor-core kernels, the
+/// ones that honour a residency map's 2s (experts another side computes).
+pub fn moe_grouped_mma(n_tokens: usize, k: usize, ff: usize, gate_row_bytes: usize, down_row_bytes: usize) -> bool {
+    #[cfg(airun_cuda)]
+    // SAFETY: a pure query of the sizes and the current device.
+    unsafe {
+        airun_moe_grouped_mma(n_tokens as i32, k as i32, ff as i32, gate_row_bytes as u64, down_row_bytes as u64) != 0
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (n_tokens, k, ff, gate_row_bytes, down_row_bytes);
+        false
+    }
+}
+
+/// Plans a prompt batch's CPU share and posts it (see moe_cpu_plan_kernel):
+/// of the host-side experts (`resident` 0) the batch routes to, those the CPU
+/// finishes sooner than the link carries them become 2 in `pf.res`, which
+/// the grouped kernels must then be given as their residency map. `offsets`
+/// and `perm` are [`moe_sort`]'s; `weights`, `ids` n_tokens * top_k entries;
+/// `x` the n_tokens rows the experts multiply.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_cpu_pf_post(offsets: *const c_void, perm: *const c_void, weights: *const c_void, ids: *const c_void,
+    resident: *const c_void, gate_tab: *const c_void, up_tab: *const c_void, down_tab: *const c_void,
+    gse: *const c_void, x: *const c_void, n_tokens: usize, top_k: usize, n_experts: usize, n_embd: usize,
+    layer: usize, pf: &MoeCpuPf, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: sizes as documented; pf's arrays are sized for cap_tokens and
+    // cap_pairs, the kernels skip a batch past them.
+    unsafe {
+        ffi::check(airun_moe_cpu_pf_post(offsets, perm, weights, ids, resident, gate_tab, up_tab, down_tab, gse, x,
+            n_tokens as i32, top_k as i32, n_experts as i32, n_embd as i32, layer as i32, pf, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(offsets, perm, weights, ids, resident, gate_tab, up_tab, down_tab, gse, x, n_tokens, top_k,
+        n_experts, n_embd, layer, pf, stream)
+}
+
+/// Waits for the CPU's answer to [`moe_cpu_pf_post`]: answered, the CPU's
+/// pairs' `weights` become 0 (the combine skips them); late, `pf.fb` marks
+/// its experts for a grouped pass from RAM, which must follow either way.
+pub fn moe_cpu_pf_wait(ids: *const c_void, weights: *mut c_void, n_tokens: usize, top_k: usize, n_experts: usize,
+    pf: &MoeCpuPf, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: ids and weights hold n_tokens * top_k entries; pf as in moe_cpu_pf_post.
+    unsafe {
+        ffi::check(airun_moe_cpu_pf_wait(ids, weights, n_tokens as i32, top_k as i32, n_experts as i32, pf,
+            stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(ids, weights, n_tokens, top_k, n_experts, pf, stream)
+}
+
+/// Adds the CPU's sums of an answered [`moe_cpu_pf_post`] to `y` (n_tokens
+/// rows of n_embd floats).
+pub fn moe_cpu_pf_add(y: *mut c_void, n_tokens: usize, n_embd: usize, pf: &MoeCpuPf, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: y holds n_tokens rows; pf as in moe_cpu_pf_post.
+    unsafe { ffi::check(airun_moe_cpu_pf_add(y, n_tokens as i32, n_embd as i32, pf, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(y, n_tokens, n_embd, pf, stream)
+}
 
 /// `n_jobs` copies in one launch over `blocks` blocks: job j moves
 /// `start[j + 1] - start[j]` 16-byte units from `src[j]` to `dst[j]` (u64

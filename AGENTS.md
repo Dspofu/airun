@@ -723,8 +723,9 @@ Every one of these has already produced a wrong conclusion here.
   mailbox counter with a plain volatile increment: atomics on host-mapped
   memory need PCIe atomics. If the CPU answers late
   (50 ms), the GPU takes them back over PCIe; the generation must not abort.
-  `AIRUN_MOE_CPU=0` turns it off. A layer qualifies only when all three
-  expert tensors have a CPU kernel (`moe_expert_type`, `moe_block`);
+  `AIRUN_MOE_CPU=0` turns it off (prompt batches included). A layer
+  qualifies only when all three expert tensors have a CPU kernel
+  (`moe_expert_type`, `moe_block`);
   Q4_K/Q5_K, the K-quant GGUFs' usual expert types, need the activation
   block sums
   (`block_sums`). Without them Qwen4-35B-A3B Q4_K_M sent every RAM expert
@@ -740,6 +741,48 @@ Every one of these has already produced a wrong conclusion here.
   after the wait (the experts of a late answer, normally none) runs on the
   float kernels, which skip quantizing their inputs, and its down launch
   returns at once when no slot is left.
+- **Prompt batches on the CPU too** (`moe_cpu_plan_kernel` in moe.cu,
+  `Prompt` in moe_cpu.rs): a grouped batch (16+ tokens, tensor-core grouped
+  kernels) reads each routed host-side expert across PCIe once; on a slow
+  link that was the whole prefill. After the sort, a one-block kernel
+  decides per host-side expert, fewest tokens first: the CPU takes it while
+  its CPU cost (measured per expert plus per (token, expert) pair) is below
+  its bytes at the GPU's host-to-device bandwidth and the pass's end (the
+  later of the CPU's work and the link's remaining experts plus the CPU's
+  result rows) comes sooner. Nothing is a constant: the bandwidth is measured
+  per GPU at load (`loader::h2d_gbps`, on one GPU too), the CPU's costs by a
+  short calibration on a served layer's experts when the leader starts, then
+  corrected by every prompt request's time (a running factor in the mailbox,
+  `MBOX_PAIR_NS`/`MBOX_EXPERT_NS`), so a fast link sends little and a loaded
+  CPU less. The chosen experts are 2 in a per-pass copy of the residency map,
+  which the grouped tensor-core kernels skip; only the rows of tokens they
+  route are posted (compacted, `rowtok`), through the same mailbox number
+  and echo as decode, into a separate pinned area sized for the batch. The
+  wait's timeout is the decode one plus three times the expected CPU time
+  (under 1.5 s); answered, the CPU's pairs get weight 0 (the combine skips
+  zero weights) and its sums are added; late, a grouped pass over a fallback
+  map reads those experts from RAM, as decode does. A request holds at most
+  the pairs whose CPU scratch fits `PROMPT_SCRATCH` (the plan stops there),
+  so the pinned prompt area and the scratch are bounded whatever the batch;
+  both are counted with the RAM experts in the plan (`prompt_host_bytes`),
+  and the CPU kernel reuses its scratch per thread up to a cap and sums per
+  token on the pool. The cost factor moves with every prompt request (a
+  small one by less) and drifts back to the calibration without them
+  (`FACTOR_DECAY_US`), so a high one that left the CPU nothing to measure
+  is tried again. Failures and late answers of prompt requests are counted
+  apart from decode's (`MBOX_PERR`, `MBOX_PLATE`) and their messages name
+  `AIRUN_NO_MOE_CPU_PROMPT=1`. The whole request is decided on the GPU, so
+  prompt chunks with CPU experts go into the split's prompt graphs.
+  **Not reproducible bit for bit:** which experts the CPU takes follows
+  measured timing, so a prompt's sums (and a greedy text after it) can
+  differ from run to run; perplexity stays within noise.
+  `AIRUN_NO_MOE_CPU_PROMPT=1` keeps every host-side expert of a prompt on
+  the link and gives the earlier, bit-identical results.
+  `AIRUN_MOE_CPU_STATS=1` also prints the calibration and, every 96 prompt
+  requests, how many of the batches' host-side experts and pairs the CPU
+  took. The slower the link against the CPU, the more the CPU takes: on a
+  narrow link nearly every host-side expert, on a wide one only those with a
+  few tokens.
 - Qwen4-35B-A3B decode on an 8 GB GPU, per token: ~6 ms of Q8_0 matvecs over
   ~2.3 GB of non-expert weights (the output head near peak bandwidth, the
   rest ~290 GB/s), ~1.5 ms waiting for the CPU experts, ~1.7 ms of resident

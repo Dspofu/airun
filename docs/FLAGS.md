@@ -110,12 +110,16 @@ them at once. The ones it approves come for free.
   kernels for the experts' types (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0,
   Q4_K, Q5_K, Q6_K, Q8_0, NVFP4 with its scales), each generated token's experts that are in RAM are multiplied
   by the CPU, reading them straight from RAM, while the GPU computes the ones
-  in VRAM; only the activations cross PCIe. The prompt still copies them to the
-  GPU. It uses two thirds of the logical cores (`AIRUN_CPU_THREADS`
+  in VRAM; only the activations cross PCIe. A prompt batch gives the CPU the
+  RAM experts it finishes sooner than the GPU's link would carry them (on a
+  slow link most of them, on a fast one only those with few tokens), weighing
+  the link's bandwidth measured at load against the CPU's speed, measured as
+  it runs; the rest still cross to the GPU. It uses two thirds of the logical cores (`AIRUN_CPU_THREADS`
   overrides), which stay busy while tokens are generated. When other programs
   keep those cores busy and a layer's answer is 50 ms late, the GPU reads that
   layer's experts from RAM itself and the next 96 layers skip the CPU, with a
-  note on stderr. `AIRUN_MOE_CPU=0` turns it off.
+  note on stderr. `AIRUN_MOE_CPU=0` turns it off; `AIRUN_NO_MOE_CPU_PROMPT=1`
+  only for prompts.
 - **Experts in the unused KV cache:** a long context reserves its whole KV
   cache up front. The rows the conversation has not reached yet hold copies of
   more experts (35B-A3B at 262k in q8_0: ~1,100 experts, 2.6 GB), handed back
@@ -779,9 +783,10 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_MOE_F32=1` | MoE decode experts on the float kernels instead of int8 (dp4a). |
 | `AIRUN_STAGE_STREAMS=<n>` | Blocks for the whole RAM→VRAM expert copy of a decode step, each copying an equal slice (default 6). Reads of mapped RAM peak with ~6 blocks in flight on PCIe 4.0 x16 (23 GB/s) and fall to 14 GB/s with 64; `0` goes back to `AIRUN_STAGE_BLOCKS` blocks per expert. |
 | `AIRUN_STAGE_BLOCKS=<n>` | With `AIRUN_STAGE_STREAMS=0`: blocks per expert in the RAM→VRAM expert copy (default 4). |
-| `AIRUN_MOE_CPU=0` | Decode no longer multiplies the experts that live in RAM on the CPU; they are copied to VRAM over PCIe as before. See [MoE: what is automatic](#moe-what-is-automatic). |
+| `AIRUN_MOE_CPU=0` | Neither decode nor prompt batches multiply the experts that live in RAM on the CPU; they are copied to VRAM over PCIe as before. See [MoE: what is automatic](#moe-what-is-automatic). |
+| `AIRUN_NO_MOE_CPU_PROMPT=1` | Prompt batches read every RAM expert over PCIe again (decode keeps the CPU). Which experts the CPU takes follows measured timing, so a prompt's numbers vary slightly from run to run; this makes them reproducible. |
 | `AIRUN_MOE_GPU_SHARE=<0..1>` | With the CPU experts on: the share of a layer's RAM experts still copied to the GPU, so PCIe and the CPU work at once (default 0). |
-| `AIRUN_MOE_CPU_STATS=1` | Every 480 CPU expert requests (10 tokens of a 48-layer model), the mean time serving one and how many experts it held. |
+| `AIRUN_MOE_CPU_STATS=1` | Every 480 CPU expert requests (10 tokens of a 48-layer model), the mean time serving one and how many experts it held. Also the CPU's measured cost at start and, every 96 prompt requests, their mean time and rows and how many of the batches' RAM experts and pairs the CPU took. |
 | `AIRUN_REBALANCE_EVERY=<n>` | Tokens between rebalances of the experts kept in VRAM (default 8); the swaps a rebalance chooses run 1/n a token until the next. Less often costs fewer swaps but a lower hit rate (Flash-Next: every 32, 47% → 33%). |
 | `AIRUN_HOST_TIMING=1` | On stderr: how long the host takes to queue each forward pass (for decode, how much of it reading PLE rows), and each expert rebalance and swap share with its size. |
 | `AIRUN_DENSE_Q6K=1` | The non-expert Q8_0 matrices (attention, delta-net, hyper-connection, shared-expert and output projections) go to VRAM as Q6_K, converted at load: ~25% fewer bytes read per token and ~0.5 GB less VRAM on Qwen4-35B-A3B, perplexity +0.5%. Peak decode does not rise (the host becomes the limit), but on a GPU that other programs also use it keeps decode steady: on an RTX 5060 8 GB with a browser and chat apps open, 56-63 tok/s against 21-67 without it. |

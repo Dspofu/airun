@@ -673,12 +673,32 @@ pub fn moe_experts_scaled(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8]
     // The calling thread takes chunks too (the pool's workers already flush).
     flush_denormals();
     let _stats = Stats::start(nu * (2 * ff * g_row + k * d_row));
+    // The buffers below are this thread's, kept between calls: a prompt
+    // batch's request has thousands of pairs, and fresh zeroed allocations
+    // of that size cost their page faults every layer. Every element a call
+    // reads it has written first.
+    let mut guard = MOE_SCRATCH.with(|c| c.take());
+    let sc = &mut guard;
+    let grow_i8 = |v: &mut Vec<i8>, n: usize| if v.len() < n { v.resize(n, 0) };
+    let grow_f32 = |v: &mut Vec<f32>, n: usize| if v.len() < n { v.resize(n, 0.0) };
+    grow_i8(&mut sc.q, n_tok * k);
+    grow_f32(&mut sc.d, n_tok * kb);
+    grow_f32(&mut sc.ds, n_tok * kb);
+    grow_i8(&mut sc.pq, np * k);
+    grow_f32(&mut sc.pd, np * kb);
+    grow_f32(&mut sc.pds, np * kb);
+    grow_f32(&mut sc.h, np * ff);
+    grow_i8(&mut sc.hq, np * ff);
+    grow_f32(&mut sc.hd, np * fb);
+    grow_f32(&mut sc.hs, np * fb);
+    grow_f32(&mut sc.part, np * k);
     // Each token's row as int8 once, then copied per pair so that an
     // expert's pairs sit side by side for the four-token row kernels.
-    let (mut q, mut d, mut ds) = (vec![0i8; n_tok * k], vec![0f32; n_tok * kb], vec![0f32; n_tok * kb]);
-    quantize_into(&x[..n_tok * k], &mut q, &mut d);
-    block_sums(&q, &d, &mut ds);
-    let (mut pq, mut pd, mut pds) = (vec![0i8; np * k], vec![0f32; np * kb], vec![0f32; np * kb]);
+    let (q, d, ds) = (&mut sc.q[..n_tok * k], &mut sc.d[..n_tok * kb], &mut sc.ds[..n_tok * kb]);
+    quantize_into(&x[..n_tok * k], q, d);
+    block_sums(q, d, ds);
+    let (q, d, ds) = (&*q, &*d, &*ds);
+    let (pq, pd, pds) = (&mut sc.pq[..np * k], &mut sc.pd[..np * kb], &mut sc.pds[..np * kb]);
     for (p, &i) in order.iter().enumerate() {
         let t = pairs[i].1;
         pq[p * k..(p + 1) * k].copy_from_slice(&q[t * k..(t + 1) * k]);
@@ -696,18 +716,16 @@ pub fn moe_experts_scaled(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8]
     const DN: usize = 32;
     let per = ff / GU;
     let dper = k.div_ceil(DN);
-    let mut h = vec![0f32; np * ff];
-    let mut hq = vec![0i8; np * ff];
-    let mut hd = vec![0f32; np * fb];
-    let mut hs = vec![0f32; np * fb];
-    let mut part = vec![0f32; np * k];
+    let (pq, pd, pds) = (&*pq, &*pd, &*pds);
+    let (h, hq, hd, hs, part) = (&mut sc.h[..np * ff], &mut sc.hq[..np * ff], &mut sc.hd[..np * fb],
+        &mut sc.hs[..np * fb], &mut sc.part[..np * k]);
     let left: Vec<AtomicUsize> = (0..nu).map(|_| AtomicUsize::new(per)).collect();
     let ready: Vec<AtomicBool> = (0..nu).map(|_| AtomicBool::new(false)).collect();
     {
         let (hp, hqp, hdp, hsp, pp) = (Ptr(h.as_mut_ptr()), Ptr(hq.as_mut_ptr()), Ptr(hd.as_mut_ptr()),
             Ptr(hs.as_mut_ptr()), Ptr(part.as_mut_ptr()));
-        let (hp, hqp, hdp, hsp, pp, pq, pd, pds, left, ready, used, starts, order) =
-            (&hp, &hqp, &hdp, &hsp, &pp, &pq, &pd, &pds, &left, &ready, &used, &starts, &order);
+        let (hp, hqp, hdp, hsp, pp, left, ready, used, starts, order) =
+            (&hp, &hqp, &hdp, &hsp, &pp, &left, &ready, &used, &starts, &order);
         pool().run(nu * per + nu * dper, &|c| {
             if c < nu * per {
                 let (u, r0) = (c / per, c % per * GU);
@@ -780,14 +798,83 @@ pub fn moe_experts_scaled(gty: GgmlType, dty: GgmlType, experts: &[(&[u8], &[u8]
             }
         });
     }
-    // Each token's pairs added in expert order.
-    for (p, &i) in order.iter().enumerate() {
-        let t = pairs[i].1;
-        for (o, v) in y[t * k..(t + 1) * k].iter_mut().zip(&part[p * k..(p + 1) * k]) {
-            *o += v;
+    // Each token's pairs added in expert order: on this thread for a pass
+    // of a few tokens, on the pool, a chunk of tokens each, for a prompt
+    // batch's thousands of pairs (the same order either way).
+    let part = &*part;
+    if np * k < 1 << 20 {
+        for (p, &i) in order.iter().enumerate() {
+            let t = pairs[i].1;
+            for (o, v) in y[t * k..(t + 1) * k].iter_mut().zip(&part[p * k..(p + 1) * k]) {
+                *o += v;
+            }
         }
+    } else {
+        // Token t's pairs (in `order` position) are by_tok[tok_at[t]..tok_at[t + 1]].
+        let mut tok_at = vec![0usize; n_tok + 1];
+        for &(_, t, _) in pairs {
+            tok_at[t + 1] += 1;
+        }
+        for t in 0..n_tok {
+            tok_at[t + 1] += tok_at[t];
+        }
+        let mut fill = tok_at.clone();
+        let mut by_tok = vec![0usize; np];
+        for (p, &i) in order.iter().enumerate() {
+            let t = pairs[i].1;
+            by_tok[fill[t]] = p;
+            fill[t] += 1;
+        }
+        const TOK: usize = 8;
+        let yp = Ptr(y.as_mut_ptr());
+        let (yp, tok_at, by_tok) = (&yp, &tok_at, &by_tok);
+        pool().run(n_tok.div_ceil(TOK), &|c| {
+            for t in c * TOK..((c + 1) * TOK).min(n_tok) {
+                // SAFETY: row t of y belongs to this chunk only.
+                let yt = unsafe { std::slice::from_raw_parts_mut(yp.0.add(t * k), k) };
+                for &p in &by_tok[tok_at[t]..tok_at[t + 1]] {
+                    for (o, v) in yt.iter_mut().zip(&part[p * k..(p + 1) * k]) {
+                        *o += v;
+                    }
+                }
+            }
+        });
     }
+    guard_return(guard);
     Ok(())
+}
+
+/// The scratch of [`moe_experts_scaled`], kept per calling thread.
+#[derive(Default)]
+struct MoeScratch {
+    q: Vec<i8>,
+    d: Vec<f32>,
+    ds: Vec<f32>,
+    pq: Vec<i8>,
+    pd: Vec<f32>,
+    pds: Vec<f32>,
+    h: Vec<f32>,
+    hq: Vec<i8>,
+    hd: Vec<f32>,
+    hs: Vec<f32>,
+    part: Vec<f32>,
+}
+
+thread_local! {
+    static MOE_SCRATCH: std::cell::Cell<MoeScratch> = std::cell::Cell::new(MoeScratch::default());
+}
+
+/// Puts the scratch back for this thread's next call, unless it grew past
+/// MOE_SCRATCH_KEEP: an unusually large request's buffers go back to the
+/// system rather than stay with the thread for good.
+fn guard_return(sc: MoeScratch) {
+    const MOE_SCRATCH_KEEP: usize = 64 << 20;
+    let bytes = sc.q.capacity() + sc.pq.capacity() + sc.hq.capacity()
+        + 4 * (sc.d.capacity() + sc.ds.capacity() + sc.pd.capacity() + sc.pds.capacity() + sc.h.capacity()
+            + sc.hd.capacity() + sc.hs.capacity() + sc.part.capacity());
+    if bytes <= MOE_SCRATCH_KEEP {
+        MOE_SCRATCH.with(|c| c.set(sc));
+    }
 }
 
 /// [`quantize`] into slices the caller sized (x.len() values, x.len() / 32

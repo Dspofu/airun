@@ -903,7 +903,11 @@ __global__ void moe_combine_kernel(const float* __restrict__ ypair, const float*
     const int t = (int)(idx / n_embd), row = (int)(idx % n_embd);
     float total = 0.0f;
     for (int k = 0; k < top_k; ++k) {
-        total = fmaf(weights[(size_t)t * top_k + k], ypair[((size_t)t * top_k + k) * n_embd + row], total);
+        // A zero weight is a pair computed elsewhere (the CPU's, see
+        // moe_cpu_pf_wait_kernel), whose ypair row was never written; for any
+        // other pair skipping it changes nothing (fmaf(0, y, total) == total).
+        const float w = weights[(size_t)t * top_k + k];
+        if (w != 0.0f) total = fmaf(w, ypair[((size_t)t * top_k + k) * n_embd + row], total);
     }
     y[idx] += total;
 }
@@ -1031,7 +1035,8 @@ __global__ __launch_bounds__(128) void moe_mma_gate_up_kernel(
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
     if (p0 == p1) return;
-    if (resident && (resident[e] != 0) != (direct != 0)) return;
+    // 2 in the map: an expert the CPU computes (moe_cpu_plan), in no pass here.
+    if (resident && (resident[e] > 1 || (resident[e] != 0) != (direct != 0))) return;
     const int row0 = blockIdx.x * MMA_GU_ROWS;
     const int rows = min(MMA_GU_ROWS, ff - row0);
     const size_t raw_bytes = direct ? 0 : (size_t)MMA_GU_ROWS * row_bytes;
@@ -1103,7 +1108,8 @@ __global__ __launch_bounds__(128) void moe_mma_down_kernel(
     const int e = blockIdx.y;
     const int p0 = offsets[e], p1 = offsets[e + 1];
     if (p0 == p1) return;
-    if (resident && (resident[e] != 0) != (direct != 0)) return;
+    // 2 in the map: an expert the CPU computes (moe_cpu_plan), in no pass here.
+    if (resident && (resident[e] > 1 || (resident[e] != 0) != (direct != 0))) return;
     const int row0 = blockIdx.x * MMA_DN_ROWS;
     const int rows = min(MMA_DN_ROWS, n_embd - row0);
     const size_t raw_bytes = direct ? 0 : (size_t)MMA_DN_ROWS * row_bytes;
@@ -1247,6 +1253,14 @@ __global__ void moe_copy_jobs_kernel(const unsigned long long* __restrict__ src,
 #define MBOX_LATE  16     // u32: requests the GPU computed itself, the CPU being late
 #define MBOX_T     20     // i32: tokens
 #define MBOX_K     24     // i32: routed slots per token (top_k)
+#define MBOX_MODE  28     // i32: 0 a pass of few tokens (this layout), 1 a prompt batch (moe_cpu_plan's area)
+#define MBOX_PAIR_NS 32   // f32, CPU -> GPU: measured CPU time of a (token, expert) pair, ns; 0 not yet known
+#define MBOX_EXPERT_NS 36 // f32, CPU -> GPU: measured CPU time per expert of a request, ns
+#define MBOX_NP    40     // i32: pairs of a prompt request
+#define MBOX_HOST  44     // i32: host-side experts the prompt batch routed to, the CPU's or not ...
+#define MBOX_HOSTP 48     // i32: ... and their pairs (for AIRUN_MOE_CPU_STATS)
+#define MBOX_PERR  52     // u32: a prompt request the CPU could not serve (MBOX_ERR's for prompts)
+#define MBOX_PLATE 56     // u32: prompt layers the GPU read from RAM, the CPU being late (MBOX_LATE's)
 #define MBOX_EXPERTS 128
 #define MBOX_PAIRS 128    // slots (tokens * top_k) a request can have
 #define MBOX_TOKENS 16
@@ -1357,6 +1371,7 @@ __global__ void moe_cpu_post_kernel(
         *(volatile int*)(mbox + MBOX_N) = min(listed - g, MBOX_EXPERTS);
         *(volatile int*)(mbox + MBOX_T) = n_tokens;
         *(volatile int*)(mbox + MBOX_K) = top_k;
+        *(volatile int*)(mbox + MBOX_MODE) = 0;
         __threadfence_system();
         *(volatile unsigned int*)(mbox + MBOX_SEQ) = s;
     }
@@ -1414,6 +1429,305 @@ __global__ void moe_cpu_wait_kernel(unsigned int* __restrict__ seq, uint8_t* __r
                 y4[i + u * step] = o;
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompt batches: some host-side experts multiplied by the CPU
+// ---------------------------------------------------------------------------
+//
+// A grouped pass reads every routed host-side expert across PCIe once per
+// batch. On a slow link that is the whole prefill, while the CPU could
+// multiply the experts with few tokens faster than their weights cross.
+// moe_cpu_plan_kernel chooses, per host-side expert of the batch, CPU or
+// link: the CPU's cost of an expert is the measured per-expert plus
+// per-pair time the CPU leader keeps in the mailbox (MBOX_EXPERT_NS,
+// MBOX_PAIR_NS), the link's its bytes at the GPU's measured host-to-device
+// bandwidth. Experts go to the CPU fewest tokens first while each costs the
+// CPU less than its copy and the pass's end (the later of the CPU's work and
+// the link's: the experts left plus the CPU's result rows) comes sooner.
+// The chosen ones are 2 in the residency map handed to the grouped kernels,
+// which skip them; the rows they need are posted compacted (rowtok) into the
+// prompt area; the CPU's sums come back through the same mailbox number and
+// echo as a decode request.
+//
+// seq (device u32): [0] request number, [1] 1 when this pass posted nothing,
+// [2] cooldown after a timeout, [3] 1 when the CPU's rows are to be added,
+// [4] the posted rows, [5] the expected CPU time in microseconds.
+struct MoeCpuPf {
+    uint8_t* mbox;
+    unsigned long long* addr;   // [n_experts][3] gate, up, down of each listed expert (host area)
+    float* gs;                  // [n_experts] the gate's per-expert scale of each, else 1
+    int32_t* pe;                // [cap_pairs] the pair's listed expert
+    int32_t* pr;                // [cap_pairs] the pair's posted row
+    float* pw;                  // [cap_pairs] the pair's routing weight
+    float* x;                   // [cap_tokens][n_embd] posted rows
+    float* y;                   // [cap_tokens][n_embd] the CPU's sums
+    uint8_t* res;               // [n_experts] device: the residency map for this pass (2: the CPU's)
+    uint8_t* fb;                // [n_experts] device: the fallback pass's map after the wait
+    int32_t* rowmap;            // [cap_tokens] device: token -> posted row
+    int32_t* rowtok;            // [cap_tokens] device: posted row -> token
+    unsigned int* seq;          // device, 6 u32
+    int32_t cap_tokens, cap_pairs;
+    float link_ns_per_byte;     // the GPU's host-to-device link
+    float expert_bytes;         // gate + up + down of one expert
+};
+
+// Mirrored by hybrid::MoeCpuPf: thirteen pointers, then four 32-bit fields.
+static_assert(sizeof(MoeCpuPf) == 13 * 8 + 4 * 4, "MoeCpuPf must match hybrid::MoeCpuPf in airun-cuda");
+
+#define PF_THREADS 512
+#define PF_MAX_TOKENS 8192
+#define PF_MAX_EXPERTS 1024
+// The wait for the CPU: the expected time three times over plus the decode
+// timeout, under 1.5 s (Windows' watchdog resets the GPU at 2 s).
+#define PF_TIMEOUT_MAX_NS 1500000000ull
+
+__global__ __launch_bounds__(PF_THREADS) void moe_cpu_plan_kernel(
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ perm, const float* __restrict__ weights,
+    const int32_t* __restrict__ ids, const uint8_t* __restrict__ resident, const unsigned long long* __restrict__ gate_tab,
+    const unsigned long long* __restrict__ up_tab, const unsigned long long* __restrict__ down_tab,
+    const float* __restrict__ gse, const int n_tokens, const int top_k, const int n_experts, const int n_embd,
+    const int layer, MoeCpuPf pf) {
+    AIRUN_PDL_WAIT();
+    (void)ids;
+    __shared__ unsigned int bits[PF_MAX_TOKENS / 32];
+    __shared__ int order[PF_MAX_EXPERTS];
+    __shared__ int base[PF_MAX_EXPERTS];
+    __shared__ int wpre[PF_MAX_TOKENS / 32];
+    __shared__ int s_skip, s_cand, s_new, s_ok, s_taken, s_pairs, s_rows, s_hostp;
+    __shared__ float s_cpu, s_gpu;
+    const int tid = threadIdx.x;
+    uint8_t* mbox = pf.mbox;
+    unsigned int* seq = pf.seq;
+    const float pair_ns = *(const volatile float*)(mbox + MBOX_PAIR_NS);
+    const float expert_ns = *(const volatile float*)(mbox + MBOX_EXPERT_NS);
+    if (tid == 0) {
+        int skip = n_tokens > pf.cap_tokens || n_tokens > PF_MAX_TOKENS || n_experts > PF_MAX_EXPERTS
+            || !(pair_ns > 0.0f) || !(pf.link_ns_per_byte > 0.0f);
+        // Still on a request the GPU gave up on, or cooling down after one:
+        // everything crosses the link, as with no CPU.
+        if (!skip && (seq[2] > 0 || *(const volatile unsigned int*)(mbox + MBOX_DONE) != seq[0])) {
+            skip = 1;
+            *(volatile unsigned int*)(mbox + MBOX_PLATE) += 1u;   // one writer: kernels of one stream
+        }
+        if (seq[2] > 0) seq[2] -= 1;
+        s_skip = skip;
+    }
+    __syncthreads();
+    if (s_skip) {
+        for (int e = tid; e < n_experts; e += PF_THREADS) pf.res[e] = resident[e] ? 1 : 0;
+        if (tid == 0) { seq[1] = 1; seq[3] = 0; seq[4] = 0; }
+        return;
+    }
+    const int words = (n_tokens + 31) / 32;
+    for (int w = tid; w < words; w += PF_THREADS) bits[w] = 0u;
+    // The host-side experts the batch routed to, fewest pairs first (ties by
+    // expert): a rank sort, n_experts is small.
+    for (int e = tid; e < n_experts; e += PF_THREADS) {
+        const int c = offsets[e + 1] - offsets[e];
+        if (c > 0 && !resident[e]) {
+            int rank = 0;
+            for (int f = 0; f < n_experts; ++f) {
+                const int cf = offsets[f + 1] - offsets[f];
+                if (cf > 0 && !resident[f] && (cf < c || (cf == c && f < e))) ++rank;
+            }
+            order[rank] = e;
+        }
+    }
+    if (tid == 0) {
+        int cand = 0, hp = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            const int c = offsets[e + 1] - offsets[e];
+            if (c > 0 && !resident[e]) { ++cand; hp += c; }
+        }
+        s_cand = cand;
+        s_hostp = hp;
+        s_taken = 0;
+        s_pairs = 0;
+        s_cpu = 0.0f;
+        s_gpu = (float)cand * pf.expert_bytes * pf.link_ns_per_byte;
+    }
+    __syncthreads();
+    const float link_e = pf.expert_bytes * pf.link_ns_per_byte;
+    const float row_ns = (float)n_embd * 4.0f * pf.link_ns_per_byte;
+    for (int i = 0; i < s_cand; ++i) {
+        const int e = order[i];
+        const int p0 = offsets[e], p1 = offsets[e + 1];
+        if (tid == 0) s_new = 0;
+        __syncthreads();
+        int fresh = 0;
+        for (int p = p0 + tid; p < p1; p += PF_THREADS) {
+            const int t = perm[p] / top_k;
+            if (!(bits[t >> 5] & (1u << (t & 31)))) ++fresh;
+        }
+        if (fresh) atomicAdd(&s_new, fresh);
+        __syncthreads();
+        if (tid == 0) {
+            const float cpu_e = expert_ns + (float)(p1 - p0) * pair_ns;
+            const float cpu = s_cpu + cpu_e;
+            const float gpu = s_gpu - link_e + (float)s_new * row_ns;
+            const int ok = cpu_e < link_e && fmaxf(cpu, gpu) < fmaxf(s_cpu, s_gpu)
+                && s_pairs + (p1 - p0) <= pf.cap_pairs;
+            if (ok) {
+                base[s_taken] = s_pairs;
+                s_pairs += p1 - p0;
+                s_taken += 1;
+                s_cpu = cpu;
+                s_gpu = gpu;
+            }
+            s_ok = ok;
+        }
+        __syncthreads();
+        if (!s_ok) break;
+        for (int p = p0 + tid; p < p1; p += PF_THREADS) {
+            const int t = perm[p] / top_k;
+            atomicOr(&bits[t >> 5], 1u << (t & 31));
+        }
+        __syncthreads();
+    }
+    const int taken = s_taken;
+    // The map for this pass's grouped kernels.
+    for (int e = tid; e < n_experts; e += PF_THREADS) pf.res[e] = resident[e] ? 1 : 0;
+    __syncthreads();
+    if (taken == 0) {
+        if (tid == 0) { seq[1] = 1; seq[3] = 0; seq[4] = 0; }
+        return;
+    }
+    for (int i = tid; i < taken; i += PF_THREADS) {
+        const int e = order[i];
+        pf.res[e] = 2;
+        pf.addr[3 * i + 0] = gate_tab[e];
+        pf.addr[3 * i + 1] = up_tab[e];
+        pf.addr[3 * i + 2] = down_tab[e];
+        pf.gs[i] = gse ? gse[e] : 1.0f;
+    }
+    // Posted rows: the touched tokens in order.
+    if (tid == 0) {
+        int r = 0;
+        for (int w = 0; w < words; ++w) { wpre[w] = r; r += __popc(bits[w]); }
+        s_rows = r;
+    }
+    __syncthreads();
+    for (int t = tid; t < n_tokens; t += PF_THREADS) {
+        const unsigned int w = bits[t >> 5];
+        if (w & (1u << (t & 31))) {
+            const int r = wpre[t >> 5] + __popc(w & ((1u << (t & 31)) - 1u));
+            pf.rowmap[t] = r;
+            pf.rowtok[r] = t;
+        }
+    }
+    __syncthreads();
+    for (int i = 0; i < taken; ++i) {
+        const int e = order[i];
+        const int p0 = offsets[e], p1 = offsets[e + 1];
+        for (int p = p0 + tid; p < p1; p += PF_THREADS) {
+            const int s = perm[p];
+            const int q = base[i] + (p - p0);
+            pf.pe[q] = i;
+            pf.pr[q] = pf.rowmap[s / top_k];
+            pf.pw[q] = weights[s];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        seq[1] = 0;
+        seq[3] = 0;
+        seq[4] = (unsigned int)s_rows;
+        seq[5] = (unsigned int)fminf(s_cpu * 1e-3f, 4e9f);
+        *(volatile int*)(mbox + MBOX_LAYER) = layer;
+        *(volatile int*)(mbox + MBOX_N) = taken;
+        *(volatile int*)(mbox + MBOX_T) = s_rows;
+        *(volatile int*)(mbox + MBOX_K) = top_k;
+        *(volatile int*)(mbox + MBOX_NP) = s_pairs;
+        *(volatile int*)(mbox + MBOX_HOST) = s_cand;
+        *(volatile int*)(mbox + MBOX_HOSTP) = s_hostp;
+        *(volatile int*)(mbox + MBOX_MODE) = 1;
+        __threadfence_system();
+    }
+}
+
+// The posted rows of x into the prompt area: as 16-byte stores from many
+// blocks, so the writes stream across PCIe.
+__global__ void moe_cpu_pf_rows_kernel(const float* __restrict__ x, const int n_embd, MoeCpuPf pf) {
+    AIRUN_PDL_WAIT();
+    if (pf.seq[1] != 0) return;
+    const int rows = (int)pf.seq[4];
+    const int n4 = n_embd / 4;
+    const size_t total = (size_t)rows * n4;
+    float4* out = (float4*)pf.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const int r = (int)(i / n4), c = (int)(i % n4);
+        out[i] = ((const float4*)x)[(size_t)pf.rowtok[r] * n4 + c];
+    }
+    __threadfence_system();
+}
+
+// The request's number, once its rows are out (one thread).
+__global__ void moe_cpu_pf_send_kernel(MoeCpuPf pf) {
+    AIRUN_PDL_WAIT();
+    if (pf.seq[1] != 0) return;
+    const unsigned int s = pf.seq[0] + 1;
+    pf.seq[0] = s;
+    __threadfence_system();
+    *(volatile unsigned int*)(pf.mbox + MBOX_SEQ) = s;
+}
+
+// Waits for the CPU's answer (one block; thread 0 spins). Answered: the
+// CPU's pairs get weight 0, which the combine skips, and the fallback map is
+// all 2 (nothing). Late: the fallback map is 0 for the CPU's experts, so
+// the pass after this one reads them from RAM, and the weights stay.
+__global__ void moe_cpu_pf_wait_kernel(const int32_t* __restrict__ ids, float* __restrict__ weights, const int slots,
+                                       const int n_experts, MoeCpuPf pf) {
+    AIRUN_PDL_WAIT();
+    __shared__ int ok;
+    unsigned int* seq = pf.seq;
+    if (seq[1] != 0) {
+        for (int e = threadIdx.x; e < n_experts; e += blockDim.x) pf.fb[e] = 2;
+        return;
+    }
+    if (threadIdx.x == 0) {
+        int good = 1;
+        const unsigned int s = seq[0];
+        const volatile unsigned int* done = (const volatile unsigned int*)(pf.mbox + MBOX_DONE);
+        const unsigned long long want = MBOX_TIMEOUT_NS + 3000ull * seq[5];
+        const unsigned long long limit = want < PF_TIMEOUT_MAX_NS ? want : PF_TIMEOUT_MAX_NS;
+        const unsigned long long t0 = globaltimer_ns();
+        while (*done != s) {
+            if (globaltimer_ns() - t0 > limit) {
+                good = 0;
+                *(volatile unsigned int*)(pf.mbox + MBOX_PLATE) += 1u;   // one writer: kernels of one stream
+                seq[2] = MBOX_COOLDOWN;
+                break;
+            }
+            __nanosleep(1000);
+        }
+        __threadfence_system();
+        seq[3] = good;
+        ok = good;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_experts; e += blockDim.x) pf.fb[e] = (!ok && pf.res[e] == 2) ? 0 : 2;
+    if (!ok) return;
+    for (int s = threadIdx.x; s < slots; s += blockDim.x) if (pf.res[ids[s]] == 2) weights[s] = 0.0f;
+}
+
+// y[rowtok[r]] += the CPU's row r, when it answered: reads of host memory
+// from many blocks, 16 bytes each (__ldcv: never an earlier request's line).
+__global__ void moe_cpu_pf_add_kernel(float* __restrict__ y, const int n_embd, MoeCpuPf pf) {
+    AIRUN_PDL_WAIT();
+    if (pf.seq[1] != 0 || pf.seq[3] == 0) return;
+    const int rows = (int)pf.seq[4];
+    const int n4 = n_embd / 4;
+    const size_t total = (size_t)rows * n4;
+    const float4* in = (const float4*)pf.y;
+    float4* y4 = (float4*)y;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const int r = (int)(i / n4), c = (int)(i % n4);
+        const float4 v = __ldcv(in + i);
+        float4& o = y4[(size_t)pf.rowtok[r] * n4 + c];
+        o.x += v.x; o.y += v.y; o.z += v.z; o.w += v.w;
     }
 }
 
@@ -1902,6 +2216,61 @@ airun_status airun_moe_cpu_wait(const void* seq, void* mbox, void* y, int32_t n_
         return AIRUN_ERR_BAD_ARG;
     moe_cpu_wait_kernel<<<1, 512, 0, stream>>>((unsigned int*)seq, (uint8_t*)mbox, (float*)y, n_embd,
                                                (int32_t*)sidx, n_tokens * top_k, n_tokens);
+    AIRUN_CHECK_LAUNCH();
+}
+
+// Whether airun_moe_grouped runs a batch of n_tokens on the tensor-core
+// kernels, the ones that read a residency map (and skip its 2s).
+static bool moe_grouped_mma(int32_t n_tokens, int32_t k, int32_t ff, uint64_t gate_row_bytes, uint64_t down_row_bytes) {
+    const size_t gu_tile = (size_t)2 * MMA_GU_ROWS * MMA_LD * sizeof(half);
+    const size_t dn_tile = (size_t)MMA_DN_ROWS * MMA_LD * sizeof(half);
+    const size_t gu_stage = ((2 * MMA_GU_ROWS * gate_row_bytes + 15) & ~(size_t)15) + gu_tile;
+    const size_t dn_stage = ((MMA_DN_ROWS * down_row_bytes + 15) & ~(size_t)15) + dn_tile;
+    return n_tokens >= MMA_MIN_TOKENS && moe_mma_usable(k, ff) && gu_stage <= 96 * 1024 && dn_stage <= 96 * 1024;
+}
+
+int32_t airun_moe_grouped_mma(int32_t n_tokens, int32_t k, int32_t ff, uint64_t gate_row_bytes,
+                              uint64_t down_row_bytes) {
+    return moe_grouped_mma(n_tokens, k, ff, gate_row_bytes, down_row_bytes) ? 1 : 0;
+}
+
+// The prompt batch's CPU share (see moe_cpu_plan_kernel): plans it, posts
+// its rows and number. `offsets` and `perm` are airun_moe_sort's.
+airun_status airun_moe_cpu_pf_post(const void* offsets, const void* perm, const void* weights, const void* ids,
+                                   const void* resident, const void* gate_tab, const void* up_tab,
+                                   const void* down_tab, const void* gse, const void* x, int32_t n_tokens,
+                                   int32_t top_k, int32_t n_experts, int32_t n_embd, int32_t layer,
+                                   const MoeCpuPf* pf, cudaStream_t stream) {
+    if (!pf || n_tokens <= 0 || top_k <= 0 || n_embd % 4 != 0 || n_experts > PF_MAX_EXPERTS) return AIRUN_ERR_BAD_ARG;
+    moe_cpu_plan_kernel<<<1, PF_THREADS, 0, stream>>>((const int32_t*)offsets, (const int32_t*)perm,
+        (const float*)weights, (const int32_t*)ids, (const uint8_t*)resident, (const unsigned long long*)gate_tab,
+        (const unsigned long long*)up_tab, (const unsigned long long*)down_tab, (const float*)gse, n_tokens, top_k,
+        n_experts, n_embd, layer, *pf);
+    const size_t total = (size_t)n_tokens * (n_embd / 4);
+    const size_t want = (total + 255) / 256;
+    const unsigned blocks = (unsigned)(want < 128 ? (want > 0 ? want : 1) : 128);
+    moe_cpu_pf_rows_kernel<<<blocks, 256, 0, stream>>>((const float*)x, n_embd, *pf);
+    moe_cpu_pf_send_kernel<<<1, 1, 0, stream>>>(*pf);
+    AIRUN_CHECK_LAUNCH();
+}
+
+// Waits for the answer to airun_moe_cpu_pf_post (see moe_cpu_pf_wait_kernel).
+airun_status airun_moe_cpu_pf_wait(const void* ids, void* weights, int32_t n_tokens, int32_t top_k,
+                                   int32_t n_experts, const MoeCpuPf* pf, cudaStream_t stream) {
+    if (!pf || n_tokens <= 0 || top_k <= 0) return AIRUN_ERR_BAD_ARG;
+    moe_cpu_pf_wait_kernel<<<1, 512, 0, stream>>>((const int32_t*)ids, (float*)weights, n_tokens * top_k,
+                                                   n_experts, *pf);
+    AIRUN_CHECK_LAUNCH();
+}
+
+// Adds the CPU's rows of the answered request to y (n_tokens rows).
+airun_status airun_moe_cpu_pf_add(void* y, int32_t n_tokens, int32_t n_embd, const MoeCpuPf* pf,
+                                  cudaStream_t stream) {
+    if (!pf || n_tokens <= 0 || n_embd % 4 != 0) return AIRUN_ERR_BAD_ARG;
+    const size_t total = (size_t)n_tokens * (n_embd / 4);
+    const size_t want = (total + 255) / 256;
+    const unsigned blocks = (unsigned)(want < 256 ? (want > 0 ? want : 1) : 256);
+    moe_cpu_pf_add_kernel<<<blocks, 256, 0, stream>>>((float*)y, n_embd, *pf);
     AIRUN_CHECK_LAUNCH();
 }
 

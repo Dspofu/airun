@@ -446,8 +446,11 @@ fn publish_into(batch: &mut SwapBatch, tensors: [&GpuTensor; 3], stream: &Stream
 /// that step's output is missing those experts. Layers the GPU computed
 /// itself because the CPU was late are only reported, once a while.
 fn cpu_experts_ok(states: &[DeviceState]) -> Result<()> {
-    static LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // Late layers so far, and the count at which the next note prints, of
+    // decode passes and of prompt batches.
+    static LATE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static WARNED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     for st in states {
         let Some(cx) = st.moe.as_ref().and_then(|m| m.cpu.as_ref()) else { continue };
         if let Some(e) = cx.take_error() {
@@ -455,18 +458,30 @@ fn cpu_experts_ok(states: &[DeviceState]) -> Result<()> {
                 "the CPU could not compute the experts of decode request {e}; rerun with AIRUN_MOE_CPU=0 \
                  to copy them to the GPU instead, and report this with the model and the command")));
         }
-        let late = u64::from(cx.take_late());
-        if late > 0 {
-            use std::sync::atomic::Ordering::Relaxed;
-            let total = LATE.fetch_add(late, Relaxed) + late;
-            // At 1, 100, 10 000... late layers: a timeout costs 50 ms, then the
-            // next 96 layers skip the CPU.
-            let warned = WARNED.load(Relaxed);
-            if total >= warned.max(1) {
-                WARNED.store(total.saturating_mul(100), Relaxed);
-                eprintln!("note: the CPU fell behind on {total} decode layer(s) (other programs busy?); the GPU \
-                    read those experts from RAM instead. Fewer CPU threads (AIRUN_CPU_THREADS) or AIRUN_MOE_CPU=0 \
-                    avoid it if it keeps happening");
+        if let Some(e) = cx.take_prompt_error() {
+            return Err(CoreError::Other(format!(
+                "the CPU could not compute the experts of prompt request {e}; rerun with \
+                 AIRUN_NO_MOE_CPU_PROMPT=1 to read a prompt's experts over PCIe instead (decode keeps the CPU), \
+                 and report this with the model and the command")));
+        }
+        for (i, late) in [u64::from(cx.take_late()), u64::from(cx.take_prompt_late())].into_iter().enumerate() {
+            if late == 0 {
+                continue;
+            }
+            let total = LATE[i].fetch_add(late, Relaxed) + late;
+            // At 1, 100, 10 000... late layers: a timeout costs its wait,
+            // then the next 96 layers skip the CPU.
+            if total >= WARNED[i].load(Relaxed).max(1) {
+                WARNED[i].store(total.saturating_mul(100), Relaxed);
+                if i == 0 {
+                    eprintln!("note: the CPU fell behind on {total} decode layer(s) (other programs busy?); the GPU \
+                        read those experts from RAM instead. Fewer CPU threads (AIRUN_CPU_THREADS) or AIRUN_MOE_CPU=0 \
+                        avoid it if it keeps happening");
+                } else {
+                    eprintln!("note: the CPU fell behind on {total} prompt layer(s) (other programs busy?); the GPU \
+                        read those experts from RAM instead. Fewer CPU threads (AIRUN_CPU_THREADS) or \
+                        AIRUN_NO_MOE_CPU_PROMPT=1 (prompts only) avoid it if it keeps happening");
+                }
             }
         }
     }
@@ -1535,7 +1550,19 @@ impl Runtime {
                             refs[l] = cpu_expert_layer(&model.layers[l], moe.n_experts_used);
                         }
                         if refs.iter().any(Option::is_some) {
-                            Some(crate::moe_cpu::CpuExperts::new(dev, refs, cfg.n_embd, moe.expert_ff, &stream)?)
+                            // Prompt batches weigh the CPU against this GPU's link.
+                            let shape = crate::moe_cpu::PromptShape {
+                                n_experts: moe.n_experts,
+                                top_k: moe.n_experts_used,
+                                max_batch: b,
+                                h2d_gbps: if crate::moe_cpu::prompt_enabled() && b >= GROUPED_MIN {
+                                    crate::loader::h2d_gbps(dev)
+                                } else {
+                                    None
+                                },
+                            };
+                            device::set_device(dev)?;
+                            Some(crate::moe_cpu::CpuExperts::new(dev, refs, cfg.n_embd, moe.expert_ff, &shape, &stream)?)
                         } else {
                             None
                         }
@@ -2610,7 +2637,9 @@ impl Runtime {
     /// them spinning.
     pub(crate) fn kick_cpu_experts(&self, n: usize) {
         let k = self.model.config.moe.as_ref().map_or(0, |m| m.n_experts_used);
-        if n >= GROUPED_MIN || !crate::moe_cpu::CpuExperts::takes(n, k) {
+        // A prompt batch may hand experts to the CPU too (run_moe).
+        if (n >= GROUPED_MIN || !crate::moe_cpu::CpuExperts::takes(n, k))
+            && !(n >= GROUPED_MIN && crate::moe_cpu::prompt_enabled()) {
             return;
         }
         for st in &self.states {
@@ -3215,8 +3244,10 @@ impl Runtime {
     }
 
     /// Whether a prompt chunk can go through [`Self::queue_forward_graphed`]:
-    /// a split over GPUs, graphs on, and no shard reads experts from host
-    /// memory (that path waits on the router's picks from the host). On one
+    /// a split over GPUs, graphs on, and no shard streams experts from the
+    /// file (that path waits on the router's picks from the host); the CPU
+    /// expert requests of a prompt batch are decided and posted on the GPU,
+    /// so they capture. On one
     /// GPU nothing overlaps, and capturing each chunk only costs (8B Q4_K,
     /// 10k tokens: 2.05 s against 2.01 s). A 27B split 8 + 56 layers over
     /// two GPUs comes out even; Qwen4-35B-A3B over three, +45-60%.
@@ -3224,7 +3255,7 @@ impl Runtime {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_PREFILL_GRAPH").is_ok_and(|v| v.trim() != "0"));
         self.states.len() > 1 && !off && !self.prefill_graph_off && !graphs_disabled() && !self.defer && self.mixed.is_none()
-            && !self.states.iter().any(|s| s.moe.as_ref().is_some_and(|m| m.upload.is_some() || m.cpu.is_some()))
+            && !self.states.iter().any(|s| s.moe.as_ref().is_some_and(|m| m.upload.is_some()))
             && !self.model.layers.iter().any(|l| !l.ram_copies.is_empty())
     }
 
@@ -6380,6 +6411,37 @@ impl Runtime {
             _ => None,
         };
 
+        // A prompt batch with host-side experts: the CPU takes those it
+        // finishes sooner than the link would carry them (moe_cpu_plan_kernel
+        // decides on the GPU, per expert, from the batch's routing). Posted
+        // here, before the shared expert, so the CPU starts early. Only on
+        // the tensor-core grouped kernels, which skip what the map gives the
+        // CPU.
+        let prompt_cx = match (&gate_exps.mapped, m.cpu.as_ref(), m.grouped.as_ref()) {
+            (Some(gm), Some(cx), Some((scratch, offsets, perm, _, _))) if grouped && !mmq
+                && cx.takes_prompt(layer, n)
+                && hybrid::moe_grouped_mma(n, cfg.n_embd, moe.expert_ff, gate_exps.row_bytes, down_exps.row_bytes) => {
+                let (Some(um), Some(dm)) = (&up_exps.mapped, &down_exps.mapped) else {
+                    return Err(CoreError::Other(
+                        "a layer's expert tensors disagree on where their experts live; reload the model".into()));
+                };
+                let bytes = gate_exps.expert_stride + up_exps.expert_stride + down_exps.expert_stride;
+                match cx.prompt_request(bytes) {
+                    Some(pf) => {
+                        hybrid::moe_sort(m.ids.as_ptr(), n * k, moe.n_experts, scratch.as_mut_ptr(),
+                            offsets.as_mut_ptr(), perm.as_mut_ptr(), stream)?;
+                        hybrid::moe_cpu_pf_post(offsets.as_ptr(), perm.as_ptr(), m.weights.as_ptr(), m.ids.as_ptr(),
+                            gm.resident.as_ptr(), gm.table.as_ptr(), um.table.as_ptr(), dm.table.as_ptr(),
+                            gate_exps.escale_ptr(), st.xb.as_ptr(), n, k, moe.n_experts, cfg.n_embd, layer, &pf,
+                            stream)?;
+                        Some(pf)
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+
         // The shared expert writes the output first; the routed experts then
         // accumulate on top, which avoids a separate buffer and a second add.
         if let Some(s) = shared.filter(|s| shared_fused(st, s, n)) {
@@ -6415,6 +6477,30 @@ impl Runtime {
             }
         }
         if let (Some((scratch, offsets, perm, ypair, xh)), true) = (&m.grouped, grouped) {
+            if let Some(pf) = prompt_cx {
+                // The experts the CPU took are 2 in this pass's map; after
+                // the wait, a pass over the fallback map reads from RAM the
+                // ones of a request the CPU did not answer in time (normally
+                // none), then the combine skips the CPU's pairs (weight 0)
+                // and its sums are added.
+                let with = |t: &GpuTensor, res: *mut std::ffi::c_void| hybrid::ExpertWeights { resident: res, ..ew(t) };
+                hybrid::moe_grouped_phase(with(gate_exps, pf.res), with(up_exps, pf.res), with(down_exps, pf.res),
+                    st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(), m.h.as_mut_ptr(),
+                    ypair.as_mut_ptr(), st.xb2.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k, moe.n_experts,
+                    xh.as_mut_ptr(), moe_overlap().then_some((&st.side, &st.fork, &st.join)),
+                    hybrid::GROUPED_PREPARE | hybrid::GROUPED_EXPERTS, stream)?;
+                hybrid::moe_cpu_pf_wait(m.ids.as_ptr(), m.weights.as_mut_ptr(), n, k, moe.n_experts, &pf, stream)?;
+                hybrid::moe_grouped_phase(with(gate_exps, pf.fb), with(up_exps, pf.fb), with(down_exps, pf.fb),
+                    st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(), m.h.as_mut_ptr(),
+                    ypair.as_mut_ptr(), st.xb2.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k, moe.n_experts,
+                    xh.as_mut_ptr(), None, hybrid::GROUPED_EXPERTS, stream)?;
+                hybrid::moe_grouped_phase(ew(gate_exps), ew(up_exps), ew(down_exps), st.xb.as_ptr(), perm.as_ptr(),
+                    offsets.as_ptr(), m.weights.as_ptr(), m.h.as_mut_ptr(), ypair.as_mut_ptr(), st.xb2.as_mut_ptr(),
+                    cfg.n_embd, moe.expert_ff, n, k, moe.n_experts, xh.as_mut_ptr(), None, hybrid::GROUPED_COMBINE,
+                    stream)?;
+                hybrid::moe_cpu_pf_add(st.xb2.as_mut_ptr(), n, cfg.n_embd, &pf, stream)?;
+                return Ok(());
+            }
             hybrid::moe_sort(m.ids.as_ptr(), n * k, moe.n_experts, scratch.as_mut_ptr(), offsets.as_mut_ptr(),
                 perm.as_mut_ptr(), stream)?;
             // The integer kernels, then only the combine of the fp16 path.
