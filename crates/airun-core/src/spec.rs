@@ -852,7 +852,7 @@ impl Runtime {
         // Every token's logits and pick on the output device, and its hidden
         // kept for the head.
         let cfg = &self.model.config;
-        let (vocab, d) = (cfg.vocab_size, cfg.n_embd);
+        let vocab = cfg.vocab_size;
         let st = self.states.last().expect("a runtime has at least one device");
         device::set_device(st.device)?;
         let (src, hw) = self.hidden_rows(st);
@@ -866,16 +866,9 @@ impl Runtime {
         }
         let sp = self.spec.as_mut().expect("set up by spec_init");
         let (dev, host) = self.rows_logits.as_mut().expect("allocated above");
-        const AT_ONCE: usize = 8;
-        for r0 in (0..n).step_by(AT_ONCE) {
-            let m = AT_ONCE.min(n - r0);
-            let out = dev.offset_ptr(r0 * vocab);
-            ops::matvec(out_w.kernel_type(), out_w.ptr(), st.xb.offset_ptr(r0 * d), out, d, vocab, m,
-                out_w.row_bytes, &st.stream)?;
-            if out_w.global_scale != 1.0 {
-                ops::scale(out, out_w.global_scale, m * vocab, &st.stream)?;
-            }
-        }
+        // One product for all the rows, as decode_rows (global scale
+        // included): the f32 kernel reads the whole head once a token.
+        matvec(out_w, &st.xb, dev, n, &st.q8act, &st.stream)?;
         for i in 0..n {
             ops::argmax(dev.offset_ptr(i * vocab), vocab, sp.rows_picks.offset_ptr(i), sp.scratch.as_mut_ptr(),
                 std::ptr::null_mut(), &st.stream)?;
@@ -1107,11 +1100,31 @@ impl Runtime {
         }
         let out_w = self.model.output_tensor();
         let vocab = draft_vocab(cfg.vocab_size);
+        // Several rows on the integer kernels, which read the head once for
+        // all of them (the f32 one reads it once a row). In passes of 8, the
+        // most the few-token kernels take. Not matvec(): the draft scores only
+        // the head's first rows. Their global scale stays out: it does not
+        // move the argmax.
         const AT_ONCE: usize = 8;
+        let int8 = r > 1 && takes_q8(out_w, r.min(AT_ONCE));
+        if int8 {
+            let q8 = &st.q8act;
+            q8.valid.set(false);
+            q8.fp4_valid.set(false);
+            q8.host_valid.set(false);
+            ops::quantize_act(sp.rows_osel.as_ptr(), q8.buf.as_mut_ptr(), r * d, stream)?;
+        }
         for r0 in (0..r).step_by(AT_ONCE) {
             let m = AT_ONCE.min(r - r0);
-            ops::matvec(out_w.kernel_type(), out_w.ptr(), sp.rows_osel.offset_ptr(r0 * d),
-                sp.rows_logits.offset_ptr(r0 * vocab), d, vocab, m, out_w.row_bytes, stream)?;
+            let out = sp.rows_logits.offset_ptr(r0 * vocab);
+            if int8 {
+                // block_q8a: 36 bytes per 32 activations.
+                ops::matvec_q8(out_w.kernel_type(), out_w.ptr(), st.q8act.buf.offset_ptr(r0 * d / 32 * 36), out, d,
+                    vocab, m, out_w.row_bytes, stream)?;
+            } else {
+                ops::matvec(out_w.kernel_type(), out_w.ptr(), sp.rows_osel.offset_ptr(r0 * d), out, d, vocab, m,
+                    out_w.row_bytes, stream)?;
+            }
         }
         for b in 0..r {
             ops::argmax(sp.rows_logits.offset_ptr(b * vocab), vocab, sp.rows_picks.offset_ptr(step * r + b),

@@ -2637,8 +2637,9 @@ fn test_moe_ffn(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
 /// combine) against the CPU, for Q8_0 and NVFP4 stacks with the scales a
 /// ModelOpt export brings: gate and up global ones, and one per expert on each
 /// stack (the gate's into the kernels, up's and down's on the routing
-/// weights). 96 tokens take the 32-token tiles, 320 the 64-token ones; one
-/// expert gets every token's first slot, one gets none.
+/// weights). 8 and 96 tokens take the 32-token tiles, 320 the 64-token ones;
+/// one expert gets every token's first slot, one gets none. At 8 tokens the
+/// integer kernels per (token, expert) pair, which run_moe picks there, too.
 fn test_moe_mmq(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     // The integer kernels copy weights 8 groups of 32 at a time.
     const N_EMBD: usize = 256;
@@ -2698,7 +2699,7 @@ fn test_moe_mmq(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
             println!("  skip  moe integer expert kernels {ty}: needs sm_80 or newer");
             continue;
         }
-        for n in [96usize, 320] {
+        for n in [8usize, 96, 320] {
             let x = rng.floats(n * N_EMBD);
             let ids: Vec<i32> = (0..n * TOP_K)
                 .map(|i| if i % TOP_K == 0 { 0 } else { ((i / TOP_K) % (N_EXPERTS - 2) + 1) as i32 })
@@ -2756,6 +2757,21 @@ fn test_moe_mmq(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
             let (abs, _) = compare(&cpu, &gpu);
             let peak = scale_of(&cpu);
             report.case(&format!("moe integer expert kernels {ty}, scaled, {n} tokens"),
+                format!("max_abs {abs:.3e} ({:.2}% of the output peak {peak:.3e})", 100.0 * abs / peak),
+                abs <= 0.02 * peak && peak > 1e-3);
+
+            if !airun_cuda::hybrid::moe_q8_takes(kt, n) {
+                continue;
+            }
+            let q8 = DeviceBuffer::<u8>::new(device, airun_cuda::hybrid::moe_q8_scratch_bytes(N_EMBD, TOP_K, FF))?;
+            let d_y = DeviceBuffer::<f32>::zeroed(device, n * N_EMBD, stream)?;
+            airun_cuda::hybrid::moe_gate_up(kt, d_gate.as_ptr(), d_up.as_ptr(), d_x.as_ptr(), d_ids.as_ptr(),
+                d_h.as_mut_ptr(), N_EMBD, FF, n, TOP_K, gate_row_bytes, gate_stride, q8.as_mut_ptr().cast(), (SG, SU),
+                d_pg.as_ptr().cast(), stream)?;
+            airun_cuda::hybrid::moe_down(kt, d_down.as_ptr(), d_h.as_ptr(), d_ids.as_ptr(), d_w.as_ptr(),
+                d_y.as_mut_ptr(), FF, N_EMBD, n, TOP_K, down_row_bytes, down_stride, q8.as_mut_ptr().cast(), stream)?;
+            let (abs, _) = compare(&cpu, &d_y.to_vec(stream)?);
+            report.case(&format!("moe integer expert kernels per pair {ty}, scaled, {n} tokens"),
                 format!("max_abs {abs:.3e} ({:.2}% of the output peak {peak:.3e})", 100.0 * abs / peak),
                 abs <= 0.02 * peak && peak > 1e-3);
         }

@@ -179,6 +179,7 @@ unsafe extern "C" {
         expert_stride: u64, down_tab: *const c_void, sidx: *const c_void, down_stage: *const c_void,
         only: i32, q8: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_moe_q8_scratch_bytes(k: i32, top_k: i32, ff: i32) -> u64;
+    fn airun_moe_q8_takes(type_id: i32, n_tokens: i32) -> i32;
     fn airun_moe_stage_plan(ids: *const c_void, n_ids: i32, resident: *const c_void, n_experts: i32,
         sidx: *mut c_void, list: *mut c_void, n_list: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_moe_stage_copy(tab: *const c_void, list: *const c_void, n_list: *const c_void, first: *const c_void,
@@ -827,6 +828,22 @@ pub fn moe_q8_scratch_bytes(k: usize, top_k: usize, ff: usize) -> usize {
     {
         let _ = (k, top_k, ff);
         0
+    }
+}
+
+/// Whether the kernels per (token, expert) pair, given their `q8` scratch, run
+/// a pass of `n_tokens` of this type on integers ([`moe_q8_scratch_bytes`])
+/// rather than floats. AIRUN_MOE_F32=1 says no.
+pub fn moe_q8_takes(ty: KernelType, n_tokens: usize) -> bool {
+    #[cfg(airun_cuda)]
+    // SAFETY: pure function of the arguments, touches nothing.
+    unsafe {
+        airun_moe_q8_takes(ty.0, n_tokens as i32) != 0
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (ty, n_tokens);
+        false
     }
 }
 

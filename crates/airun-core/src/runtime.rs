@@ -6568,13 +6568,16 @@ impl Runtime {
             escale: t.escale_ptr(),
         };
         // Experts in VRAM of a type the integer kernels take go expert-major
-        // from MOE_MMQ_MIN tokens (hybrid::moe_mmq); the others from
+        // (hybrid::moe_mmq) from MOE_MMQ_MIN tokens, or MOE_MMQ_MIN_OVER_Q8
+        // where the kernels per pair are integer too; the others from
         // GROUPED_MIN, as before.
         // Scaled stacks too: the gate's scales and up's global one go into
         // the kernels as with the fp16 ones, the rest is on the routing
         // weights above.
         let (g, u, d) = (ew(gate_exps), ew(up_exps), ew(down_exps));
-        let mmq = n >= MOE_MMQ_MIN && m.mmq_hq.is_some()
+        let pair_q8 = |w: &hybrid::ExpertWeights| hybrid::moe_q8_takes(w.ty, MOE_MMQ_MIN);
+        let mmq_min = if pair_q8(&g) && pair_q8(&d) { MOE_MMQ_MIN_OVER_Q8 } else { MOE_MMQ_MIN };
+        let mmq = n >= mmq_min && m.mmq_hq.is_some()
             && hybrid::moe_mmq_supported(&g, &u, &d, cfg.n_embd, moe.expert_ff);
         let grouped = m.grouped.is_some() && (n >= GROUPED_MIN || mmq) && m.upload.is_none();
 
@@ -7602,9 +7605,14 @@ fn matvec_f32_forced() -> bool {
 /// Batches at least this big run the experts expert-major (see run_moe).
 const GROUPED_MIN: usize = 16;
 /// Tokens from which experts in VRAM take the grouped integer kernels
-/// (hybrid::moe_mmq). Below 16 every (token, expert) pair read its expert on
-/// its own, and 8 tokens of the 35B-A3B took as long as 16.
+/// (hybrid::moe_mmq) when the kernels per (token, expert) pair would be the
+/// float ones, which take ~3x as long a pair as the integer ones.
 const MOE_MMQ_MIN: usize = 8;
+/// The same where the kernels per pair are integer too (hybrid::moe_q8_takes):
+/// with 8 tokens (4 conversations verifying a draft each) of Qwen4-35B-A3B
+/// NVFP4 the grouped kernels took ~1.5x as long. 9 to 15 tokens are not
+/// measured.
+const MOE_MMQ_MIN_OVER_Q8: usize = 9;
 /// Whether run_moe copies host-side experts on a side stream while the
 /// resident ones compute (AIRUN_MOE_OVERLAP=0 turns it off).
 fn moe_overlap() -> bool {

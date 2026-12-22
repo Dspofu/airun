@@ -137,3 +137,74 @@ fn swapped_slot_continues_the_same() -> Result<(), Box<dyn std::error::Error>> {
     assert!(worst < 1e-3, "the moved conversation changed its logits by {worst}");
     Ok(())
 }
+
+/// Runtime::verify_rows (a batched verify with its drafts) must score each
+/// token as decode_rows does when it takes the same tokens one a step: same
+/// head, same global scale, each row's logits in its place. The two passes
+/// may run other attention and expert kernels, so the logits only come close.
+/// 10 conversations take the drafts' head past one pass of 8 rows; three texts
+/// repeat over the slots, and the same text must draft the same token.
+#[test]
+#[ignore = "requires CUDA and AIRUN_TEST_ROWS_GGUF, a model with an MTP head"]
+fn batched_verify_scores_like_single_steps() -> Result<(), Box<dyn std::error::Error>> {
+    const SLOTS: usize = 10;
+    const STEPS: usize = 16;
+    let path = std::env::var("AIRUN_TEST_ROWS_GGUF")?;
+    let opts = LoadOptions { ctx: 4096, batch: 512, slots: SLOTS, draft: Some(3), ..Default::default() };
+    let (mut rt, _) = loader::load(std::path::Path::new(&path), &opts, |_, _, _| {})?;
+    rt.set_slots(SLOTS)?;
+    let texts: Vec<Vec<u32>> = ["The lighthouse keeper climbed the stairs and",
+        "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+        "Las tres capitales más antiguas de Europa son"]
+        .iter().map(|p| rt.tokenizer.encode(p, false)).collect();
+    let vocab = rt.model.config.vocab_size;
+    for n in [3usize, SLOTS] {
+        let begin = |rt: &mut airun_core::runtime::Runtime| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+            (0..n).map(|s| Ok(argmax(&rt.slot_begin(s, &texts[s % 3])?.0))).collect()
+        };
+        // One token a step: every slot's greedy tokens and their logits.
+        let mut forced = vec![begin(&mut rt)?];
+        let mut single = Vec::new();
+        for k in 0..STEPS {
+            let rows: Vec<(usize, u32)> = forced[k].iter().copied().enumerate().collect();
+            let l = rt.decode_rows(&rows)?.to_vec();
+            // Every copy of a text goes on with the first one's token.
+            forced.push((0..n).map(|s| argmax(&l[(s % 3) * vocab..(s % 3 + 1) * vocab])).collect());
+            single.push(l);
+        }
+
+        // The same tokens two a step.
+        begin(&mut rt)?;
+        let (mut worst, mut right, mut alike, mut copies) = (0.0f32, 0, 0, 0);
+        for k in (0..STEPS).step_by(2) {
+            let rows: Vec<(usize, Vec<u32>)> = (0..n).map(|s| (s, vec![forced[k][s], forced[k + 1][s]])).collect();
+            let v = rt.verify_rows(&rows, true, false)?;
+            let logits = v.logits.as_ref().ok_or("verify_rows returned no logits")?;
+            for s in 0..n {
+                for i in 0..2 {
+                    let at = 2 * s + i;
+                    let got = &logits[at * vocab..(at + 1) * vocab];
+                    let want = &single[k + i][s * vocab..(s + 1) * vocab];
+                    assert_eq!(v.picks[at], argmax(got), "slot {s}, step {}: the pick is not its logits' best", k + i);
+                    let peak = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                    worst = worst.max(max_diff(got, want) / peak);
+                }
+            }
+            let accept: Vec<(usize, u32)> = (0..n).map(|s| (2, forced[k + 2][s])).collect();
+            let drafts = rt.accept_rows(&accept, 1)?;
+            for s in 0..n {
+                right += usize::from(k + 3 <= STEPS && drafts[s][0] == forced[k + 3][s]);
+                if s >= 3 {
+                    copies += 1;
+                    alike += usize::from(drafts[s] == drafts[s % 3]);
+                }
+            }
+        }
+        println!("{n} conversations: worst logit difference {:.3}% of the row's peak; {right} of {} drafts right, \
+            {alike} of {copies} like the same text's in another slot", 100.0 * worst, n * (STEPS / 2 - 1));
+        assert!(worst < 0.3, "a batched verify's logits differ from single steps' by {:.0}% of their peak", 100.0 * worst);
+        assert!(right > 0, "no batched draft matched the model's next token");
+        assert!(alike * 10 >= copies * 8, "the same text drafted other tokens in {} of {copies} rows", copies - alike);
+    }
+    Ok(())
+}

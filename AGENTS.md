@@ -866,8 +866,11 @@ Every one of these has already produced a wrong conclusion here.
   K-quants, IQ types and Q2_0; `AIRUN_MOE_F32=1`). The kernels run per
   (token, expert) pair either way, and the float ones took ~3x as long a
   pair: with the limit at 4 tokens, a verify of 4 drafts on Qwen4-35B-A3B
-  with experts in RAM cost 32.8 ms against 24 for 3. Grouped MMQ from 8
-  tokens for experts in VRAM (`airun_moe_mmq`, `AIRUN_NO_MOE_MMQ=1`); grouped
+  with experts in RAM cost 32.8 ms against 24 for 3. Grouped MMQ from 9
+  tokens for experts in VRAM (`airun_moe_mmq`, `AIRUN_NO_MOE_MMQ=1`), or from
+  8 where the kernels per pair are the float ones (`moe_q8_takes`): at 8
+  tokens (Qwen4-35B-A3B NVFP4, 4 conversations verifying a draft each) the
+  grouped kernels took ~1.5x as long as the integer ones per pair; grouped
   fp16 MMA kernels from 16 tokens otherwise (`AIRUN_MOE_MMA_MIN`).
 - **Refused at load:** gate and up experts of different types (every MoE
   kernel reads both with the gate's type); it loaded before and wrote
@@ -1034,8 +1037,9 @@ Every one of these has already produced a wrong conclusion here.
   a few greedy tokens); with `AIRUN_MATVEC_F32=1 AIRUN_MOE_F32=1` they match
   to 1e-3 (`crates/airun-core/tests/rows.rs`, ignored,
   `AIRUN_TEST_ROWS_GGUF`, `--test-threads=1`). The rows' logits are one
-  product: the f32 matvec ran the 248k-row head once per row (~6 of a
-  ~35 ms 4-row step). A long prompt joining running streams is prefilled in
+  product, in a plain step, a batched verify and the batched drafts: the f32
+  matvec ran the 248k-row head once per row (~6 of a ~35 ms 4-row step). A
+  long prompt joining running streams is prefilled in
   parts of ~`TURN_PREFILL` (500 ms, sized from the last part's speed;
   `prefill_part`) between `TURN_DECODE` of batched steps (or turns), so no
   stream stops for a whole prefill (17k tokens joining three Qwen4 streams:

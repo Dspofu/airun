@@ -1959,6 +1959,13 @@ uint64_t airun_moe_q8_scratch_bytes(int32_t k, int32_t top_k, int32_t ff) {
     return moe_q8_scratch_bytes(MOE_Q8_MAX_TOKENS, k, top_k, ff);
 }
 
+// Whether the expert launchers, given the q8 scratch, run a pass of n_tokens
+// of this type on the integer kernels rather than the float ones.
+int32_t airun_moe_q8_takes(int32_t type_id, int32_t n_tokens) {
+    const int scratch = 0;   // moe_q8_ok only checks that there is one
+    return moe_q8_ok(type_id, &scratch, n_tokens) ? 1 : 0;
+}
+
 airun_status airun_moe_stage_plan(const void* ids, int32_t n_ids, const void* resident, int32_t n_experts,
                                   void* sidx, void* list, void* n_list, cudaStream_t stream) {
     if (n_ids <= 0) return AIRUN_OK;
