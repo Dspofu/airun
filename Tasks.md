@@ -22,13 +22,13 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `serve --parallel`: a plain batched step put a conversation's MTP head out for the rest of its reply, alone included; the heads now follow plain steps and catch up 8 tokens at a time, and the scheduler measures whether drafts pay instead of always using the table's count
+[X] - commit `8a173fb` | `Dspofu` - `Claude` | `serve --parallel`: a plain batched step put a conversation's MTP head out for the rest of its reply, alone included; the heads now follow plain steps and catch up 8 tokens at a time, and the scheduler measures whether drafts pay instead of always using the table's count
   - Qwen4-35B-A3B NVFP4, `--draft 3`, HEAD vs this, alternated twice: `--parallel 6` with conversations joining and leaving ~181 -> ~200 tok/s; 2 and 4 steady conversations level (first ~400 steps of 2 short chats ~1.5% slower: the comparison). With drafts made to miss (`AIRUN_DRAFT_VOCAB=500`) it drops them. Left: two ~9k-token conversations on the x1 GPU still run ~5% faster without drafts (one run), about the tuner's 4% margin.
 
-[X] - commit `pending` | `Dspofu` - `Claude` | With `serve --parallel` a panic in the scheduler thread ended every later request while `/health` still said ok; it now fails the running requests, empties the slots and goes on, and when the panic came from inside a pass it stops and `/health` answers 503
+[X] - commit `8a173fb` | `Dspofu` - `Claude` | With `serve --parallel` a panic in the scheduler thread ended every later request while `/health` still said ok; it now fails the running requests, empties the slots and goes on, and when the panic came from inside a pass it stops and `/health` answers 503
   - Checked with panics injected in both places. Without `--parallel` a panic still only fails its own request, and `/health` does not follow the runtime.
 
-[X] - commit `pending` | `Dspofu` - `Claude` | The memory plan left out the QSA indexer's scratch that grows with the context on Qwen4 GPUs (block scores, cell masks or lists: ~80 MB a GPU at 248k context and `-b 2048`); the runtime and the plan now size it by the same `Config::qsa_extent`
+[X] - commit `8a173fb` | `Dspofu` - `Claude` | The memory plan left out the QSA indexer's scratch that grows with the context on Qwen4 GPUs (block scores, cell masks or lists: ~80 MB a GPU at 248k context and `-b 2048`); the runtime and the plan now size it by the same `Config::qsa_extent`
 
 [X] - commit `f234e1c` | `Dspofu` - `Claude` | `airun perplexity --chunk 8 --batched` on Qwen4-35B-A3B NVFP4 reported a NaN perplexity; no longer seen over 176 chunks of three texts on two GPUs, probably fixed with the NaN on texts starting with `#`
 
