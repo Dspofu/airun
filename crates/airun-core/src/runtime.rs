@@ -7,7 +7,7 @@
 
 use airun_cuda::{DeviceBuffer, Stream, device, hc, hybrid, ops};
 
-use crate::config::{Config, LayerKind};
+use crate::config::{Config, LayerKind, QSA_GROUP};
 use crate::error::{CoreError, Result};
 use crate::model::{Block, FfnWeights, GpuTensor, Model};
 use crate::plan::Placement;
@@ -18,6 +18,7 @@ use airun_cuda::qsa;
 
 #[path = "spec.rs"]
 mod spec;
+pub use spec::rows_draft_fixed;
 #[path = "kv_loan.rs"]
 mod kv_loan;
 pub use spec::RowsVerify;
@@ -216,7 +217,7 @@ impl QsaCache {
     /// Zeroed indexer keys for layer `l` at context `ctx` with batches of up
     /// to `b` tokens, or None on a layer that attends densely.
     fn zeroed(cfg: &Config, l: usize, ctx: usize, b: usize, dev: i32, stream: &Stream) -> Result<Option<Self>> {
-        let Some(ratio) = qsa_ratio(cfg, l, ctx) else { return Ok(None) };
+        let Some(ratio) = cfg.qsa_ratio(l, ctx) else { return Ok(None) };
         let dim = cfg.indexer.as_ref().expect("qsa_ratio checked it").dim;
         Ok(Some(QsaCache {
             ring: DeviceBuffer::zeroed(dev, (QSA_RING + b) * dim, stream)?,
@@ -229,8 +230,6 @@ impl QsaCache {
 
 /// Extra ring rows beyond the batch: a call reads up to ratio - 1 earlier keys.
 const QSA_RING: usize = 64;
-/// Queries scored and selected per launch in a batch, bounding the scores.
-const QSA_GROUP: usize = 64;
 /// QSA batches of fewer tokens (a verify, a short message) attend through
 /// each query's cell list (qsa::attention) at any depth, so a captured verify
 /// replays at every position; larger ones once the context before them is
@@ -1665,25 +1664,16 @@ impl Runtime {
                 None => None,
             };
 
-            // The smallest block size among this device's sparse layers sets
-            // the most blocks a query can score.
-            let qsa_scratch = match (&cfg.indexer, shard.layers.iter().filter_map(|&l| qsa_ratio(cfg, l, ctx)).min()) {
-                (Some(ix), Some(ratio)) => {
-                    let max_blocks = ctx / ratio;
-                    let width = shard.layers.iter().filter_map(|&l| qsa_ratio(cfg, l, ctx)).map(|r| ix.width(r))
-                        .max().unwrap_or(0);
-                    // A row also holds a batch query's cell list (qsa::attention).
-                    let words = ctx.div_ceil(32).max(1 + width);
-                    Some(QsaScratch {
-                        q: DeviceBuffer::new(dev, b * ix.heads * ix.dim)?,
-                        k: DeviceBuffer::new(dev, b * ix.dim)?,
-                        scores: DeviceBuffer::new(dev, QSA_GROUP.min(b) * max_blocks)?,
-                        max_blocks,
-                        list: DeviceBuffer::new(dev, 1 + width)?,
-                        mask: DeviceBuffer::new(dev, b * words)?,
-                        words,
-                    })
-                }
+            let qsa_scratch = match (&cfg.indexer, cfg.qsa_extent(shard.layers.iter().copied(), ctx)) {
+                (Some(ix), Some(e)) => Some(QsaScratch {
+                    q: DeviceBuffer::new(dev, b * ix.heads * ix.dim)?,
+                    k: DeviceBuffer::new(dev, b * ix.dim)?,
+                    scores: DeviceBuffer::new(dev, QSA_GROUP.min(b) * e.max_blocks)?,
+                    max_blocks: e.max_blocks,
+                    list: DeviceBuffer::new(dev, 1 + e.width)?,
+                    mask: DeviceBuffer::new(dev, b * e.words)?,
+                    words: e.words,
+                }),
                 _ => None,
             };
 
@@ -1955,6 +1945,37 @@ impl Runtime {
             }
             let _ = st.stream.synchronize();
         }
+    }
+
+    /// Makes the runtime usable again after a panic unwound through its
+    /// caller: every slot empty, whatever was queued finished. Err when the
+    /// panic came from inside a pass or a slot switch: what is half set there
+    /// (a graph being captured, states moved out of a shard) could turn into
+    /// wrong text rather than an error.
+    pub fn recover(&mut self) -> Result<()> {
+        let mid_pass = self.mixed.is_some() || self.mixed_head || self.defer || self.skip_logits
+            || self.image_rows.is_some() || self.next_chunk.is_some();
+        let whole = |states: &[Vec<LayerState>]| states.len() == self.states.len()
+            && states.iter().zip(&self.states).all(|(s, st)| s.len() == st.layers.len());
+        let moved = self.states.iter().any(|st| st.states.len() != st.layers.len())
+            || self.slots.iter().enumerate().any(|(s, slot)| s != self.active_slot && !whole(&slot.states));
+        if mid_pass || moved {
+            return Err(CoreError::Other("an internal error interrupted a pass through the model".into()));
+        }
+        for st in &self.states {
+            device::set_device(st.device)?;
+            // Also fails on a stream left capturing a graph.
+            st.stream.synchronize()?;
+        }
+        self.rows_spec = None;
+        self.prefetched = None;
+        self.mixed_graphs = None;
+        for s in 0..self.slots.len() {
+            self.switch_slot(s)?;
+            self.reset();
+            self.set_head_synced(s, false);
+        }
+        self.switch_slot(0)
     }
 
     /// The sequence in the caches, as bytes: its tokens, the KV rows they
@@ -4511,6 +4532,7 @@ impl Runtime {
             return Err(CoreError::Other("an empty prompt has nothing to continue".into()));
         }
         self.switch_slot(s)?;
+        self.catch_up_heads(&[s])?;
         let mut cached = Self::image_safe_prefix(prompt, self.reusable_prefix(prompt));
         // With drafting on, the MTP head is fed as in generate, so the slot
         // drafts in batched steps (spec::verify_rows). A head that missed
@@ -4666,10 +4688,12 @@ impl Runtime {
             return Err(CoreError::Other(format!(
                 "{} cannot decode several slots in one pass; its slots take turns", self.model.config.arch_name)));
         }
-        self.kick_cpu_experts(n);
         if n > self.max_batch {
             return Err(CoreError::Other(format!("{n} rows exceed the batch of {}", self.max_batch)));
         }
+        let slots: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        let lags = self.heads_follow(&slots)?;
+        self.kick_cpu_experts(n);
         let mut seen = std::collections::HashSet::new();
         let mut positions = Vec::with_capacity(n);
         let mut rope = vec![0i32; 3 * n];
@@ -4692,6 +4716,7 @@ impl Runtime {
             device::set_device(st.device)?;
             st.mpos.copy_from_host_at(0, &rope, &st.stream)?;
         }
+        // Out of sync until the pass is through.
         for &(slot, _) in rows {
             self.set_head_synced(slot, false);
         }
@@ -4729,6 +4754,7 @@ impl Runtime {
                 self.slots[slot].history.push(tok);
             }
         }
+        self.heads_lag(&slots, &lags)?;
         self.rebalance_experts()?;
 
         let cfg = &self.model.config;
@@ -5127,6 +5153,7 @@ impl Runtime {
         if let Some(sp) = self.spec.as_mut() {
             // The head's cache rows before n were written with these tokens.
             sp.synced = head;
+            sp.lag = 0;
         }
         self.turn_snap = Some(snap);
         loaded
@@ -7816,15 +7843,6 @@ fn same_shape(ws: &[&GpuTensor]) -> bool {
 /// has one, the f32 kernel otherwise. The quantization happens even when this
 /// particular weight cannot use it, so a following [`matvec_reuse`] against
 /// the same `x` is valid regardless of how the types are mixed.
-/// The QSA block size of layer `l` when it attends sparsely at this context:
-/// a context no longer than the budget is attended densely, which is exact.
-/// AIRUN_QSA=off attends densely everywhere.
-fn qsa_ratio(cfg: &Config, l: usize, ctx: usize) -> Option<usize> {
-    let ix = cfg.indexer.as_ref()?;
-    let ratio = ix.ratio(l);
-    (ratio > 0 && ctx > ix.width(ratio) && std::env::var("AIRUN_QSA").as_deref() != Ok("off")).then_some(ratio)
-}
-
 fn matvec(
     w: &GpuTensor,
     x: &DeviceBuffer<f32>,

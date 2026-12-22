@@ -91,9 +91,10 @@ crates/
     grammar.rs         GBNF and JSON schema
     tokenizer.rs, sample.rs
 
-  airun-cli/           commands (serve.rs, sched.rs for --parallel, chat.rs
-                       for the Jinja template, replay.rs, hide.rs,
-                       document.rs for text/PDF attachments, ...)
+  airun-cli/           commands (serve.rs, sched.rs and rows_tuner.rs for
+                       --parallel, chat.rs for the Jinja template,
+                       replay.rs, hide.rs, document.rs for text/PDF
+                       attachments, ...)
 ```
 
 ---
@@ -594,7 +595,8 @@ Every one of these has already produced a wrong conclusion here.
   killer, not an error).
 - **Buffers allocated after the plan must be in the plan.** The prompt
   handoff's copies, the staged embedding rows and the early inputs are in
-  `scratch_bytes`. MTP scratch, the
+  `scratch_bytes`, and so is the QSA indexer's scratch that grows with the
+  context (`Config::qsa_extent`, which the runtime allocates by). MTP scratch, the
   delta-net stash (on every GPU), batch logits and per-slot heads are counted
   (`Config::spec_rows`, `spec_stash_bytes`, `spec_scratch_bytes`) and
   allocated at maximum size in `Runtime::reserve_buffers`; so are the MoE
@@ -1021,8 +1023,9 @@ Every one of these has already produced a wrong conclusion here.
   slot's tokens (refilled before every graph replay). Qwen4-35B-A3B, 4
   streams: 62 -> ~133 tok/s summed (with the slow-link plan below). A batched
   verify runs there too (PLE convolution and QSA per row over the row's
-  tokens, the PLE history advanced at the commit), one draft a row
-  (`ROWS_DRAFT_PLE`; `AIRUN_ROWS_DRAFT` overrides). Its delta-net commit
+  tokens, the PLE history advanced at the commit), at most one draft a row
+  (`ROWS_DRAFT_PLE`: two or three were slower from 2 rows up;
+  `AIRUN_ROWS_DRAFT` fixes the count). Its delta-net commit
   (`commit_rows`) is a graph per GPU keyed by the accepted counts and the
   state addresses: launch by launch it was ~4.3 ms of host time a 4-row step
   and the drafts lost. Qwen4-35B-A3B, 3 GPUs, temperature 0.7, summed: 2 rows
@@ -1056,6 +1059,20 @@ Every one of these has already produced a wrong conclusion here.
   (`promote`): a 17k-token Qwen4 conversation left in a slot with 10 caches
   in RAM decoded at 13 tok/s alone, 53 once moved. A batched step
   with any row's cache in RAM runs the attention row by row.
+- **Drafts or none in a batched step is measured** (`rows_tuner.rs`): per
+  number of conversations, the length in use against its neighbour for 32
+  steps, first after 48 steps, then every 256 to 1024 (longer while the
+  neighbour loses); it takes over at 4% more tokens per ms.
+  `AIRUN_DRAFT_FIXED=1` or `AIRUN_ROWS_DRAFT` turn that off. A plain batched
+  step keeps the MTP heads able to draft: it stores each row's hidden
+  (`Runtime::heads_lag`) and a head pass takes up to `HEAD_LAG` (8) tokens a
+  row at once (`catch_up_heads`), before a verify, a solo run or the next
+  turn. Without it one plain batched step put a conversation's head out for
+  the rest of the reply, alone included.
+- **A panic in the scheduler thread** (`sched::supervise`) fails the running
+  requests, empties every slot (`Runtime::recover`) and starts it again. If
+  the panic came from inside a pass, what is half set could turn into wrong
+  text: the thread stops, requests are refused and `/health` answers 503.
 - **Turn cache on hybrids** (`TurnSnapshot`): the template rewrites the last
   answer's `<think>`, so the prefill snapshots the recurrent state at the
   prompt's last `<|im_start|>` and restores it next turn

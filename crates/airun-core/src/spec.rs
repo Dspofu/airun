@@ -48,8 +48,14 @@ pub(super) struct Spec {
     /// and the host copy. None when the vocabulary is too wide for the kernel.
     topk: Option<(DeviceBuffer<f32>, DeviceBuffer<f32>, airun_cuda::PinnedBuffer<f32>)>,
     /// The head's cache and `pending` describe exactly the first `n_past`
-    /// positions. Anything that advances the caches without the head clears it.
+    /// positions, less the last `lag`. Anything that advances the caches
+    /// without the head clears it, plain batched steps aside
+    /// ([`Runtime::heads_lag`]).
     pub(super) synced: bool,
+    /// How many tokens the head has yet to see, and the hiddens their head
+    /// rows pair with, [HEAD_LAG][head_width].
+    pub(super) lag: usize,
+    behind: DeviceBuffer<f32>,
     /// The verify of k + 1 tokens as CUDA graphs, in pieces per shard.
     pub(super) vsgraph: Option<ShardedVerifyGraph>,
     /// The one-row head step as a CUDA graph.
@@ -137,7 +143,13 @@ pub(super) struct SlotHead {
     kv: LayerState,
     pending: DeviceBuffer<f32>,
     synced: bool,
+    lag: usize,
+    behind: DeviceBuffer<f32>,
 }
+
+/// How many plain batched steps a head may lag before it catches up
+/// ([`Runtime::catch_up_heads`]).
+const HEAD_LAG: usize = 8;
 
 /// [`Runtime::commit_rows`] graphs kept per device (accepted-count patterns
 /// times row orders; the oldest goes first).
@@ -175,6 +187,8 @@ impl Spec {
             kv: std::mem::replace(&mut self.kv, h.kv),
             pending: std::mem::replace(&mut self.pending, h.pending),
             synced: std::mem::replace(&mut self.synced, h.synced),
+            lag: std::mem::replace(&mut self.lag, h.lag),
+            behind: std::mem::replace(&mut self.behind, h.behind),
         })
     }
 
@@ -380,6 +394,14 @@ const ROWS_DRAFT: &[usize] = &[2, 1, 1];
 /// launches cost more than the drafts saved.
 const ROWS_DRAFT_PLE: &[usize] = &[1, 1, 1];
 
+/// Whether batched steps draft exactly what [`Runtime::rows_draft`] says:
+/// with AIRUN_ROWS_DRAFT or AIRUN_DRAFT_FIXED=1.
+pub fn rows_draft_fixed() -> bool {
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| std::env::var_os("AIRUN_ROWS_DRAFT").is_some()
+        || std::env::var("AIRUN_DRAFT_FIXED").is_ok_and(|v| v.trim() != "0"))
+}
+
 /// AIRUN_NO_VERIFY_SHARD_GRAPHS=1 issues a split verify launch by launch.
 fn shard_graphs_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -430,7 +452,7 @@ impl Runtime {
         if cached < self.history.len() {
             self.snapshot_has_head()
         } else {
-            self.spec.as_ref().is_some_and(|s| s.synced)
+            self.spec.as_ref().is_some_and(|s| s.synced && s.lag == 0)
         }
     }
 
@@ -535,6 +557,8 @@ impl Runtime {
                 None => None,
             },
             synced: false,
+            lag: 0,
+            behind: DeviceBuffer::new(dev, HEAD_LAG * cfg.head_width())?,
             vsgraph: None,
             mgraph: None,
             agraphs: Vec::new(),
@@ -692,6 +716,8 @@ impl Runtime {
                 },
                 pending: DeviceBuffer::zeroed(st.device, cfg.head_width(), &st.stream)?,
                 synced: false,
+                lag: 0,
+                behind: DeviceBuffer::new(st.device, HEAD_LAG * cfg.head_width())?,
             });
         }
         Ok(())
@@ -717,25 +743,119 @@ impl Runtime {
     /// Whether slot `slot`'s head covers exactly what the slot holds, so its
     /// drafts are worth verifying.
     pub fn head_synced(&self, slot: usize) -> bool {
-        let Some(sp) = self.spec.as_ref() else { return false };
-        if slot == self.active_slot { sp.synced } else { self.slots[slot].head.as_ref().is_some_and(|h| h.synced) }
+        self.head_lag(slot) == Some(0)
+    }
+
+    /// Whether slot `slot`'s head can draft, once [`Self::catch_up_heads`]
+    /// has run where it lags.
+    pub fn head_follows(&self, slot: usize) -> bool {
+        self.head_lag(slot).is_some()
+    }
+
+    /// How many of slot `slot`'s last tokens its head has yet to see
+    /// ([`Self::catch_up_heads`]); None when it missed more than it can make up.
+    pub(super) fn head_lag(&self, slot: usize) -> Option<usize> {
+        let sp = self.spec.as_ref()?;
+        let (synced, lag) = if slot == self.active_slot {
+            (sp.synced, sp.lag)
+        } else {
+            self.slots.get(slot)?.head.as_ref().map(|h| (h.synced, h.lag))?
+        };
+        synced.then_some(lag)
+    }
+
+    fn set_head_lag(&mut self, slot: usize, to: Option<usize>) {
+        let (synced, lag) = (to.is_some(), to.unwrap_or(0));
+        if slot == self.active_slot {
+            if let Some(sp) = self.spec.as_mut() {
+                (sp.synced, sp.lag) = (synced, lag);
+            }
+        } else if let Some(h) = self.slots.get_mut(slot).and_then(|s| s.head.as_mut()) {
+            (h.synced, h.lag) = (synced, lag);
+        }
     }
 
     pub(super) fn set_head_synced(&mut self, slot: usize, synced: bool) {
-        if slot == self.active_slot {
-            if let Some(sp) = self.spec.as_mut() {
-                sp.synced = synced;
-            }
-        } else if let Some(h) = self.slots.get_mut(slot).and_then(|s| s.head.as_mut()) {
-            h.synced = synced;
+        self.set_head_lag(slot, synced.then_some(0));
+    }
+
+    /// Before a plain batched step over `slots`: which of their heads can
+    /// follow it, and how far behind each is. A head with no room left for
+    /// another token catches up first.
+    pub(super) fn heads_follow(&mut self, slots: &[usize]) -> Result<Vec<Option<usize>>> {
+        if !self.speculates() {
+            return Ok(vec![None; slots.len()]);
         }
+        let full: Vec<usize> = slots.iter().copied().filter(|&s| self.head_lag(s) == Some(HEAD_LAG)).collect();
+        self.catch_up_heads(&full)?;
+        Ok(slots.iter().map(|&s| self.head_lag(s)).collect())
+    }
+
+    /// After that step, its hidden rows still on the output device: keeps for
+    /// each head that can follow (`lags`, from [`Self::heads_follow`]) the
+    /// hidden its new token pairs with, and makes the token's own pending.
+    pub(super) fn heads_lag(&mut self, slots: &[usize], lags: &[Option<usize>]) -> Result<()> {
+        let hw = self.model.config.head_width();
+        let row = hw * std::mem::size_of::<f32>();
+        for (b, (&slot, &lag)) in slots.iter().zip(lags).enumerate() {
+            let Some(lag) = lag else { continue };
+            let st = self.states.last().expect("a runtime has at least one device");
+            device::set_device(st.device)?;
+            let (pending, behind) = if slot == self.active_slot {
+                (&self.sp().pending, &self.sp().behind)
+            } else {
+                let Some(h) = self.slots[slot].head.as_ref() else { continue };
+                (&h.pending, &h.behind)
+            };
+            let (src, _) = self.hidden_rows(st);
+            ops::copy_2d(behind.offset_ptr(lag * hw), row, pending.as_ptr(), row, row, 1, &st.stream)?;
+            ops::copy_2d(pending.as_mut_ptr(), row, src.offset_ptr(b * hw), row, row, 1, &st.stream)?;
+            self.set_head_lag(slot, Some(lag + 1));
+        }
+        Ok(())
+    }
+
+    /// Runs the heads of `slots` over the tokens plain batched steps left
+    /// them behind by, so they draft again. Running each head beside every
+    /// plain step would cost a head pass a step; up to [`HEAD_LAG`] tokens a
+    /// slot go in one. Before, a plain batched step put a conversation's head
+    /// out for good, so it never drafted again, batched or alone.
+    pub fn catch_up_heads(&mut self, slots: &[usize]) -> Result<()> {
+        for t in 1..=HEAD_LAG {
+            let group: Vec<usize> = slots.iter().copied().filter(|&s| self.head_lag(s) == Some(t)).collect();
+            for part in group.chunks((self.max_batch / t).max(1)) {
+                self.spec_init()?;
+                let hw = self.model.config.head_width();
+                let row = hw * std::mem::size_of::<f32>();
+                let (mut ids, mut pos) = (Vec::new(), Vec::new());
+                for (b, &slot) in part.iter().enumerate() {
+                    let past = if slot == self.active_slot { self.n_past } else { self.slots[slot].n_past };
+                    let history = self.slot_history(slot);
+                    ids.extend(history[history.len() - t..].iter().map(|&x| x as i32));
+                    pos.extend((past - t..past).map(|p| p as i32));
+                    let st = self.states.last().expect("a runtime has at least one device");
+                    device::set_device(st.device)?;
+                    let behind = if slot == self.active_slot { &self.sp().behind } else {
+                        &self.slots[slot].head.as_ref().expect("head_lag found it").behind
+                    };
+                    ops::copy_2d(self.sp().h.offset_ptr(b * t * hw), row, behind.as_ptr(), row, row, t, &st.stream)?;
+                }
+                self.head_rows(part, t, &ids, &pos, &vec![t - 1; part.len()], 0)?;
+                for &slot in part {
+                    self.set_head_lag(slot, Some(0));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Drafts per conversation for a batched speculative step over `rows`
     /// of them; 0 means a plain batched step. A verify of rows x (1 + k)
     /// tokens costs more per token the more there are (an NVFP4 matmul of the
     /// 27B: 50 us for 4 tokens, 86 for 8, ~175 for 16), so k shrinks as rows
-    /// grow. AIRUN_ROWS_DRAFT="k2,k3,k4,..." sets it for 2, 3, 4... rows.
+    /// grow. This is the most worth trying: the scheduler measures whether
+    /// fewer hand out more (rows_tuner.rs), unless [`rows_draft_fixed`].
+    /// AIRUN_ROWS_DRAFT="k2,k3,k4,..." sets it for 2, 3, 4... rows.
     pub fn rows_draft(&self, rows: usize) -> usize {
         if !self.speculates() || !self.batches_rows() || rows < 2 || rows > self.slots.len()
             || std::env::var("AIRUN_NO_ROWS_SPEC").is_ok() {
@@ -2007,13 +2127,14 @@ impl Runtime {
         self.draft_extend(&hist)?;
         let mut k = self.draft_now();
 
+        self.catch_up_heads(&[self.active_slot])?;
         // The head's cache must cover every cached position; one a plain
         // generation left behind is rebuilt along with the rest.
         let mut cached = Self::image_safe_prefix(prompt, self.reusable_prefix(prompt));
         // Back to the turn snapshot: the head's cache is good only if the
         // prefill that took it ran the head too.
         let to_snapshot = cached > 0 && cached < self.history.len();
-        if if to_snapshot { !self.snapshot_has_head() } else { cached > 0 && !self.sp().synced } {
+        if if to_snapshot { !self.snapshot_has_head() } else { cached > 0 && !self.head_synced(self.active_slot) } {
             cached = 0;
         }
         self.rewind_to(cached);
@@ -2124,7 +2245,7 @@ impl Runtime {
                 self.take_snapshot(true)?;
             }
         }
-        self.spec.as_mut().expect("set up above").synced = true;
+        self.set_head_synced(self.active_slot, true);
         let prefill_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         let decode_start = std::time::Instant::now();

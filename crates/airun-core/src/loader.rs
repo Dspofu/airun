@@ -1334,7 +1334,7 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
         .filter_map(|k| gguf.tensor(&format!("blk.{l}.ffn_{k}_exps.weight")).map(|t| t.nbytes)).sum()).collect();
     let budget = |d: &Device| {
         let b = d.free_mem.saturating_sub(opts.reserve_bytes);
-        b - b / 16 - crate::plan::scratch_bytes(config, opts.batch, true)
+        b - b / 16 - crate::plan::scratch_bytes(config, opts.batch, ctx, true)
     };
     let total_budget: u64 = used.iter().map(|d| budget(d)).sum();
     let fixed = sizes.embedding + sizes.output + sizes.other;

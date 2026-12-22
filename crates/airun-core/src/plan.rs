@@ -457,7 +457,7 @@ impl WeightSizes {
 /// Counts the largest set of buffers alive at once, then adds a quarter for
 /// allocator slack. Being generous here is cheap; being wrong means an
 /// out-of-memory error partway through a load.
-pub fn scratch_bytes(cfg: &Config, batch: usize, hosts_output: bool) -> u64 {
+pub fn scratch_bytes(cfg: &Config, batch: usize, ctx: usize, hosts_output: bool) -> u64 {
     let f32_size = 4u64;
     let b = batch as u64;
 
@@ -545,7 +545,7 @@ pub fn scratch_bytes(cfg: &Config, batch: usize, hosts_output: bool) -> u64 {
         }
     }
 
-    total + total / 4
+    total + total / 4 + cfg.qsa_scratch_bytes(batch, ctx)
 }
 
 /// Builds a placement, or explains precisely why the model will not fit.
@@ -830,8 +830,8 @@ fn try_place(
                     detail: format!("GPU {target} was requested but is not available"),
                 })?;
             let budget = budgets.get(&dev.ordinal).copied().unwrap_or(0);
-            if spill && req.alloc.spills() && cfg.moe.is_none() && total_needed + scratch_bytes(cfg, batch, true) > budget {
-                match spill_to_ram(&[dev], &budgets, &layer_cost, sizes, cfg, batch, &state_cost) {
+            if spill && req.alloc.spills() && cfg.moe.is_none() && total_needed + scratch_bytes(cfg, batch, ctx, true) > budget {
+                match spill_to_ram(&[dev], &budgets, &layer_cost, sizes, cfg, batch, ctx, &state_cost) {
                     Some((a, r)) => {
                         notes.push(format!(
                             "GPU {} holds {} of {n_layers} layers; the other {} stay in RAM (--alloc {})",
@@ -872,7 +872,7 @@ fn try_place(
             // One GPU is always better when the model fits: no activation ever
             // crosses PCIe, which matters most on consumer cards with no P2P.
             let fits = |d: &Device, b: usize| {
-                budgets.get(&d.ordinal).copied().unwrap_or(0) >= total_needed + scratch_bytes(cfg, b, true)
+                budgets.get(&d.ordinal).copied().unwrap_or(0) >= total_needed + scratch_bytes(cfg, b, ctx, true)
             };
             // The fastest card with a smaller prefill batch beats a slower one
             // at the full batch: the batch only sets how many prompt tokens go
@@ -903,7 +903,7 @@ fn try_place(
             let edge = shrunk
                 .filter(|_| !twin && req.main_gpu.is_none() && req.alloc != AllocMode::Memory
                     && !cfg.tied_embeddings && ordered.len() > 1)
-                .and_then(|_| fill_fastest_last(ordered, &budgets, &layer_cost, sizes, cfg, req.batch))
+                .and_then(|_| fill_fastest_last(ordered, &budgets, &layer_cost, sizes, cfg, req.batch, ctx))
                 .filter(|a| a.last().is_some_and(|&(_, fast)| n_layers - fast <= (n_layers / 32).max(1)));
             // With a main GPU named, "the fastest" means it.
             let single = if fastest.is_some_and(|d| fits(d, req.batch)) {
@@ -960,7 +960,7 @@ fn try_place(
                 let twins = ordered.iter().all(|d| d.perf_score() >= 0.9 * best);
                 let balanced = (twins && req.alloc != AllocMode::Memory)
                     .then(|| split_by_fraction(ordered, &caps, sum, n_layers))
-                    .filter(|a| fits_budgets(a, &budgets, &layer_cost, sizes, cfg, batch));
+                    .filter(|a| fits_budgets(a, &budgets, &layer_cost, sizes, cfg, batch, ctx));
                 // Between unequal cards the fastest takes the end of the model:
                 // the output head is read whole every token (and once more per
                 // MTP draft), while the embedding at the start is only gathered
@@ -969,12 +969,12 @@ fn try_place(
                 // the table on both ends, so those keep the old order.
                 let fast_last = (!twins && req.main_gpu.is_none() && req.alloc != AllocMode::Memory
                     && !cfg.tied_embeddings)
-                    .then(|| fill_fastest_last(ordered, &budgets, &layer_cost, sizes, cfg, batch))
+                    .then(|| fill_fastest_last(ordered, &budgets, &layer_cost, sizes, cfg, batch, ctx))
                     .flatten()
-                    .map(|a| share_twins(a, ordered, &budgets, &layer_cost, sizes, cfg, batch));
+                    .map(|a| share_twins(a, ordered, &budgets, &layer_cost, sizes, cfg, batch, ctx));
                 let fast_last_used = fast_last.is_some();
                 match balanced.or(fast_last).or_else(|| fill_fastest_first(ordered, &budgets, &layer_cost, sizes, cfg,
-                    batch, req.alloc != AllocMode::Memory)) {
+                    batch, ctx, req.alloc != AllocMode::Memory)) {
                     Some(a) if fast_last_used => {
                         notes.push(format!(
                             "model exceeds any single GPU; GPU {} (the fastest) holds the output head and the \
@@ -990,7 +990,7 @@ fn try_place(
                         a
                     }
                     None if spill && req.alloc.spills() && cfg.moe.is_none() => {
-                        match spill_to_ram(ordered, &budgets, &layer_cost, sizes, cfg, batch, &state_cost) {
+                        match spill_to_ram(ordered, &budgets, &layer_cost, sizes, cfg, batch, ctx, &state_cost) {
                             Some((a, r)) => {
                                 notes.push(format!(
                                     "the GPUs hold {} of {n_layers} layers; the other {} stay in RAM and run on \
@@ -1048,7 +1048,7 @@ fn try_place(
             layers: layers.clone(),
             weight_bytes,
             kv_bytes: layers.iter().map(|&l| per_layer_state(l)).sum(),
-            scratch_bytes: scratch_bytes(cfg, batch, hosts_output),
+            scratch_bytes: scratch_bytes(cfg, batch, ctx, hosts_output),
             budget_bytes: budgets.get(ordinal).copied().unwrap_or(0),
             hosts_embedding,
             hosts_output,
@@ -1121,6 +1121,7 @@ fn fill_fastest_first(
     sizes: &WeightSizes,
     cfg: &Config,
     batch: usize,
+    ctx: usize,
     fewest: bool,
 ) -> Option<Vec<(i32, usize)>> {
     let n_layers = layer_cost.len();
@@ -1131,14 +1132,14 @@ fn fill_fastest_first(
         let embed = if i == 0 { sizes.embedding } else { 0 };
         let rest: u64 = layer_cost[next..].iter().sum();
         let last = i + 1 == ordered.len();
-        if (fewest || last) && embed + rest + sizes.output + sizes.other + scratch_bytes(cfg, batch, true) <= budget {
+        if (fewest || last) && embed + rest + sizes.output + sizes.other + scratch_bytes(cfg, batch, ctx, true) <= budget {
             out.push((d.ordinal, n_layers - next));
             return Some(out);
         }
         if last {
             return None;
         }
-        let mut used = embed + scratch_bytes(cfg, batch, false);
+        let mut used = embed + scratch_bytes(cfg, batch, ctx, false);
         let start = next;
         let room = if fewest { n_layers } else { n_layers - (ordered.len() - 1 - i) };
         while next < room && used + layer_cost[next] <= budget {
@@ -1162,13 +1163,14 @@ fn fill_fastest_last(
     sizes: &WeightSizes,
     cfg: &Config,
     batch: usize,
+    ctx: usize,
 ) -> Option<Vec<(i32, usize)>> {
     let mut end = layer_cost.len(); // layers 0..end are still unplaced
     let mut out = Vec::with_capacity(ordered.len());
     for (i, d) in ordered.iter().enumerate() {
         let budget = budgets.get(&d.ordinal).copied().unwrap_or(0);
         let head = if i == 0 { sizes.output + sizes.other } else { 0 };
-        let scratch = scratch_bytes(cfg, batch, i == 0);
+        let scratch = scratch_bytes(cfg, batch, ctx, i == 0);
         let rest: u64 = layer_cost[..end].iter().sum();
         if head + scratch + rest + sizes.embedding <= budget {
             out.push((d.ordinal, end));
@@ -1208,6 +1210,7 @@ fn share_twins(
     sizes: &WeightSizes,
     cfg: &Config,
     batch: usize,
+    ctx: usize,
 ) -> Vec<(i32, usize)> {
     let m = a.len().saturating_sub(1);
     if m < 2 {
@@ -1223,7 +1226,7 @@ fn share_twins(
         return a;
     }
     let fits = |o: i32, from: usize, to: usize| {
-        layer_cost[from..to].iter().sum::<u64>() + scratch_bytes(cfg, batch, false)
+        layer_cost[from..to].iter().sum::<u64>() + scratch_bytes(cfg, batch, ctx, false)
             + if from == 0 { sizes.embedding } else { 0 }
             <= budgets.get(&o).copied().unwrap_or(0)
     };
@@ -1259,13 +1262,14 @@ fn fits_budgets(
     sizes: &WeightSizes,
     cfg: &Config,
     batch: usize,
+    ctx: usize,
 ) -> bool {
     let mut next = 0;
     let last = assignment.len().saturating_sub(1);
     assignment.iter().enumerate().all(|(i, &(ordinal, count))| {
         let layers: u64 = layer_cost[next..next + count].iter().sum();
         next += count;
-        let used = layers + scratch_bytes(cfg, batch, i == last)
+        let used = layers + scratch_bytes(cfg, batch, ctx, i == last)
             + if i == 0 { sizes.embedding } else { 0 }
             + if i == last { sizes.output + sizes.other } else { 0 };
         used <= budgets.get(&ordinal).copied().unwrap_or(0)
@@ -1293,6 +1297,7 @@ fn spill_to_ram(
     sizes: &WeightSizes,
     cfg: &Config,
     batch: usize,
+    ctx: usize,
     state: &dyn Fn(usize) -> u64,
 ) -> Option<(Vec<(i32, usize)>, Vec<usize>)> {
     let n_layers = layer_cost.len();
@@ -1302,7 +1307,7 @@ fn spill_to_ram(
     for i in (1..ordered.len()).rev() {
         let last = i + 1 == ordered.len();
         let budget = budgets.get(&ordered[i].ordinal).copied().unwrap_or(0);
-        let mut used = scratch_bytes(cfg, batch, last) + if last { sizes.output + sizes.other } else { 0 };
+        let mut used = scratch_bytes(cfg, batch, ctx, last) + if last { sizes.output + sizes.other } else { 0 };
         while end > 1 && used + layer_cost[end - 1] <= budget {
             used += layer_cost[end - 1];
             end -= 1;
@@ -1313,7 +1318,7 @@ fn spill_to_ram(
     // that range until its share fits.
     let only = ordered.len() == 1;
     let budget = budgets.get(&ordered[0].ordinal).copied().unwrap_or(0);
-    let fixed = sizes.embedding + scratch_bytes(cfg, batch, only) + if only { sizes.output + sizes.other } else { 0 };
+    let fixed = sizes.embedding + scratch_bytes(cfg, batch, ctx, only) + if only { sizes.output + sizes.other } else { 0 };
     let states: u64 = (0..end).map(state).sum();
     let mut resident: u64 = (0..end).map(|l| sizes.per_layer[l]).sum();
     let mut ram = Vec::new();
@@ -1669,6 +1674,34 @@ mod tests {
 
     /// Weights that fit with a cache that does not: the cache of the last
     /// layers goes to RAM, the weights stay; --alloc gpu shrinks the context.
+    #[test]
+    fn the_qsa_scratch_that_grows_with_the_context_is_counted() {
+        let mut cfg = config(8);
+        cfg.indexer = Some(crate::config::IndexerConfig {
+            top_k: 2048, heads: 8, dim: 256, ratios: vec![0, 4, 0, 8, 0, 4, 0, 8],
+        });
+        let at = |cfg: &Config, ctx: usize| scratch_bytes(cfg, 2048, ctx, true);
+        // Up to the cells a query attends to, attention is dense.
+        let mut dense = cfg.clone();
+        dense.indexer.as_mut().unwrap().ratios = vec![0; 8];
+        assert_eq!(at(&cfg, 2048), at(&dense, 2048));
+        // 64 rows of a score per 4-token block, 2048 rows of a bit per cell.
+        let ctx = 248_144;
+        let grown = at(&cfg, ctx) - at(&cfg, 2048);
+        let exact = (64 * (ctx / 4) * 4 + 2048 * ctx.div_ceil(32) * 4) as u64;
+        assert!(grown >= exact && grown <= exact + (4 << 20), "{grown} for {exact}");
+        // A GPU short of half of that gets a smaller batch or context.
+        cfg.train_ctx = ctx;
+        let sz = sizes(8, 50);
+        let req = PlacementRequest { ctx, alloc: AllocMode::Gpu, allow_ctx_shrink: true, ..Default::default() };
+        let mut devs = vec![device(0, 15, 70, 256)];
+        let whole = plan(&cfg, &sz, &devs, &req).unwrap();
+        assert_eq!(whole.ctx, ctx);
+        devs[0].free_mem -= whole.shards[0].headroom() as u64 + exact / 2;
+        let tight = plan(&cfg, &sz, &devs, &req).unwrap();
+        assert!(tight.ctx < ctx || tight.batch < whole.batch, "the plan did not see the scratch");
+    }
+
     #[test]
     fn the_kv_cache_goes_to_ram_before_weights() {
         let cfg = config(40);

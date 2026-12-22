@@ -143,7 +143,10 @@ fn swapped_slot_continues_the_same() -> Result<(), Box<dyn std::error::Error>> {
 /// head, same global scale, each row's logits in its place. The two passes
 /// may run other attention and expert kernels, so the logits only come close.
 /// 10 conversations take the drafts' head past one pass of 8 rows; three texts
-/// repeat over the slots, and the same text must draft the same token.
+/// repeat over the slots, and the same text must draft the same token. With
+/// experts in RAM run it with AIRUN_MOE_OVERLAP=0 and AIRUN_MOE_CPU=0: their
+/// sum order alone moves the worst logit by twice the kernels' difference.
+/// The heads the single steps left behind must draft the same once caught up.
 #[test]
 #[ignore = "requires CUDA and AIRUN_TEST_ROWS_GGUF, a model with an MTP head"]
 fn batched_verify_scores_like_single_steps() -> Result<(), Box<dyn std::error::Error>> {
@@ -172,9 +175,17 @@ fn batched_verify_scores_like_single_steps() -> Result<(), Box<dyn std::error::E
             forced.push((0..n).map(|s| argmax(&l[(s % 3) * vocab..(s % 3 + 1) * vocab])).collect());
             single.push(l);
         }
+        // Plain steps leave the MTP heads behind; caught up, they draft what
+        // heads fed at every step do (below).
+        assert!((0..n).all(|s| rt.head_follows(s)), "a plain batched step put an MTP head out");
+        rt.catch_up_heads(&(0..n).collect::<Vec<_>>())?;
+        assert!((0..n).all(|s| rt.head_synced(s)));
+        let next: Vec<(usize, u32)> = forced[STEPS].iter().copied().enumerate().collect();
+        let late = rt.draft_rows(&next, 1)?;
 
         // The same tokens two a step.
         begin(&mut rt)?;
+        let mut last = Vec::new();
         let (mut worst, mut right, mut alike, mut copies) = (0.0f32, 0, 0, 0);
         for k in (0..STEPS).step_by(2) {
             let rows: Vec<(usize, Vec<u32>)> = (0..n).map(|s| (s, vec![forced[k][s], forced[k + 1][s]])).collect();
@@ -192,6 +203,7 @@ fn batched_verify_scores_like_single_steps() -> Result<(), Box<dyn std::error::E
             }
             let accept: Vec<(usize, u32)> = (0..n).map(|s| (2, forced[k + 2][s])).collect();
             let drafts = rt.accept_rows(&accept, 1)?;
+            last = drafts.clone();
             for s in 0..n {
                 right += usize::from(k + 3 <= STEPS && drafts[s][0] == forced[k + 3][s]);
                 if s >= 3 {
@@ -202,6 +214,9 @@ fn batched_verify_scores_like_single_steps() -> Result<(), Box<dyn std::error::E
         }
         println!("{n} conversations: worst logit difference {:.3}% of the row's peak; {right} of {} drafts right, \
             {alike} of {copies} like the same text's in another slot", 100.0 * worst, n * (STEPS / 2 - 1));
+        let same = (0..n).filter(|&s| late[s] == last[s]).count();
+        println!("{same} of {n} heads that caught up draft like those fed at every step");
+        assert!(same * 10 >= n * 6, "only {same} of {n} heads that caught up draft like those fed at every step");
         assert!(worst < 0.3, "a batched verify's logits differ from single steps' by {:.0}% of their peak", 100.0 * worst);
         assert!(right > 0, "no batched draft matched the model's next token");
         assert!(alike * 10 >= copies * 8, "the same text drafted other tokens in {} of {copies} rows", copies - alike);

@@ -14,6 +14,7 @@ mod reasoning;
 mod sched;
 mod quantize;
 mod replay;
+mod rows_tuner;
 mod run;
 mod selftest;
 mod tokenize;

@@ -225,7 +225,7 @@ struct AppState {
     /// (with --parallel, a request has to reach the scheduler to be batched).
     tokenizer: Arc<airun_core::tokenizer::Tokenizer>,
     /// With --parallel above 1: the scheduler that runs generations.
-    sched: Option<std::sync::Mutex<std::sync::mpsc::Sender<crate::sched::Job>>>,
+    sched: Option<crate::sched::Scheduler>,
     /// The vision encoder, with --mmproj.
     vision: Option<std::sync::Mutex<airun_core::vision::VisionModel>>,
     /// Images already encoded, by a hash of their file bytes: a chat sends
@@ -772,7 +772,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
     let tokenizer = Arc::clone(&runtime.tokenizer);
     let speculative = runtime.speculates();
     let shared_rt = Arc::new(Mutex::new(runtime));
-    let sched = (args.parallel > 1).then(|| std::sync::Mutex::new(crate::sched::spawn(Arc::clone(&shared_rt))));
+    let sched = (args.parallel > 1).then(|| crate::sched::spawn(Arc::clone(&shared_rt)));
     let state = Arc::new(AppState {
         sched,
         vision,
@@ -1025,8 +1025,14 @@ fn parse_body(body: &axum::body::Bytes) -> Result<Value, Response> {
 
 // --- small endpoints ---------------------------------------------------------
 
-async fn health() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
+/// 503 once no request can run any more, so whatever watches the server
+/// restarts it.
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    match state.sched.as_ref().and_then(|s| s.stopped()) {
+        Some(why) => api_error(StatusCode::SERVICE_UNAVAILABLE,
+            format!("no more requests can run ({why}); restart the server"), "unavailable_error"),
+        None => Json(json!({ "status": "ok" })).into_response(),
+    }
 }
 
 /// The chat page, compiled into the binary.
@@ -1707,8 +1713,9 @@ fn run_generation_scheduled(state: &AppState, spec: &GenSpec,
             Box::new(move |x| p(x)) as airun_core::runtime::PrefillHook
         }),
     };
-    state.sched.as_ref().expect("checked by the caller").lock().unwrap_or_else(|e| e.into_inner()).send(job)
-        .map_err(|_| anyhow::anyhow!("the scheduler has stopped; restart the server"))?;
+    if !state.sched.as_ref().expect("checked by the caller").submit(job) {
+        anyhow::bail!("the scheduler has stopped; restart the server");
+    }
     let slot = claim_slot(state);
     let mut text = String::new();
     let mut word: Option<String> = None;
@@ -1739,7 +1746,7 @@ fn run_generation_scheduled(state: &AppState, spec: &GenSpec,
                 }
             }
             Ok(crate::sched::Event::Done(r)) => break r,
-            Err(_) => break Err("the scheduler dropped the request".to_string()),
+            Err(_) => break Err("an internal error ended this request (see the server's log); send it again".to_string()),
         }
     };
     release_slot(state, slot);

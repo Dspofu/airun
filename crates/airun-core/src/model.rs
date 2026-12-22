@@ -1586,6 +1586,9 @@ pub fn spec_scratch_bytes(config: &Config, batch: usize, draft: usize) -> u64 {
     // The hidden rows (h) are every stream on a hyper-connection model.
     let hw = d * config.hc.as_ref().map_or(1, |h| h.count) as u64;
     let head_rows = batch as u64 * (3 * d + hw) * f;
+    // What plain batched steps leave each slot's head to catch up on (8 rows,
+    // spec::HEAD_LAG).
+    let behind = slots * 8 * hw * f;
     let logits = rows * vocab * f + slots * (vocab + hw) * f;
     let batched = if slots > 1 { slots * rows * vocab * f } else { 0 };
     // Sparse sampling's top-k: up to 64 chunks of 64 (value, index) pairs a
@@ -1593,7 +1596,7 @@ pub fn spec_scratch_bytes(config: &Config, batch: usize, draft: usize) -> u64 {
     let topk = rows * 65 * 64 * 2 * f;
     // The delta-net stash and the verify's attention scratch sit on every
     // GPU: spec_stash_bytes per layer, plan::scratch_bytes per device.
-    head_rows + logits + batched + topk + (32 << 20)
+    head_rows + behind + logits + batched + topk + (32 << 20)
 }
 
 /// The delta-net stash one linear-attention layer keeps for a speculative

@@ -22,6 +22,16 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | `serve --parallel`: a plain batched step put a conversation's MTP head out for the rest of its reply, alone included; the heads now follow plain steps and catch up 8 tokens at a time, and the scheduler measures whether drafts pay instead of always using the table's count
+  - Qwen4-35B-A3B NVFP4, `--draft 3`, HEAD vs this, alternated twice: `--parallel 6` with conversations joining and leaving ~181 -> ~200 tok/s; 2 and 4 steady conversations level (first ~400 steps of 2 short chats ~1.5% slower: the comparison). With drafts made to miss (`AIRUN_DRAFT_VOCAB=500`) it drops them. Left: two ~9k-token conversations on the x1 GPU still run ~5% faster without drafts (one run), about the tuner's 4% margin.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | With `serve --parallel` a panic in the scheduler thread ended every later request while `/health` still said ok; it now fails the running requests, empties the slots and goes on, and when the panic came from inside a pass it stops and `/health` answers 503
+  - Checked with panics injected in both places. Without `--parallel` a panic still only fails its own request, and `/health` does not follow the runtime.
+
+[X] - commit `pending` | `Dspofu` - `Claude` | The memory plan left out the QSA indexer's scratch that grows with the context on Qwen4 GPUs (block scores, cell masks or lists: ~80 MB a GPU at 248k context and `-b 2048`); the runtime and the plan now size it by the same `Config::qsa_extent`
+
+[X] - commit `f234e1c` | `Dspofu` - `Claude` | `airun perplexity --chunk 8 --batched` on Qwen4-35B-A3B NVFP4 reported a NaN perplexity; no longer seen over 176 chunks of three texts on two GPUs, probably fixed with the NaN on texts starting with `#`
+
 [X] - commit `13f38f2` | `Dspofu` - `Claude` | `serve --parallel` with `--draft` on Qwen4-35B-A3B decoded slower than without drafts: the batched verify and draft heads read the output head once a token, and 8-token passes took the grouped MoE kernels where the per-pair int8 ones are faster
   - One product for all the rows in `verify_rows` and `head_rows_body`; the grouped MoE kernels start at 9 tokens where the per-pair int8 kernels take the types. NVFP4, `--parallel 4 --draft 3`, summed, 4 streams: two GPUs ~180 -> ~306 tok/s (without batched drafts ~264), x8 GPU ~183 -> ~257 (~231), x1 GPU ~123 -> ~152 (~134); one stream and no `--draft` level; a one-draft verify's logits equal the plain batched step's. Left: two ~9k-token streams on one GPU still decode a little faster without drafts (`ROWS_DRAFT_PLE` is fixed; choose by measured cost); Q6_K matvecs of 9-31 tokens inside a graph run the tiled kernel (~31 ms a 12-token step); the KV of slots 1.. goes to RAM whatever the link (`AIRUN_KV_VRAM_SLOTS=1` ~+6% on the x1 GPU).
 
@@ -151,12 +161,6 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 - commit `78c2562` | `Dspofu` - `Claude` | With `AIRUN_HC_INJECT_BF16=1 AIRUN_BF16_EXACT=1` Qwen4-35B-A3B NVFP4's MTP drafts are accepted less often (~38% -> ~30% of drafted tokens at `--draft 3`, temperature 0.7, same binary and seeds), while plain decode stays level and token-by-token perplexity holds (5.45 against 5.48)
   - Both are off by default until explained. Suspects: the fused hc mix (`rmsnorm_grouped_fused`) or the BF16 router at the verify's 4 tokens, or the MTP layer's IQ4_XS inject turned BF16 (the perplexity check feeds one token at a time and never runs the head). Next: each flag alone against both off, several seeds, alternated.
-
-- commit `-` | `Dspofu` - `Claude` | `airun perplexity --chunk 8 --batched` on Qwen4-35B-A3B NVFP4 (`AIRUN_MOE_OVERLAP=0`) reports a NaN perplexity; not looked into
-  - Seen with the BF16 conversions off (the default), so it predates them; scoring the same text one token at a time gives 5.48.
-
-- commit `-` | `Dspofu` - `Claude` | The memory plan leaves out the QSA indexer's per-batch scratch on Qwen4 GPUs: block scores (64 x ctx/4 floats) and the cell mask or lists (batch x max(ctx/32, top_k + ratio) words), ~80 MB a GPU at 248k context
-  - `plan::scratch_bytes` counts only the indexer's queries and keys and has no context argument; on a GPU planned to the last ~100 MB of its budget the load could fail. Not changed: the user's 3-GPU layout has room for it.
 
 - commit `76bf586` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S with experts streamed from disk decodes at ~3-12 tok/s, bound by the drive: ~35 experts (~70 MB) missing from VRAM per token, read at 400-800 MB/s
   - Predicting the next layers' experts and reading them ahead was slower (AGENTS.md §12). More RAM, a faster NVMe or a smaller quant is what helps.

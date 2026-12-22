@@ -97,7 +97,7 @@ them at once. The ones it approves come for free.
   it. airun finds that file on its own in the model's folder (it checks it is
   from the same model), or use `--mtp <file>`.
 - Images in the prompt keep MTP on; only a prompt that ends in an image
-  decodes without it. With `serve --parallel` above 1, MTP runs only while one request is generating alone (see below).
+  decodes without it. With `serve --parallel` above 1, several requests at once draft too, with fewer drafts each (see [Several requests at once](#several-requests-at-once)).
 - When MTP cannot run in a generation, airun prints a `note:` saying why.
 
 ### MoE: what is automatic
@@ -398,9 +398,10 @@ llama-server's slots:
 - **Batched steps also use MTP.** Each slot has its own head cache, and one
   pass checks the drafts of all requests together. The text is the same each
   request would generate alone (temp 0). The more requests, the fewer drafts
-  per request: checking many tokens at once costs more per token. It is 2
-  drafts with 2 requests and 1 with 3 or 4; with more than 4, the batch runs
-  without drafts. 27B NVFP4 (5070 Ti + 5060, `--draft 3`), summed tok/s:
+  per request: checking many tokens at once costs more per token. It is at
+  most 2 drafts with 2 requests and 1 with 3 or 4, and the server measures
+  whether fewer, or none, hand out more tokens a second; with more than 4,
+  the batch runs without drafts. 27B NVFP4 (5070 Ti + 5060, `--draft 3`), summed tok/s:
 
   | requests | no MTP in the batch | MTP in the batch |
   |---|---|---|
@@ -409,7 +410,7 @@ llama-server's slots:
   | 4 | 106 | 117 |
   | 4, `-c 262144` (KV in RAM) | 88.5 | 107 |
 
-  `AIRUN_NO_ROWS_SPEC=1` turns it off; `AIRUN_ROWS_DRAFT=2,1,1` picks the
+  `AIRUN_NO_ROWS_SPEC=1` turns it off; `AIRUN_ROWS_DRAFT=2,1,1` fixes the
   drafts for 2, 3, 4... requests.
 - Each slot keeps its own turn snapshot (hybrids), so two alternating
   conversations each reuse their own history.
@@ -441,7 +442,7 @@ prompt 884 tok (869 cached, 15 new)  prefill 1285 ms (11.7 tok/s)  decode 1 tok 
 
 | Endpoint | Method | Notes |
 |---|---|---|
-| `/health` | GET | No authentication. For health checks. |
+| `/health` | GET | No authentication. For health checks: 503 when no request can run any more (with `--parallel`, after an internal error in the middle of a pass) and the server must be restarted. |
 | `/v1/models` | GET | Requires authentication. |
 | `/v1/chat/completions` | POST | Supports `stream: true` (SSE). |
 | `/v1/completions` | POST | Supports `stream: true` (SSE). |
@@ -773,7 +774,7 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_LAYERED_TOKENS=<n>` | Prompt tokens that pass together through each disk layer (default 8192). Each token costs 8 bytes × model width of temporary memory. |
 | `AIRUN_CPU_MAX_TOKENS=<n>` | Passes of up to n tokens multiply the RAM layers on the CPU; larger ones copy to the GPU (default 64). |
 | `AIRUN_NO_ROWS_SPEC=1` | With `serve --parallel`, batched steps run without MTP drafts (only the lone request drafts). |
-| `AIRUN_ROWS_DRAFT=<k2,k3,...>` | Drafts per request in a batched step of 2, 3... requests (default `2,1,1`, `1,1,1` on `qwen4exp`; 0 = no draft). |
+| `AIRUN_ROWS_DRAFT=<k2,k3,...>` | Drafts per request in a batched step of 2, 3... requests (0 = no draft), always. Without it the server measures: at most `2,1,1` (`1,1,1` on `qwen4exp`), fewer or none while that hands out more tokens a second. |
 | `AIRUN_NO_SPLIT_FEW=1` | 2 to 16 tokens on a type without a multi-token kernel (IQ4_XS, for example) go to the tiled kernel instead of one call per token. |
 | `AIRUN_NO_PARALLEL_SOLO=1` | With `serve --parallel`, a lone request also goes through the batched step (no MTP, logits copied to the host). |
 | `AIRUN_NO_GPU_ARGMAX=1` | Greedy decoding copies the logits to the host and picks there. |

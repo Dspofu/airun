@@ -270,6 +270,22 @@ pub struct Config {
     pub indexer: Option<IndexerConfig>,
 }
 
+/// Queries the QSA indexer scores and selects per launch in a batch, bounding
+/// its scores.
+pub(crate) const QSA_GROUP: usize = 64;
+
+/// The sizes one GPU's QSA indexer scratch is allocated at (Config::qsa_extent).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QsaExtent {
+    /// The most blocks a query scores.
+    pub max_blocks: usize,
+    /// The most cells a query attends to.
+    pub width: usize,
+    /// 32-bit words of a batch query's row: its cell mask, or its cell list
+    /// (qsa::attention).
+    pub words: usize,
+}
+
 /// QSA sparse attention. Every attention layer with a nonzero ratio scores
 /// whole blocks of `ratio` cached tokens with a small multi-head indexer and
 /// attends to the incomplete tail block plus the best blocks, `top_k + ratio
@@ -738,6 +754,40 @@ impl Config {
         // K, V and the QSA cache are separate allocations per slot (runtime::kv_cache).
         let cell = (self.n_head_kv * ctx) as u64 * self.kv_type.row_bytes(self.head_dim) as u64;
         (2 * vram_alloc_bytes(cell) + qsa.map_or(0, vram_alloc_bytes)) * self.slots.max(1) as u64
+    }
+
+    /// The QSA block size of layer `l` when it attends sparsely at this context:
+    /// a context no longer than the budget is attended densely, which is exact.
+    /// AIRUN_QSA=off attends densely everywhere.
+    pub(crate) fn qsa_ratio(&self, l: usize, ctx: usize) -> Option<usize> {
+        let ix = self.indexer.as_ref()?;
+        let ratio = ix.ratio(l);
+        (ratio > 0 && ctx > ix.width(ratio) && std::env::var("AIRUN_QSA").as_deref() != Ok("off")).then_some(ratio)
+    }
+
+    /// What the indexer scratch of a GPU running `layers` has to hold; None
+    /// when they all attend densely. The runtime allocates by it and the
+    /// planner counts it, so the two cannot drift apart.
+    pub(crate) fn qsa_extent(&self, layers: impl Iterator<Item = usize>, ctx: usize) -> Option<QsaExtent> {
+        let ix = self.indexer.as_ref()?;
+        let ratios: Vec<usize> = layers.filter_map(|l| self.qsa_ratio(l, ctx)).collect();
+        let width = ix.width(ratios.iter().copied().max()?);
+        Some(QsaExtent {
+            // The smallest block size sets the most blocks.
+            max_blocks: ctx / ratios.iter().min()?,
+            width,
+            words: ctx.div_ceil(32).max(1 + width),
+        })
+    }
+
+    /// Bytes of the indexer's scratch that grow with the context, on a GPU
+    /// that may hold any of the layers: the block scores and the rows of cell
+    /// masks or lists.
+    pub fn qsa_scratch_bytes(&self, batch: usize, ctx: usize) -> u64 {
+        self.qsa_extent(0..self.n_run_layers(), ctx).map_or(0, |e| {
+            let scores = QSA_GROUP.min(batch) * e.max_blocks;
+            vram_alloc_bytes(4 * scores as u64) + vram_alloc_bytes(4 * (batch * e.words) as u64)
+        })
     }
 
     /// One attention layer's K and V cells for every slot, without the QSA

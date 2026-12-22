@@ -20,7 +20,8 @@
 //!
 //! With drafting on, a batched step speculates too (spec_step): every
 //! request's drafts are verified in one pass and each takes 1 + accepted
-//! tokens, with fewer drafts the more requests there are (Runtime::rows_draft).
+//! tokens, with fewer drafts the more requests there are (Runtime::rows_draft),
+//! or none while they measure slower (rows_tuner.rs).
 //! 27B NVFP4, 5070 Ti + 5060, --draft 3: 2 requests 59 -> 81 tok/s summed,
 //! 4 requests 106 -> 117.
 //!
@@ -91,23 +92,97 @@ struct Running {
 /// (Qwen4-35B-A3B, 4 streams: 4-token turns summed 62 tok/s, one stream 66).
 const TURN_DECODE: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Starts the scheduler thread; the returned sender takes jobs.
-pub fn spawn(runtime: Arc<Mutex<Runtime>>) -> Sender<Job> {
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
-    std::thread::Builder::new()
-        .name("airun-scheduler".into())
-        .spawn(move || run(runtime, rx))
-        .expect("the scheduler thread starts");
-    tx
+/// The scheduler thread's handle.
+pub struct Scheduler {
+    jobs: std::sync::Mutex<Sender<Job>>,
+    /// Why the thread is gone, once it is.
+    stopped: Arc<std::sync::OnceLock<String>>,
 }
 
-fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
+impl Scheduler {
+    /// Hands a job to the thread; false when it has stopped.
+    pub fn submit(&self, job: Job) -> bool {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok()
+    }
+
+    /// Why no request can run any more, for `/health`; None while they can.
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+}
+
+/// Starts the scheduler thread.
+pub fn spawn(runtime: Arc<Mutex<Runtime>>) -> Scheduler {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let stopped = Arc::new(std::sync::OnceLock::new());
+    let why = Arc::clone(&stopped);
+    std::thread::Builder::new()
+        .name("airun-scheduler".into())
+        .spawn(move || {
+            let mut waiting = std::collections::VecDeque::new();
+            let draft = runtime.blocking_lock().draft();
+            let end = supervise(|| run(&runtime, &rx, &mut waiting), || {
+                let mut rt = runtime.blocking_lock();
+                // What solo() sets for one request and puts back after it.
+                rt.set_draft(draft);
+                rt.set_prefill_hook(None);
+                rt.recover().map_err(|e| e.to_string())
+            });
+            if let Err(e) = end {
+                eprintln!("error: no more requests can run ({e}); restart the server");
+                // Before `rx` and `waiting` drop, which fails their requests.
+                let _ = why.set(e);
+            }
+        })
+        .expect("the scheduler thread starts");
+    Scheduler { jobs: std::sync::Mutex::new(tx), stopped }
+}
+
+/// Runs `body` until it returns, again after each panic that `recover` can
+/// clean up after. One panic used to end the thread, and with it every later
+/// request, while `/health` still said ok. The requests running when it
+/// happened are lost (their event channels close); the waiting ones are kept.
+/// Err says why it gave up.
+fn supervise(mut body: impl FnMut(), mut recover: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // The panic itself is already on stderr, from the default hook.
+    while catch_unwind(AssertUnwindSafe(&mut body)).is_err() {
+        match catch_unwind(AssertUnwindSafe(&mut recover)) {
+            Ok(Ok(())) => eprintln!("warning: the scheduler failed (above) and started again; the requests that were \
+                running are lost and every slot's cached conversation was dropped"),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("the model's state could not be reset after an internal error".into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod supervise_tests {
+    use super::supervise;
+
+    #[test]
+    fn a_panic_that_can_be_cleaned_up_after_does_not_end_the_scheduler() {
+        let (mut runs, mut cleanups) = (0, 0);
+        let end = supervise(|| { runs += 1; if runs < 3 { panic!("test") } }, || { cleanups += 1; Ok(()) });
+        assert_eq!((end, runs, cleanups), (Ok(()), 3, 2));
+    }
+
+    #[test]
+    fn it_gives_up_when_the_state_cannot_be_trusted() {
+        let mut runs = 0;
+        assert_eq!(supervise(|| { runs += 1; panic!("test") }, || Err("mid-pass".into())), Err("mid-pass".into()));
+        assert_eq!(runs, 1);
+        assert!(supervise(|| panic!("test"), || panic!("test")).is_err());
+    }
+}
+
+fn run(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, waiting: &mut std::collections::VecDeque<Job>) {
     let (slots, batched) = {
         let rt = runtime.blocking_lock();
         (rt.n_slots(), rt.batches_rows())
     };
     let mut active: Vec<Running> = Vec::new();
-    let mut waiting: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     // When each slot last took a request (0: never), for admit's tie-break.
     let mut used = vec![0u64; slots];
     let mut last_step = Instant::now();
@@ -116,6 +191,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
     // batched steps (batched models), and when the last part ran.
     let mut joining: Vec<Running> = Vec::new();
     let mut last_part = Instant::now();
+    let mut tuner = crate::rows_tuner::RowsTuner::default();
     loop {
         // Take what has arrived; with nothing running, wait for a job.
         loop {
@@ -138,7 +214,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
         }
 
         if !batched {
-            take_turn(&runtime, &rx, &mut active, &mut waiting, &mut used, slots);
+            take_turn(runtime, rx, &mut active, waiting, &mut used, slots);
             continue;
         }
 
@@ -156,7 +232,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
                 let mut rt = runtime.blocking_lock();
                 let slot = place(&mut rt, &job.tokens, &slots_of(&active), &mut used);
                 let r = fresh(&rt, slot, job, 0, 0.0);
-                if let Some(r) = solo(&mut rt, r, &rx, &mut waiting, None) {
+                if let Some(r) = solo(&mut rt, r, rx, waiting, None) {
                     active.push(r);
                 }
                 continue;
@@ -182,7 +258,7 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
             if r.generated > 0 {
                 promote(&mut rt, std::slice::from_mut(&mut r), &[], &mut used);
             }
-            if let Some(r) = solo(&mut rt, r, &rx, &mut waiting, None) {
+            if let Some(r) = solo(&mut rt, r, rx, waiting, None) {
                 active.push(r);
             }
             continue;
@@ -266,20 +342,30 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
         }
         // With drafting on, every running request verifies its drafts in one
         // pass: each gets 1 + accepted tokens a step instead of 1.
+        let tuned;
         {
             let mut rt = runtime.blocking_lock();
             promote(&mut rt, &mut active, &slots_of(&joining), &mut used);
-            let k = rt.rows_draft(active.len());
+            let n = active.len();
             let room = active.iter().all(|r| rt.slot_history(r.slot).len() + 2 * (rt.draft() + 1) <= rt.ctx());
-            if room && k > 0 {
+            let most = if room { rt.rows_draft(n) } else { 0 };
+            // Choosing takes heads that can draft: one that cannot rides
+            // along on filler, whose misses say nothing of the drafts.
+            tuned = most > 0 && !airun_core::runtime::rows_draft_fixed() && active.iter().all(|r| rt.head_follows(r.slot));
+            let k = if tuned { tuner.choose(n, most) } else { most };
+            if k > 0 {
                 let t0 = Instant::now();
-                if let Err(e) = spec_step(&mut rt, &mut active, k) {
-                    for r in active.drain(..) {
-                        let _ = r.job.events.send(Event::Done(Err(e.to_string())));
+                match spec_step(&mut rt, &mut active, k) {
+                    Ok(tokens) if tuned => tuner.observe(n, k, tokens, t0.elapsed().as_secs_f64() * 1e3),
+                    Ok(_) => {}
+                    Err(e) => {
+                        for r in active.drain(..) {
+                            let _ = r.job.events.send(Event::Done(Err(e.to_string())));
+                        }
                     }
                 }
                 if step_timing() {
-                    eprintln!("sched spec step: {} rows, {:.2} ms", active.len(), t0.elapsed().as_secs_f64() * 1e3);
+                    eprintln!("sched spec step: {n} rows, {k} drafts, {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
                 }
                 last_step = Instant::now();
                 continue;
@@ -331,6 +417,9 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
                 rows.len(), forward_ms, (t2 - t0).as_secs_f64() * 1e3 - forward_ms, t2.elapsed().as_secs_f64() * 1e3,
                 (t0 - last_step).as_secs_f64() * 1e3, t0.duration_since(started).as_secs_f64());
         }
+        if tuned {
+            tuner.observe(rows.len(), 0, rows.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
         last_step = Instant::now();
         active = still;
     }
@@ -341,8 +430,10 @@ fn run(runtime: Arc<Mutex<Runtime>>, rx: Receiver<Job>) {
 /// (or, sampling, those sample_draft keeps) and the model's own next token,
 /// exactly as a lone generate does. A request whose head cannot draft
 /// (prefilled without it) rides along with filler drafts: still exact, it
-/// just takes one token.
-fn spec_step(rt: &mut Runtime, active: &mut Vec<Running>, k: usize) -> anyhow::Result<()> {
+/// just takes one token. Returns how many tokens the step came to.
+fn spec_step(rt: &mut Runtime, active: &mut Vec<Running>, k: usize) -> anyhow::Result<usize> {
+    // After plain batched steps the heads are a few tokens behind.
+    rt.catch_up_heads(&slots_of(active))?;
     // Drafts from a step with fewer rows are longer: their first k still hold.
     for r in active.iter_mut() {
         r.drafts.truncate(k);
@@ -467,7 +558,7 @@ fn spec_step(rt: &mut Runtime, active: &mut Vec<Running>, k: usize) -> anyhow::R
         }
     }
     *active = still;
-    Ok(())
+    Ok(accept.iter().map(|a| a.0).sum())
 }
 
 /// spec_step's picks from each verified token's best logits (`cands`,
@@ -796,6 +887,12 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
     // prompt again: go on without drafts rather than redo a conversation,
     // unless what it would redo is short.
     let draft = rt.draft();
+    if draft > 0 {
+        if let Err(e) = rt.catch_up_heads(&[r.slot]) {
+            let _ = r.job.events.send(Event::Done(Err(e.to_string())));
+            return None;
+        }
+    }
     if draft > 0 && !rt.spec_keeps_prefix(&prompt) && rt.reusable_prefix(&prompt) > REDO_FOR_DRAFTS {
         rt.set_draft(0);
     }
