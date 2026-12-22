@@ -22,7 +22,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `serve --parallel` with `--draft` on Qwen4-35B-A3B decoded slower than without drafts: the batched verify and draft heads read the output head once a token, and 8-token passes took the grouped MoE kernels where the per-pair int8 ones are faster
+[X] - commit `13f38f2` | `Dspofu` - `Claude` | `serve --parallel` with `--draft` on Qwen4-35B-A3B decoded slower than without drafts: the batched verify and draft heads read the output head once a token, and 8-token passes took the grouped MoE kernels where the per-pair int8 ones are faster
   - One product for all the rows in `verify_rows` and `head_rows_body`; the grouped MoE kernels start at 9 tokens where the per-pair int8 kernels take the types. NVFP4, `--parallel 4 --draft 3`, summed, 4 streams: two GPUs ~180 -> ~306 tok/s (without batched drafts ~264), x8 GPU ~183 -> ~257 (~231), x1 GPU ~123 -> ~152 (~134); one stream and no `--draft` level; a one-draft verify's logits equal the plain batched step's. Left: two ~9k-token streams on one GPU still decode a little faster without drafts (`ROWS_DRAFT_PLE` is fixed; choose by measured cost); Q6_K matvecs of 9-31 tokens inside a graph run the tiled kernel (~31 ms a 12-token step); the KV of slots 1.. goes to RAM whatever the link (`AIRUN_KV_VRAM_SLOTS=1` ~+6% on the x1 GPU).
 
 [X] - commit `970550b` | `Dspofu` - `Claude` | On one GPU behind a slow host link (PCIe x1, ~0.9 GB/s), adaptive expert residency made decode 3-4x slower: prompt passes fed the swap scores, so the first decode rebalances copied ~900 experts across the link on the step's path
