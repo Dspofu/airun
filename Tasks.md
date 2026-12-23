@@ -22,10 +22,10 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | qwen4exp at a long context ran out of VRAM on any prompt over one batch (`serve --parallel 4 -c 248144`, Flash-Next on two RTX 5060 Ti: HTTP 500, then short prompts too): the chat-turn snapshot copied every QSA layer's pooled keys (~30 MiB each), which the plan did not count and a rewind does not need
+[X] - commit `46868a3` | `Dspofu` - `Claude` | qwen4exp at a long context ran out of VRAM on any prompt over one batch (`serve --parallel 4 -c 248144`, Flash-Next on two RTX 5060 Ti: HTTP 500, then short prompts too): the chat-turn snapshot copied every QSA layer's pooled keys (~30 MiB each), which the plan did not count and a rewind does not need
   - 370 -> ~108 MiB of snapshot on the first GPU. Qwen4-35B-A3B, two-turn chats of ~3.9k tokens with the snapshot restored: texts and top-5 logprobs identical to HEAD.
 
-[X] - commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S on two RTX 5060 Ti (PCIe 4.0 x8 and 3.0 x1), default context: decode ~48 -> ~54 tok/s, prompts of 2.0k-2.6k tokens ~630 -> ~760, of 3.5k ~480 -> ~760
+[X] - commit `46868a3` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S on two RTX 5060 Ti (PCIe 4.0 x8 and 3.0 x1), default context: decode ~48 -> ~54 tok/s, prompts of 2.0k-2.6k tokens ~630 -> ~760, of 3.5k ~480 -> ~760
   - Expert swaps ask for a lead of 4 routings everywhere (16 with CPU experts froze the resident set); a slow-link GPU fills to the planner's budget (one more whole layer, which also leaves the RAM for the n-gram table); prompts from 1.5 batches run layer by layer with two partial expert areas, if the span repays their copies (`span_plan.rs`); the n-gram table's copy into RAM rests while requests run. Qwen4-35B-A3B NVFP4 on one GPU: 2.4k-3k tokens ~1870 -> ~2350 tok/s, 8k and decode level; behind PCIe x1, 3.3k tokens ~405 -> ~760, the rest level. Logits identical under `AIRUN_NO_MOE_CPU_PROMPT=1`.
 
 [X] - commit `8a173fb` | `Dspofu` - `Claude` | `serve --parallel`: a plain batched step put a conversation's MTP head out for the rest of its reply, alone included; the heads now follow plain steps and catch up 8 tokens at a time, and the scheduler measures whether drafts pay instead of always using the table's count
@@ -165,7 +165,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Warn
 
-- commit `pending` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S at the default context: while the n-gram table is copied into RAM after a load (~85 s), the first prompt, and the first after a pause, takes ~2-4 s where a short one takes ~0.3 s later
+- commit `46868a3` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S at the default context: while the n-gram table is copied into RAM after a load (~85 s), the first prompt, and the first after a pause, takes ~2-4 s where a short one takes ~0.3 s later
   - Qwen4-35B-A3B, table cold, does not show it. Suspect: the copy also goes through the file cache, and with ~25 GiB pinned beside the 26.8 GiB table the free RAM runs out, so every new page waits for one to be reclaimed. Next: drop the copied range from the cache behind the reader (`posix_fadvise` DONTNEED in `PleTable::warm`).
 
 - commit `78c2562` | `Dspofu` - `Claude` | With `AIRUN_HC_INJECT_BF16=1 AIRUN_BF16_EXACT=1` Qwen4-35B-A3B NVFP4's MTP drafts are accepted less often (~38% -> ~30% of drafted tokens at `--draft 3`, temperature 0.7, same binary and seeds), while plain decode stays level and token-by-token perplexity holds (5.45 against 5.48)
