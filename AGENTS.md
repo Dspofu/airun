@@ -82,6 +82,7 @@ crates/
     model.rs           weight upload (VRAM, pinned RAM, file)
     runtime.rs         forward pass
     spec.rs            MTP speculative decoding
+    span_plan.rs       which RAM experts a layer-by-layer prompt copies to VRAM
     cpu.rs             CPU (AVX2) matmuls for weights kept in RAM
     moe_cpu.rs         MoE experts in RAM computed on the CPU
     expert_*.rs        expert cache, profile, reader, RAM tier
@@ -681,7 +682,10 @@ Every one of these has already produced a wrong conclusion here.
   mapping). When free RAM holds the table besides
   `--ram-reserve`, `PleTable::warm` copies it into the process's memory in
   the background after load and gathers read the copied prefix
-  (`AIRUN_NO_PLE_WARM=1` skips it). Free RAM (`disk::available_ram`) is the
+  (`AIRUN_NO_PLE_WARM=1` skips it). While requests run it reads 256 KiB at a
+  time and rests three times as long: at full speed it kept the drive busy and
+  each token's rows waited (Flash-Next on a SATA SSD: ~29 tok/s during the
+  copy, ~53 with the rests). Free RAM (`disk::available_ram`) is the
   tightest cgroup v2 `memory.max` headroom on the way up, not just
   MemAvailable, so a container's limit is respected. Every VRAM allocation
   still counts against the commit limit on WDDM: a small page file can fail a
@@ -715,15 +719,26 @@ Every one of these has already produced a wrong conclusion here.
   `step_layered`): a batch of hundreds of tokens routes to nearly all of a
   layer's experts, and each batch read every host-side one across PCIe (70%
   of a 4096-token prompt on Qwen4-35B-A3B with 96 of 256 experts a layer in
-  RAM, 5060 Ti on PCIe 3.0 x8). From three batches on (`layered_take`) the
-  prompt runs layer by layer: a layer's host-side experts are copied once
-  into a VRAM area for all the span's batches, its tables pointing there
-  meanwhile, and with room for two areas the next layer's copies run on a
-  side stream while this one computes. The areas come from the VRAM free at
-  that moment (at least half a layer's experts, else the old path). Same
-  model, 5060 Ti + 3060, prompts of 3.7k–17k tokens: ~780–870 → ~1340–1620
-  tok/s, every layer's sums and the logits identical
-  (`AIRUN_TRACE_LAYERS=sum`). `AIRUN_NO_SPAN_EXPERTS=1` turns it off.
+  RAM, 5060 Ti on PCIe 3.0 x8). A longer prompt (`layered_take`) runs layer by
+  layer instead: a layer's host-side experts are copied once into a VRAM area
+  for all the span's batches, its tables pointing there meanwhile, and with
+  two areas the next layer's copies run on a side stream while this one
+  computes. Every layer's sums and the logits are identical
+  (`AIRUN_TRACE_LAYERS=sum`; with the CPU taking prompt experts, only under
+  `AIRUN_NO_MOE_CPU_PROMPT=1`). `AIRUN_NO_SPAN_EXPERTS=1` turns it off.
+  The areas come from the VRAM free at that moment. When it does not hold two
+  whole ones, `span_plan.rs` weighs two smaller ones with the experts most
+  routed by the profile (at least a quarter of a layer's each; the copies
+  hide behind the kernels, and each batch's CPU/link plan below takes the
+  rest) against a single larger one (at least half; its copies are on the
+  path) by the measured costs of the CPU and the link: Flash-Next IQ3_S on two
+  5060 Ti, 3.5k-token prompts ~480 -> ~760 tok/s, where a single area held the
+  GPU ~40% of the time on copies. With two areas a batch and a half is enough
+  to take this path, with one, three batches, and either only if the span's
+  batches repay the copies (`choose`): behind PCIe x1 the CPU computes the
+  experts sooner than they arrive (Qwen4-35B-A3B, 2k-3k tokens: ~740 tok/s,
+  ~300 copying them). A pair is held against the fastest batch-by-batch
+  prompt so far, less its PLE reads (`note_plain_prefill`).
 - **Experts in RAM on the CPU** (`moe_cpu.rs`): the GPU posts the missed
   experts to a mailbox in mapped memory, a spinning leader runs them on the
   CPU pool while the GPU computes the resident ones. A request is a whole
@@ -822,15 +837,19 @@ Every one of these has already produced a wrong conclusion here.
   `swap_bandwidth`). A cold slot in a KV loan, or an expert stride not a
   multiple of 16, falls back to the staged copy. A GPU with a host link below
   8 GB/s and under half the best GPU's (`slow_links`) gets only whole layers
-  with every expert in VRAM. With only the absolute threshold, a 5060 Ti on
-  PCIe 3.0 x8 (~6.5 GB/s) beside a 3060 on x1 (~0.8) made neither slow, and
-  the 3060's layers read their missing experts at 0.8 GB/s every prompt pass
-  (Qwen4-35B-A3B `--parallel 4 -c 248144`: a 17k-token prompt 965 -> 1633
+  with every expert in VRAM, as many as the planner's own budget takes
+  (`WHOLE_LAYER_SLACK` each): the 1/16 margin of the GPUs that hold expert
+  slots left one layer's worth of its VRAM unused. With only the absolute
+  threshold, a 5060 Ti on PCIe 3.0 x8 (~6.5 GB/s) beside a 3060 on x1 (~0.8)
+  made neither slow, and the 3060's layers read their missing experts at 0.8
+  GB/s every prompt pass (Qwen4-35B-A3B `--parallel 4 -c 248144`: a 17k-token prompt 965 -> 1633
   tok/s, 4 streams ~113 -> ~133 tok/s). A routing profile
-  (`expert_profile.rs`) seeds residency at load. A layer whose misses the
-  CPU computes swaps only for a wider lead (`SWAP_MARGIN_CPU`, 16 routings
-  against 4): its misses cost the GPU no copy, and on one GPU the swaps sit
-  on the step's path (~0.8 ms of a ~15 ms `--draft 3` step; ~5% faster).
+  (`expert_profile.rs`) seeds residency at load. A swap needs a lead of
+  `SWAP_MARGIN` (4 routings) and to pay its own time (below). Layers whose
+  misses the CPU computes once needed a lead of 16: with 512 experts and 10
+  active a score averages ~1.6, so almost nothing moved, and Flash-Next found
+  ~55% of its routings in VRAM instead of ~72% (replayed routing windows);
+  Qwen4-35B-A3B on one GPU runs level with either, `--draft 3` included.
   Prompt passes (`step` over `MOE_CPU_TOKENS` tokens, `step_layered`,
   `prefill_image`) feed the profile and the hit rate but not the scores
   (`CountFlush`: `counts` copied out around each prompt pass without a
@@ -1078,7 +1097,11 @@ Every one of these has already produced a wrong conclusion here.
   prompt's last `<|im_start|>` and restores it next turn
   (`AIRUN_NO_STATE_SNAPSHOT=1`). The snapshot sits in VRAM beside the slot
   states (`snap_dev`, one per shard, counted in `ssm_bytes_per_layer`): the
-  round trip through RAM cost ~190 ms a turn on a GPU behind PCIe x1. When
+  round trip through RAM cost ~190 ms a turn on a GPU behind PCIe x1. It holds
+  no KV rows and no QSA pooled keys: both are kept by position and stay valid
+  when the sequence is cut back (the pooled keys are ~30 MiB a layer at a 248k
+  context; copied, they were not in the plan, and Flash-Next at `--parallel 4
+  -c 248144` failed every prompt over a batch, out of VRAM). When
   the point falls inside a prompt chunk, each delta-net layer runs its
   convolution and recurrence up to it, copies its state, then the rest
   (`snap_mid`), so the turn's tail needs no pass of its own

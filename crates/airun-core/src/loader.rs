@@ -463,12 +463,7 @@ pub fn load(
 
     // Each GPU with experts in RAM stages them through VRAM buffers of its own.
     let expert_stage = match (&expert_slots, config.moe.as_ref()) {
-        (Some(slots), Some(moe)) if slots.iter().any(|&s| s < moe.n_experts) => {
-            let stride = (0..config.n_run_layers()).flat_map(|l| ["gate", "up", "down"].map(|k| (l, k)))
-                .filter_map(|(l, k)| gguf.tensor(&format!("blk.{l}.ffn_{k}_exps.weight")))
-                .map(|t| t.nbytes / moe.n_experts as u64).max().unwrap_or(0);
-            crate::runtime::expert_stage_bytes(stride)
-        }
+        (Some(slots), Some(moe)) if slots.iter().any(|&s| s < moe.n_experts) => expert_stage(&gguf, &config),
         _ => 0,
     };
 
@@ -1291,6 +1286,19 @@ enum ExpertFit {
     TooFew,
 }
 
+/// VRAM a GPU with experts in RAM stages them through (runtime::expert_stage_bytes).
+fn expert_stage(gguf: &GgufFile, config: &Config) -> u64 {
+    let Some(moe) = config.moe.as_ref() else { return 0 };
+    let stride = (0..config.n_run_layers()).flat_map(|l| ["gate", "up", "down"].map(|k| (l, k)))
+        .filter_map(|(l, k)| gguf.tensor(&format!("blk.{l}.ffn_{k}_exps.weight")))
+        .map(|t| t.nbytes / moe.n_experts as u64).max().unwrap_or(0);
+    crate::runtime::expert_stage_bytes(stride)
+}
+
+/// VRAM kept per layer a slow-link GPU holds whole: its few allocations (the
+/// expert stacks, the matrices' arena, the caches) round up to 2 MiB each.
+const WHOLE_LAYER_SLACK: u64 = 12 << 20;
+
 /// The expert plan at the requested context or, if that leaves no room for
 /// the active experts and fallback is allowed, at the largest halving of it
 /// that does; the planner then shrinks the context to the same size. Before,
@@ -1364,9 +1372,15 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
         if !slow[di] || slow.iter().all(|&s| s) {
             continue;
         }
-        let mut room = budget(used[di]).saturating_sub(if di == used.len() - 1 { sizes.output + sizes.other } else { 0 });
+        // The planner's own budget and scratch for this GPU, not the margin
+        // the fast GPUs' slots leave (`budget`): only whole layers go here,
+        // so what is left over serves nothing.
+        let last = di == used.len() - 1;
+        let mut room = used[di].free_mem.saturating_sub(opts.reserve_bytes + expert_stage(gguf, config)
+            + crate::plan::scratch_bytes(config, opts.batch, ctx, last)
+            + if last { sizes.output + sizes.other } else { 0 });
         while end > 0 {
-            let cost = sizes.per_layer[end - 1] + state(end - 1);
+            let cost = sizes.per_layer[end - 1] + state(end - 1) + WHOLE_LAYER_SLACK;
             if cost > room { break; }
             room -= cost;
             end -= 1;

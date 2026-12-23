@@ -184,6 +184,25 @@ pub fn pinnable_ram() -> u64 {
     if cfg!(windows) { available_ram().map_or(u64::MAX, |a| a / 5 * 4) } else { u64::MAX }
 }
 
+/// Tells the system whether `f` is read in order at full speed (`on`) or in
+/// small pieces with nothing to be read past each one. Linux only: elsewhere
+/// the system's own read-ahead stays.
+pub fn read_ahead(f: &std::fs::File, on: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_RANDOM: i32 = 1;
+        const POSIX_FADV_SEQUENTIAL: i32 = 2;
+        // SAFETY: a hint on an open descriptor; a failure changes nothing.
+        unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, if on { POSIX_FADV_SEQUENTIAL } else { POSIX_FADV_RANDOM }) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (f, on);
+}
+
 /// RAM kept free for the system and other programs when deciding what the
 /// weights may pin, unless `--ram-reserve` says otherwise: a tenth of the
 /// installed RAM, between 2 and 8 GiB.

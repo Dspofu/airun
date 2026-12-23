@@ -16,6 +16,7 @@ pub mod moe_cpu;
 pub mod plan;
 pub mod runtime;
 pub mod sample;
+mod span_plan;
 pub mod tokenizer;
 pub mod vision;
 

@@ -2153,6 +2153,7 @@ impl Runtime {
         let snap_at = self.snapshot_point(prompt, cached);
         self.prefill_report(prompt_done, prompt.len(), cached, start);
         let has_images = prompt.iter().any(|&t| crate::runtime::is_image_token(t));
+        let (mut layered, read0) = (false, self.ple_read.get());
         while prompt_done < prompt.len() {
             // An image: through the main model and the head at once.
             if crate::runtime::is_image_token(prompt[prompt_done]) {
@@ -2169,6 +2170,7 @@ impl Runtime {
             // layer, each batch's rows through the head as it comes out.
             let span = if has_images { 0 } else { self.layered_take(prompt, prompt_done, snap_at) };
             if span > 0 {
+                layered = true;
                 let tokens = prompt[prompt_done..prompt_done + span].to_vec();
                 self.step_layered(&tokens, &mut |rt, chunk, pos0| {
                     rt.stage_h(true, chunk.len() - 1)?;
@@ -2247,6 +2249,9 @@ impl Runtime {
         }
         self.set_head_synced(self.active_slot, true);
         let prefill_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if !layered && !has_images {
+            self.note_plain_prefill(prompt.len() - cached, start, read0);
+        }
 
         let decode_start = std::time::Instant::now();
         let mut generated = 0usize;

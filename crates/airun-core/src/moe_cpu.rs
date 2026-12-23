@@ -604,6 +604,15 @@ impl CpuExperts {
         self.serves(layer) && self.prompt.as_ref().is_some_and(|p| n >= 1 && n <= p.cap_tokens)
     }
 
+    /// The measured CPU time, in ns, of an expert and of a (token, expert)
+    /// pair of a prompt batch of `n` tokens; None when layer `layer`'s do not
+    /// come here or nothing is measured yet.
+    pub fn prompt_costs(&self, layer: usize, n: usize) -> Option<(f64, f64)> {
+        let ns = |at: usize| f64::from(f32::from_bits(self.shared.word(at).load(Ordering::Relaxed)));
+        let (expert, pair) = (ns(EXPERT_NS), ns(PAIR_NS));
+        (self.takes_prompt(layer, n) && pair > 0.0).then_some((expert, pair))
+    }
+
     /// The prompt request's addresses and sizes for the kernels
     /// (hybrid::moe_cpu_pf_post) for a layer whose experts are
     /// `expert_bytes` each (gate, up and down); its maps are `res` and `fb`

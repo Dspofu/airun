@@ -60,10 +60,11 @@ struct SlotStore {
     ple_hist: Option<DeviceBuffer<f32>>,
 }
 
-/// A hybrid's recurrent state (delta-net matrices and convolutions, QSA keys,
-/// PLE history) as it stood just before the prompt's last `<|im_start|>`.
+/// A hybrid's recurrent state (delta-net matrices and convolutions, the QSA
+/// ring, PLE history) as it stood just before the prompt's last `<|im_start|>`.
 ///
-/// The KV rows are kept by position, so cutting the cache back is free, but a
+/// The KV rows and the QSA pooled keys are kept by position, so cutting the
+/// cache back is free, but a
 /// recurrent state only moves forward. A chat's next request repeats the
 /// transcript up to the assistant turn just generated and then differs (the
 /// template drops or rewrites the previous `<think>`), so without this a
@@ -1344,6 +1345,10 @@ pub struct Runtime {
     rebalances: usize,
     /// Experts in the KV cache's unused rows (see kv_loan.rs).
     loan: Option<kv_loan::LoanState>,
+    /// See [`Self::note_plain_prefill`].
+    plain_batch_ns: std::cell::Cell<Option<f64>>,
+    /// Time spent reading PLE rows so far (`ple_fill_after`).
+    pub(crate) ple_read: std::cell::Cell<std::time::Duration>,
 }
 
 /// Greedy decode as a chain of graph launches (see [`Runtime::generate`]): the
@@ -1845,6 +1850,8 @@ impl Runtime {
             counts_decode: false,
             rebalances: 0,
             loan: None,
+            plain_batch_ns: Default::default(),
+            ple_read: Default::default(),
         };
         rt.setup_kv_loans()?;
         Ok(rt)
@@ -2114,7 +2121,14 @@ impl Runtime {
                         }
                         if let Some(q) = qsa {
                             f(StateBuf::U16(&q.ring), 0, q.ring.len(), &st.stream)?;
-                            f(StateBuf::F32(&q.pooled), 0, q.pooled.len(), &st.stream)?;
+                            // A block's pooled key comes from its own tokens and sits at
+                            // its position: like the KV rows, it stays valid when the
+                            // sequence is cut back past it. At a 248k context the turn
+                            // snapshot copied ~30 MiB of them a layer, uncounted by the
+                            // plan, and Flash-Next at --parallel 4 ran out of VRAM.
+                            if kv {
+                                f(StateBuf::F32(&q.pooled), 0, q.pooled.len(), &st.stream)?;
+                            }
                         }
                     }
                     LayerState::Delta { state, conv } => {
@@ -2489,14 +2503,13 @@ impl Runtime {
                 let mut outside: Vec<usize> = (0..ne).filter(|&e| place[e].is_err()).collect();
                 resident.sort_by(|&a, &b| sc[a].total_cmp(&sc[b]));
                 outside.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]));
-                let margin = if cpu { SWAP_MARGIN_CPU } else { SWAP_MARGIN };
                 for (&hot, &cold) in outside.iter().zip(&resident).take(max_swaps) {
                     // A swap moves both experts across PCIe, three times
                     // what one miss costs; it pays only when the hot expert
                     // is expected to be routed a few times more than the
                     // cold one (the scores count about the last 80 tokens),
                     // and by more than the swap's time in misses.
-                    if sc[hot] <= sc[cold] * 1.25 + margin || sc[hot] - sc[cold] < lead {
+                    if sc[hot] <= sc[cold] * 1.25 + SWAP_MARGIN || sc[hot] - sc[cold] < lead {
                         break;
                     }
                     queue.push_back((si, layer, hot, cold));
@@ -2875,7 +2888,7 @@ impl Runtime {
     /// before the snapshot point. 0 when that is fewer than two batches, or
     /// no layer is read from disk, (on one GPU) staged from RAM or has
     /// experts in host memory with the VRAM free to copy them; with only
-    /// such experts, fewer than three batches.
+    /// such experts, when [`Self::span_pays`] says no.
     pub(crate) fn layered_take(&self, prompt: &[u32], done: usize, snap_at: Option<usize>) -> usize {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var("AIRUN_NO_LAYERED").is_ok_and(|v| v.trim() != "0")) {
@@ -2893,12 +2906,12 @@ impl Runtime {
         // Host-side experts: a batch of a prompt reads nearly all of a layer's
         // across PCIe, so layer by layer they are copied once for the span
         // instead (SpanExperts). That pays a copy of each layer's and, on a
-        // split, the GPUs' overlap on batches: from three batches on.
+        // split, the GPUs' overlap on batches: hence span_pays.
         // Qwen4-35B-A3B Q4_K_M with 96 of 256 experts a layer in RAM, 5060 Ti
         // (PCIe 3.0 x8) + 3060, prompts of 3.7k-17k tokens: ~780-870 ->
         // ~1340-1620 tok/s.
         let only_experts = self.model.disk.is_none() && !ram;
-        if self.embeds_ready || (only_experts && !self.span_experts_fit()) {
+        if self.embeds_ready {
             return 0;
         }
         let mb = self.max_batch;
@@ -2909,8 +2922,8 @@ impl Runtime {
             None => 0,
         };
         let take = if take > self.layered_span() { self.layered_span() } else { take };
-        if take <= mb || (only_experts && take < 3 * mb) || prompt[done..done + take].iter().any(|&t| is_image_token(t))
-            || self.n_past + take > self.ctx {
+        if take <= mb || prompt[done..done + take].iter().any(|&t| is_image_token(t))
+            || self.n_past + take > self.ctx || (only_experts && !self.span_pays(take)) {
             return 0;
         }
         take
@@ -2958,7 +2971,7 @@ impl Runtime {
                 device::set_device(dev)?;
                 let len = tokens.len() * width;
                 let saved_bytes = if hc { 1 } else { 2 } * len * std::mem::size_of::<f32>();
-                let (sx, saved_vram) = self.span_setup(si, saved_bytes)?;
+                let (sx, saved_vram) = self.span_setup(si, saved_bytes, chunks.len())?;
                 span.push(sx);
                 // Runs of layers: the VRAM ones together, each staged one alone.
                 let n_local = self.states[si].layers.len();
@@ -3155,34 +3168,100 @@ impl Runtime {
     /// snapshot may still allocate.
     const SPAN_SPARE: usize = 256 << 20;
 
-    /// Whether some shard has host-side experts and the free VRAM for an
-    /// area of at least half a layer's of them (see [`Self::span_setup`]).
-    fn span_experts_fit(&self) -> bool {
-        (0..self.states.len()).any(|si| self.span_need(si).is_some_and(|(most, sub)| {
-            let free = airun_cuda::device::mem_info(self.states[si].device).map_or(0, |(f, _)| f as usize);
-            free.saturating_sub(Self::SPAN_SPARE) >= most.div_ceil(2) * sub.iter().sum::<usize>()
-        }))
+    /// How many of shard `si`'s host-side experts an area could hold in the
+    /// VRAM free now, less `saved` bytes: alone, and as one of two.
+    fn span_room(&self, si: usize, saved: usize) -> Option<(usize, usize, usize, [usize; 3])> {
+        let (most, sub) = self.span_need(si)?;
+        let free = airun_cuda::device::mem_info(self.states[si].device).map_or(0, |(f, _)| f as usize);
+        let room = free.saturating_sub(Self::SPAN_SPARE + saved) / sub.iter().sum::<usize>().max(1);
+        Some((most, most.min(room), most.min(room / 2), sub))
     }
 
-    /// The expert areas of shard `si` for a layer-by-layer pass that saves
-    /// `saved_bytes` of rows there, and whether those rows go in VRAM. The
-    /// free VRAM goes to one area for a layer's host-side experts (at least
-    /// half of them, else none), then to the saved rows, then to a second
-    /// area, so the copies of the next layer's run while one computes.
-    fn span_setup(&self, si: usize, saved_bytes: usize) -> Result<(Option<SpanExperts>, bool)> {
-        let dev = self.states[si].device;
-        let free = airun_cuda::device::mem_info(dev).map_or(0, |(f, _)| f as usize);
-        let avail = free.saturating_sub(Self::SPAN_SPARE);
-        let Some((most, sub)) = self.span_need(si) else { return Ok((None, avail >= saved_bytes)) };
-        let per: usize = sub.iter().sum();
-        let cap = most.min(avail / per);
-        if cap * 2 < most {
-            return Ok((None, avail >= saved_bytes));
+    /// Whether `take` tokens are worth a layer-by-layer pass for host-side
+    /// experts alone: some shard has the VRAM for areas that pay (see
+    /// span_plan.rs). With two areas the copies hide behind the kernels and
+    /// one and a half batches are enough (Qwen4 Flash-Next, batches of 1024:
+    /// below that level or slower, from there ~3-12% faster); a single one is
+    /// on the path and takes three.
+    fn span_pays(&self, take: usize) -> bool {
+        let mb = self.max_batch;
+        let mut pays = false;
+        for si in 0..self.states.len() {
+            let Some((most, one, two, sub)) = self.span_room(si, 0) else { continue };
+            let least = match crate::span_plan::fits(most, one, two) {
+                (_, true) => (mb * 3).div_ceil(2),
+                (true, false) => 3 * mb,
+                _ => continue,
+            };
+            if take < least {
+                return false;
+            }
+            pays |= crate::span_plan::choose(most, one, two, take.div_ceil(mb), &self.span_costs(si, &sub)).is_some();
         }
-        let left = avail - cap * per;
-        let saved_vram = left >= saved_bytes;
-        let left = if saved_vram { left - saved_bytes } else { left };
-        let wanted = if cap == most && left >= cap * per { 2 } else { 1 };
+        pays
+    }
+
+    /// Notes how long a batch of a prompt that ran batch by batch took, per
+    /// layer with host-side experts: `tokens` since `start`, nothing if they
+    /// were fewer than a batch. The lowest so far stands, less the PLE reads
+    /// (`ple_read` was `read0` at `start`): a span waits on those too, and
+    /// one prompt over a cold table would have every later one copy its
+    /// experts across a link too slow for them.
+    pub(crate) fn note_plain_prefill(&self, tokens: usize, start: std::time::Instant, read0: std::time::Duration) {
+        let layers = self.states.iter().flat_map(|st| &st.layers).filter(|&&l| self.host_experts_of(l).is_some()).count();
+        if tokens >= self.max_batch && layers > 0 {
+            let took = start.elapsed().saturating_sub(self.ple_read.get().saturating_sub(read0)).as_nanos() as f64;
+            let ns = took * self.max_batch as f64 / tokens as f64 / layers as f64;
+            self.plain_batch_ns.set(Some(self.plain_batch_ns.get().map_or(ns, |low| low.min(ns))));
+        }
+    }
+
+    /// What the experts an area leaves out cost a batch of shard `si`'s layer
+    /// with the most host-side experts.
+    fn span_costs(&self, si: usize, sub: &[usize; 3]) -> crate::span_plan::SpanCosts {
+        let st = &self.states[si];
+        let (ne, k) = self.model.config.moe.as_ref().map_or((1, 1), |m| (m.n_experts, m.n_experts_used));
+        let layer = st.layers.iter().copied().filter_map(|l| self.host_experts_of(l).map(|(_, n)| (n, l))).max();
+        let mut shares = Vec::new();
+        if let Some((_, l)) = layer {
+            let all = self.span_shares(l).unwrap_or_else(|| vec![1.0 / ne as f32; ne]);
+            if let Some(gm) = self.host_experts_of(l).and_then(|(t, _)| t[0].mapped.as_ref()) {
+                shares = gm.host_experts().iter().map(|&(e, _)| all[e]).collect();
+            }
+        }
+        shares.sort_by(|a, b| b.total_cmp(a));
+        // An unmeasured link counts as a full PCIe 4.0 x16 one.
+        let gbps = crate::loader::h2d_gbps(st.device).filter(|&g| g > 0.0).unwrap_or(25.0);
+        crate::span_plan::SpanCosts {
+            shares,
+            pairs: (self.max_batch * k) as f64,
+            cpu: layer.and_then(|(_, l)| st.moe.as_ref()?.cpu.as_ref()?.prompt_costs(l, self.max_batch)),
+            link: sub.iter().sum::<usize>() as f64 / gbps,
+            plain: self.plain_batch_ns.get(),
+        }
+    }
+
+    /// Layer `layer`'s routing shares by the profile, which prompts feed too;
+    /// the rebalance's scores only follow the decode.
+    fn span_shares(&self, layer: usize) -> Option<Vec<f32>> {
+        self.model.expert_profile.as_ref()?.borrow().shares(layer)
+    }
+
+    /// The expert areas of shard `si` for a layer-by-layer pass of `batches`
+    /// that saves `saved_bytes` of rows there, and whether those rows go in
+    /// VRAM: they do when two areas still fit beside them, or in what the
+    /// areas leave. How many areas and of what size: span_plan.rs.
+    fn span_setup(&self, si: usize, saved_bytes: usize, batches: usize) -> Result<(Option<SpanExperts>, bool)> {
+        let dev = self.states[si].device;
+        let avail = || airun_cuda::device::mem_info(dev).map_or(0, |(f, _)| f as usize).saturating_sub(Self::SPAN_SPARE);
+        let Some((most, one, two, sub)) = self.span_room(si, 0) else { return Ok((None, avail() >= saved_bytes)) };
+        let beside = self.span_room(si, saved_bytes).map_or(0, |r| r.2);
+        let two = if crate::span_plan::fits(most, 0, beside).1 { beside } else { two };
+        let Some((cap, wanted)) = crate::span_plan::choose(most, one, two, batches, &self.span_costs(si, &sub)) else {
+            return Ok((None, avail() >= saved_bytes));
+        };
+        let per: usize = sub.iter().sum();
+        let saved_vram = avail() >= wanted * cap * per + saved_bytes;
         let mut areas = Vec::with_capacity(wanted);
         for _ in 0..wanted {
             match DeviceBuffer::<u8>::new(dev, cap * per) {
@@ -3202,7 +3281,7 @@ impl Runtime {
     }
 
     /// Queues the copies of layer `layer`'s host-side experts (the most routed
-    /// ones by the rebalance's scores, if the area holds fewer) into area `a`
+    /// ones, if the area holds fewer) into area `a`
     /// of shard `si`, on the copy stream once the area's last reader is done.
     fn span_fill(&self, sx: &mut SpanExperts, a: usize, si: usize, layer: usize) -> Result<()> {
         let Some((tensors, n_host)) = self.host_experts_of(layer) else { return Ok(()) };
@@ -3213,7 +3292,9 @@ impl Runtime {
             let st = &self.states[si];
             let local = st.layers.iter().position(|&l| l == layer).unwrap_or(0);
             let scores = st.moe.as_ref().map(|m| m.scores.borrow().clone()).unwrap_or_default();
-            let score = |e: usize| scores.get(local * ne + e).copied().unwrap_or(0.0);
+            let shares = self.span_shares(layer)
+                .unwrap_or_else(|| scores.get(local * ne..(local + 1) * ne).map_or(vec![0.0; ne], <[f32]>::to_vec));
+            let score = |e: usize| shares[e];
             let mut host = gm.host_experts();
             host.sort_by(|x, y| score(y.0).total_cmp(&score(x.0)));
             for &(e, _) in host.iter().take(sx.cap) {
@@ -5640,6 +5721,7 @@ impl Runtime {
             staged.resize(rows.len(), u64::MAX);
         }
         staged[..rows.len()].copy_from_slice(&rows);
+        self.ple_read.set(self.ple_read.get() + t.elapsed());
         if std::env::var("AIRUN_PLE_TIMING").is_ok() && (rows.len() > 64 || !fresh.is_empty()) {
             eprintln!("PLE gather: {} of {} rows in {:.2} ms", fresh.len() * nh, rows.len(),
                 t.elapsed().as_secs_f64() * 1e3);
@@ -7139,12 +7221,14 @@ impl Runtime {
         let mut prompt_done = cached;
         let prompt_cached = cached;
         let snap_at = self.snapshot_point(prompt, cached);
+        let (mut layered, read0) = (false, self.ple_read.get());
         self.prefill_report(prompt_done, prompt.len(), prompt_cached, start);
         while prompt_done < prompt.len() {
             // With layers on disk, whole batches before the last run layer by
             // layer: each staged layer is read once for them, not per batch.
             let span = self.layered_take(prompt, prompt_done, snap_at);
             if span > 0 {
+                layered = true;
                 self.step_layered(&prompt[prompt_done..prompt_done + span], &mut |_, _, _| Ok(()))?;
                 prompt_done += span;
                 if snap_at == Some(prompt_done) {
@@ -7198,6 +7282,9 @@ impl Runtime {
             self.prefill_report(prompt_done, prompt.len(), prompt_cached, start);
         }
         let prefill_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if !layered && !has_images {
+            self.note_plain_prefill(prompt.len() - prompt_cached, start, read0);
+        }
 
         let decode_start = std::time::Instant::now();
         let mut generated = 0usize;
@@ -7696,14 +7783,11 @@ fn swap_ns_per_byte(m: &MoeScratch, dev: i32) -> Option<f64> {
 }
 /// Routings a swapped-in expert must be ahead of the one it evicts by, at
 /// least; the measured cost of a swap against a miss may ask for more
-/// (`rebalance_experts`).
+/// (`rebalance_experts`). Layers whose misses the CPU computes once asked for
+/// 16: with 512 experts and 10 active a score averages ~1.6, so almost
+/// nothing moved and Qwen4 Flash-Next found ~55% of its routings in VRAM
+/// where 4 gives ~72%. On Qwen4-35B-A3B on one GPU both run level.
 const SWAP_MARGIN: f32 = 4.0;
-/// [`SWAP_MARGIN`] for a layer whose decode misses the CPU computes
-/// (moe_cpu.rs): such a miss costs the GPU only its wait past the resident
-/// experts, not a copy, while a swap still crosses PCIe on the step's path.
-/// Qwen4-35B-A3B NVFP4 on one GPU, `--draft 3`: 4 -> 16 took a step ~14.8 ->
-/// ~14.0 ms; 64 did no better.
-const SWAP_MARGIN_CPU: f32 = 16.0;
 /// Rebalances between saves of the routing profile (also saved on drop).
 const PROFILE_SAVE_EVERY: usize = 64;
 

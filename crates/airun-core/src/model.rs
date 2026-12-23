@@ -573,6 +573,8 @@ pub struct PleTable {
     reader: Option<crate::expert_reader::ExpertReader>,
     /// Gathers running now; the background copy (`warm`) yields to them.
     gathering: Arc<std::sync::atomic::AtomicUsize>,
+    /// When the last gather ended (milliseconds on [`ple_clock_ms`], 0 none).
+    gathered_ms: Arc<std::sync::atomic::AtomicU64>,
     /// The table copied into RAM by `warm`, filled from the start: rows
     /// below its `loaded` mark are read from it, the rest from the file.
     ram: std::sync::OnceLock<Arc<PleRamCopy>>,
@@ -614,6 +616,18 @@ const PLE_READ_THREADS: usize = 64;
 /// Rows the gather threads keep in flight. More only contended on the
 /// working-set lock their page faults take (128 measured slower than 32).
 const PLE_READERS: usize = 32;
+
+/// Since the last gather, how long until [`PleTable::warm`] takes requests to
+/// be over and reads at the drive's full speed.
+const PLE_WARM_QUIET_MS: u64 = 500;
+/// While requests run, the copy rests this many times what each read took.
+const PLE_WARM_REST: u32 = 3;
+
+/// Milliseconds since the first call, from 1.
+fn ple_clock_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
 
 /// Asks the OS to read the pages under `ranges` ((address, length) pairs,
 /// sorted) together: on Windows one PrefetchVirtualMemory call, where faulting
@@ -716,8 +730,11 @@ impl PleTable {
     /// one (a cold table holds a prompt to the drive's random reads: ~750
     /// tok/s on a SATA SSD against ~2900 from RAM, Qwen4-35B-A3B on two
     /// GPUs). Gathers use the part already copied. Only when the free RAM
-    /// holds it besides `reserve`; it yields a little while a gather runs and
-    /// stops, keeping what it has, if the free RAM falls below `reserve`.
+    /// holds it besides `reserve`; it stops, keeping what it has, if the free
+    /// RAM falls below `reserve`. While requests gather rows it reads in
+    /// small pieces and rests between them (PLE_WARM_REST): at full speed it
+    /// kept the drive's queue full, and every token's 16 rows waited behind it
+    /// (Qwen4 Flash-Next on a SATA SSD: ~29 tok/s during the copy, ~55 after).
     ///
     /// Its own memory rather than the OS file cache: there the table's pages
     /// went before the cache of the weights already in VRAM (Linux keeps
@@ -743,22 +760,34 @@ impl PleTable {
         if self.ram.set(Arc::clone(&copy)).is_err() {
             return false;
         }
-        let gathering = Arc::clone(&self.gathering);
+        let (gathering, gathered) = (Arc::clone(&self.gathering), Arc::clone(&self.gathered_ms));
         std::thread::Builder::new().name("airun-ple-warm".into()).spawn(move || {
             const CHUNK: usize = 8 << 20;
+            const BUSY_CHUNK: usize = 256 << 10;
+            let mut was_busy = false;
+            let mut checked = 0usize;
             let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
             let started = std::time::Instant::now();
             let mut done = 0usize;
             while done < len {
-                if gathering.load(Ordering::Relaxed) > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                let last = gathered.load(Ordering::Relaxed);
+                let busy = gathering.load(Ordering::Relaxed) > 0
+                    || (last > 0 && ple_clock_ms().saturating_sub(last) < PLE_WARM_QUIET_MS);
+                if busy != was_busy {
+                    crate::disk::read_ahead(&f, !busy);
+                    was_busy = busy;
                 }
-                if done % (256 << 20) == 0 && crate::disk::available_ram().is_some_and(|a| a < reserve) {
+                let check = done >= checked;
+                if check {
+                    checked = done + (256 << 20);
+                }
+                if check && crate::disk::available_ram().is_some_and(|a| a < reserve) {
                     eprintln!("note: stopped copying the n-gram table into RAM at {:.1} of {:.1} GiB: free RAM fell \
                                below --ram-reserve; prompts read the rest from disk", gib(done), gib(len));
                     return;
                 }
-                let n = CHUNK.min(len - done);
+                let n = if busy { BUSY_CHUNK } else { CHUNK }.min(len - done);
+                let reading = std::time::Instant::now();
                 // SAFETY: bytes done..done+n lie inside the allocation and past
                 // `loaded`, so no reader sees them until the store below.
                 let dst = unsafe { std::slice::from_raw_parts_mut(copy.ptr.add(done), n) };
@@ -769,6 +798,9 @@ impl PleTable {
                 }
                 done += n;
                 copy.loaded.store(done, Ordering::Release);
+                if busy {
+                    std::thread::sleep((reading.elapsed() * PLE_WARM_REST).max(std::time::Duration::from_millis(1)));
+                }
             }
             eprintln!("note: the n-gram table is in RAM ({:.0} s); prompts no longer read it from disk",
                 started.elapsed().as_secs_f64());
@@ -786,14 +818,15 @@ impl PleTable {
 
     /// The rows as stored, before the table's scale.
     fn gather_raw(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
-        struct Busy<'a>(&'a std::sync::atomic::AtomicUsize);
+        struct Busy<'a>(&'a std::sync::atomic::AtomicUsize, &'a std::sync::atomic::AtomicU64);
         impl Drop for Busy<'_> {
             fn drop(&mut self) {
+                self.1.store(ple_clock_ms(), std::sync::atomic::Ordering::Relaxed);
                 self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         self.gathering.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _busy = Busy(&self.gathering);
+        let _busy = Busy(&self.gathering, &self.gathered_ms);
         let bytes = self.file.tensor_bytes(&self.info)?;
         let n_rows = self.info.n_rows();
         if let Some(r) = rows.iter().find(|&&r| r >= n_rows) {
@@ -1030,7 +1063,8 @@ impl Model {
                 let scale = global_scale_of(gguf, "per_layer_token_embd.weight");
                 Some(PleTable { file: Arc::clone(gguf), info, row_bytes, head_dim: p.head_dim, scale,
                     pool: crate::gather_pool::GatherPool::new(PLE_READERS), reader,
-                    gathering: Default::default(), ram: Default::default() })
+                    gathering: Default::default(), gathered_ms: Default::default(),
+                    ram: Default::default() })
             }
             None => None,
         };
