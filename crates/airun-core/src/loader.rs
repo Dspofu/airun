@@ -38,18 +38,22 @@ pub struct LoadOptions {
     /// 2x (q8_0) or 3.6x (q4_0) more context per byte.
     pub kv_type: airun_cuda::ops::KvType,
     pub reserve_bytes: u64,
+    /// `reserve_bytes` was asked for (`--vram-reserve`); the default covers
+    /// what the plan cannot know, and [`QUIET_RESERVE`] is enough once all is
+    /// allocated on a GPU that no desktop draws on.
+    pub reserve_asked: bool,
     /// Allow the loader to shrink context/batch to make the model fit.
     pub allow_fallback: bool,
     /// Speculative decoding: tokens the model's MTP head drafts per step. 0
-    /// leaves the head unloaded; ignored on files without one. None decides
-    /// by model: DEFAULT_DRAFT on dense models, off on MoE ones (see load).
+    /// leaves the head unloaded; ignored on files without one. None is 0 too,
+    /// and the load says how many suit the model.
     pub draft: Option<usize>,
     /// The MTP head in a file of its own (llama.cpp's `convert --mtp` writes
     /// `mtp-<name>.gguf` next to a model converted with `--no-mtp`). None
     /// looks for one next to the model when the model has no head.
     pub mtp_file: Option<std::path::PathBuf>,
     /// Conversations kept side by side (serve --parallel); their caches are
-    /// planned for and allocated at load. Turns MTP off when above 1.
+    /// planned for and allocated at load.
     pub slots: usize,
     /// Where weights may live: only VRAM, VRAM then RAM, or airun's choice.
     pub alloc: AllocMode,
@@ -142,6 +146,7 @@ impl Default for LoadOptions {
             expert_cache: None,
             kv_type: Default::default(),
             reserve_bytes: 384 << 20,
+            reserve_asked: false,
             allow_fallback: true,
             draft: Some(0),
             mtp_file: None,
@@ -256,6 +261,7 @@ pub fn load(
     // mmproj on a 16 GB card: 5888 feed-forward columns a layer on the CPU
     // with it resident). AIRUN_VISION_RESIDENT=1 keeps it resident.
     let mut vision_streamed = false;
+    let mut vision_room: Option<(i32, u64)> = None;
     match opts.vision {
         Some((resident, streamed)) => {
             let mut probe = sizes.clone();
@@ -295,6 +301,7 @@ pub fn load(
             if let Some(i) = at {
                 let room = if vision_streamed { streamed } else { resident };
                 devices[i].free_mem = devices[i].free_mem.saturating_sub(room);
+                vision_room = Some((devices[i].ordinal, room));
             }
         }
         None => {}
@@ -322,19 +329,23 @@ pub fn load(
         None if disk_draft => DISK_DEFAULT_DRAFT,
         None => DEFAULT_DRAFT,
     };
-    // On a MoE the head pays only with every expert in VRAM: the verify's
-    // rows route to many more experts than one token does, and the ones in
-    // RAM cross PCIe (35B-A3B on one RTX 5060 Ti, experts partly in RAM:
-    // 44.7 -> 34.5 tok/s with draft 2). Same test plan_experts makes below,
-    // counting the head and its cache.
-    if moe_default && opts.alloc != AllocMode::Gpu && opts.expert_cache.is_none() {
+    // With experts in RAM the head pays where the CPU computes them: the tokens
+    // of a verify share many of theirs, and the others cost RAM bandwidth.
+    // Copied to the GPU for every pass they cost more than the drafts save
+    // (35B-A3B on one RTX 5060 Ti: 44.7 -> 34.5 tok/s with draft 2). Same test
+    // plan_experts makes below, counting the head and its cache.
+    let cpu_experts = crate::moe_cpu::enabled() && (0..config.n_run_layers())
+        .flat_map(|l| ["gate", "up", "down"].map(|k| format!("blk.{l}.ffn_{k}_exps.weight")))
+        .filter_map(|name| gguf.tensor(&name)).all(|t| crate::cpu::moe_expert_type(t.ty));
+    if moe_default && !cpu_experts && opts.alloc != AllocMode::Gpu && opts.expert_cache.is_none() {
         if let Some(src) = &mtp_src {
             let mut with_head = sizes.clone();
             with_head.output += crate::model::mtp_head_bytes(src, &config) + config.kv_bytes_per_layer(opts.ctx);
             if plan_experts(&gguf, &config, &with_head, &devices, opts).is_some() {
-                eprintln!("note: the MTP head is off: this MoE model does not fit the GPUs whole, and \
-                           drafting slows decoding when experts sit in RAM; --draft {MOE_DEFAULT_DRAFT} \
-                           turns it on anyway");
+                eprintln!("note: the MTP head is off: this MoE model does not fit the GPUs whole, and its \
+                           experts in RAM are copied to the GPU for each pass here (the CPU computes them \
+                           without AIRUN_MOE_CPU=0, where it has kernels for their type), which drafting \
+                           multiplies; --draft {MOE_DEFAULT_DRAFT} turns it on anyway");
                 draft = 0;
             }
         }
@@ -355,6 +366,9 @@ pub fn load(
         draft = 0;
     }
     mtp_src = mtp_src.filter(|_| draft > 0);
+    if let Some(src) = &mtp_src {
+        config.read_head_ratio(src);
+    }
     let load_mtp = mtp_src.is_some();
     config.spec_rows = if load_mtp { draft + 1 } else { 0 };
     if draft > 0 && !load_mtp && opts.draft.is_some() {
@@ -423,7 +437,8 @@ pub fn load(
     let mut device_order: Vec<i32> = Vec::new();
     let mut expert_note = None;
     let mut kv_ram_min = 0;
-    let expert_slots: Option<Vec<usize>> = match opts.expert_cache {
+    let mut pool: Vec<usize> = Vec::new();
+    let mut expert_slots: Option<Vec<usize>> = match opts.expert_cache {
         Some(slots) => {
             let moe = config.moe.as_ref().ok_or_else(|| CoreError::Other(
                 "--expert-cache requires a MoE model; omit it for dense models".into()))?;
@@ -446,11 +461,30 @@ pub fn load(
                 }
                 expert_note = Some(p.note);
                 kv_ram_min = p.kv_ram;
+                // The pool sits with the output head, a part of which goes to
+                // the GPU with the embedding.
+                if let (true, &[home, out]) = (p.pool.0 > 0, &device_order[..]) {
+                    pool = vec![p.pool.0; config.n_run_layers()];
+                    sizes.embedding += crate::runtime::pool_home_bytes(config.n_embd, opts.batch)
+                        + crate::runtime::head_share_bytes(&gguf, &config, if load_mtp { draft } else { 0 }, home, out);
+                }
+                sizes.output += p.pool.1;
                 Some(p.slots)
             }
             None => None,
         },
     };
+    // Which experts take the VRAM slots: the most routed ones of earlier runs.
+    let mut profile = match (&expert_slots, config.moe.as_ref()) {
+        (Some(_), Some(moe)) =>
+            crate::expert_profile::ExpertProfile::open(gguf.path(), gguf.file_len(), config.n_run_layers(), moe.n_experts),
+        _ => None,
+    };
+    // One GPU runs every layer: they share its slots by need.
+    if let (Some(slots), Some(p), true) = (&mut expert_slots, &profile, opts.expert_cache.is_none()
+        && (!pool.is_empty() || devices.len() == 1 || matches!(split, SplitMode::Single(_)))) {
+        deal_experts(&gguf, &config, p, slots, &mut pool);
+    }
     if let (Some(slots), Some(moe)) = (&expert_slots, config.moe.as_ref()) {
         for l in 0..config.n_run_layers() {
             for kind in ["gate", "up", "down"] {
@@ -487,7 +521,10 @@ pub fn load(
             for l in 0..config.n_run_layers() {
                 for kind in ["gate", "up", "down"] {
                     if let Some(t) = gguf.tensor(&format!("blk.{l}.ffn_{kind}_exps.weight")) {
-                        mapped_expert_bytes += t.nbytes / moe.n_experts as u64 * (moe.n_experts - slots[l]) as u64;
+                        // The spare slots' experts, and as many empty copies.
+                        let spare = if slots[l] < moe.n_experts { 2 * crate::model::expert_spares(slots[l]) } else { 0 };
+                        mapped_expert_bytes += t.nbytes / moe.n_experts as u64
+                            * (moe.n_experts - slots[l] - pool.get(l).copied().unwrap_or(0) + spare) as u64;
                     }
                 }
             }
@@ -538,12 +575,6 @@ pub fn load(
         }
     }
 
-    // Which experts take the VRAM slots: the most routed ones of earlier runs.
-    let mut profile = match (&expert_slots, config.moe.as_ref()) {
-        (Some(_), Some(moe)) =>
-            crate::expert_profile::ExpertProfile::open(gguf.path(), gguf.file_len(), config.n_run_layers(), moe.n_experts),
-        _ => None,
-    };
     if let (Some(p), Some(note)) = (&profile, &mut expert_note) {
         let known = (0..config.n_run_layers()).filter(|&l| p.knows(l)).count();
         note.push_str(&if known > 0 {
@@ -559,6 +590,21 @@ pub fn load(
     let mut ctx = opts.ctx;
     let mut batch = opts.batch;
     let mut reserve = opts.reserve_bytes;
+    // Kept free on top once buffers did not fit where the plan had room for
+    // them: it puts more of the other slots' KV caches in RAM. The VRAM a
+    // smaller batch frees would only be filled with more of them.
+    let mut margin = 0u64;
+    let spills = config.slots > 1 && crate::plan::kv_spills(&config, opts.alloc);
+    let no_room = |e: &CoreError, ctx: &mut usize, batch: &mut usize, reserve: &mut u64, margin: &mut u64| {
+        let note = if spills && *margin < 1 << 30 {
+            *margin += 512 << 20;
+            format!("{} of VRAM kept free of the KV caches of --parallel", airun_cuda::human_bytes(*margin))
+        } else {
+            next_rung(ctx, batch, reserve)?
+        };
+        eprintln!("note: {e}\nnote: loading again: {note}");
+        Some(note)
+    };
 
     loop {
         let req = PlacementRequest {
@@ -566,7 +612,7 @@ pub fn load(
             batch,
             split: split.clone(),
             gpu_layers: opts.gpu_layers,
-            reserve_bytes: reserve + expert_stage,
+            reserve_bytes: reserve + expert_stage + margin,
             allow_ctx_shrink: opts.allow_fallback,
             alloc: opts.alloc,
             main_gpu: opts.main_gpu,
@@ -667,7 +713,7 @@ pub fn load(
         // upload.
         let (attempt, tokenizer) = std::thread::scope(|scope| {
             let tok = scope.spawn(|| Tokenizer::from_gguf(&gguf));
-            let attempt = Model::load(&gguf, config.clone(), placement.clone(), &streams, expert_slots.as_deref(),
+            let attempt = Model::load(&gguf, config.clone(), placement.clone(), &streams, expert_slots.as_deref(), &pool,
                 profile.as_ref(), mtp_src.as_ref(), |d, t| {
                 let stage = labels.get(d.min(labels.len().saturating_sub(1))).map_or("uploading weights", |s| s.as_str());
                 progress(stage, d, t)
@@ -684,7 +730,7 @@ pub fn load(
                 // or another process took memory in between. Drop everything and
                 // try a smaller rung.
                 drop(streams);
-                match next_rung(&mut ctx, &mut batch, &mut reserve) {
+                match no_room(&e, &mut ctx, &mut batch, &mut reserve, &mut margin) {
                     Some(note) => {
                         fallbacks.push(format!("{note} (allocation failed at the planned size)"));
                         continue;
@@ -710,7 +756,7 @@ pub fn load(
                  once, so more tokens per pass is faster; --draft sets it"));
         }
         if load_mtp {
-            // The draft tuner shortens a length that does not pay; only a
+            // Each step stops drafting where one more does not pay; only a
             // fixed length (AIRUN_DRAFT_FIXED) runs every step at N.
             let fixed = std::env::var("AIRUN_DRAFT_FIXED").is_ok_and(|v| v.trim() != "0");
             if let Some(note) = draft_too_high(opts.draft, run_draft, config.moe.is_some(), on_disk)
@@ -726,12 +772,13 @@ pub fn load(
             r.set_draft(run_draft);
             r.set_slots(config_slots)?;
             r.reserve_buffers()?;
+            r.head_share_init()?;
             Ok(r)
         });
         let mut runtime = match built {
             Ok(r) => r,
             Err(e) if opts.allow_fallback && e.is_capacity_error() => {
-                match next_rung(&mut ctx, &mut batch, &mut reserve) {
+                match no_room(&e, &mut ctx, &mut batch, &mut reserve, &mut margin) {
                     Some(note) => {
                         fallbacks.push(format!("{note} (the runtime buffers did not fit)"));
                         continue;
@@ -764,6 +811,11 @@ pub fn load(
                 airun_cuda::human_bytes(bytes), warm.elapsed().as_secs_f64()),
             Err(e) => eprintln!("note: the experts were not read ahead ({e}); they are read as they are routed"),
         }
+        // Windows does not hand out the last megabytes.
+        let quiet = |dev: i32| !opts.reserve_asked && !cfg!(windows) && airun_cuda::device::device(dev).ok()
+            .and_then(|d| airun_cuda::nvml::display_active(&d.pci_bus_id())) == Some(false);
+        runtime.fill_spare_vram(&|dev| (if quiet(dev) { reserve.min(QUIET_RESERVE) } else { reserve })
+            + vision_room.filter(|v| v.0 == dev).map_or(0, |v| v.1))?;
         // The weights now in VRAM need no mapping; their pages stay cached.
         if std::env::var("AIRUN_KEEP_MAPPED").map_or(true, |v| v.trim() == "0") {
             gguf.release_mapped_pages();
@@ -772,12 +824,21 @@ pub fn load(
         if let Some(t) = runtime.model.ple_table.as_ref().filter(|_| !ple_warm_off) {
             let reserve = opts.ram_reserve.unwrap_or_else(crate::disk::default_ram_reserve);
             let size = airun_cuda::human_bytes(t.bytes());
-            if t.warm(reserve) {
-                eprintln!("note: copying the {size} n-gram table into RAM in the background; until it is done, \
-                           prompts read part of its rows from disk (AIRUN_NO_PLE_WARM=1 skips this)");
-            } else {
-                eprintln!("note: the {size} n-gram table stays on disk, read as prompts need it (free RAM does not \
-                           hold it besides --ram-reserve), so prompt speed follows the drive's random reads");
+            // What the file is still read for keeps its place in the cache.
+            let idle = !crate::disk::in_use() && !runtime.model.layers.iter().any(|l| matches!(&l.ffn,
+                crate::model::FfnWeights::Moe { gate_exps, .. } if gate_exps.expert_file_paths().is_some()));
+            let until = "until it is done, prompts read part of its rows from disk (AIRUN_NO_PLE_WARM=1 skips this)";
+            match t.warm(reserve, idle) {
+                crate::model::PleWarm::Copy => eprintln!("note: copying the {size} n-gram table into RAM in the \
+                    background; {until}"),
+                crate::model::PleWarm::Cache(n) if n < t.bytes() => eprintln!("note: reading {} of the {size} n-gram \
+                    table into the system's file cache in the background, what the free RAM holds; the other rows are \
+                    read from disk as they are needed (AIRUN_NO_PLE_WARM=1 skips this)", airun_cuda::human_bytes(n)),
+                crate::model::PleWarm::Cache(_) => eprintln!("note: reading the {size} n-gram table into the system's \
+                    file cache in the background; {until}"),
+                crate::model::PleWarm::No => eprintln!("note: the {size} n-gram table stays on disk, read as prompts \
+                    need it (the free RAM holds too little of it), so prompt speed follows the drive's random reads; \
+                    close other programs and start again to have it in RAM"),
             }
         }
 
@@ -889,14 +950,6 @@ fn place_on_disk(placement: &mut Placement, sizes: &WeightSizes, gguf: &GgufFile
 /// vocabulary and trunk depth.
 fn mtp_source(path: &Path, gguf: &std::sync::Arc<GgufFile>, config: &Config, explicit: Option<&Path>)
               -> Result<Option<std::sync::Arc<GgufFile>>> {
-    // Qwen4 (qwen4exp) drafts with the head its own file carries.
-    if config.hc.is_some() {
-        if let Some(file) = explicit {
-            eprintln!("note: --mtp {} is ignored: a Qwen4 (qwen4exp) model drafts with the MTP head in its own \
-                       file, not a separate one.", file.display());
-        }
-        return Ok(crate::model::mtp_supported(gguf.as_ref(), config).then(|| std::sync::Arc::clone(gguf)));
-    }
     if let Some(file) = explicit {
         let side = GgufFile::open(file).map_err(|e| CoreError::Other(format!(
             "--mtp {}: {e}. Pass the mtp-*.gguf written for this model (llama.cpp: convert_hf_to_gguf.py --mtp)",
@@ -956,25 +1009,35 @@ fn mtp_mismatch(config: &Config, side: &GgufFile) -> Option<String> {
     if arch != config.arch_name {
         return Some(format!("it is a {arch} file and the model is {}", config.arch_name));
     }
-    let c = match Config::from_gguf(side) {
-        Ok(c) => c,
-        Err(e) => return Some(format!("it is not a model file airun reads ({e})")),
-    };
-    if c.arch_name != config.arch_name {
-        return Some(format!("it is a {} file and the model is {}", c.arch_name, config.arch_name));
+    // Not a whole model: a head file may leave out the tokenizer and the
+    // embedding (the drafts read the model's), so only what the head needs to
+    // fit is compared.
+    let key = |k: &str| Config::arch_key(side, arch, k).and_then(|v| v.as_usize());
+    let width = key("embedding_length").unwrap_or(0);
+    if width != config.n_embd {
+        return Some(format!("its width is {width} and the model's {}", config.n_embd));
     }
-    if c.n_embd != config.n_embd || c.vocab_size != config.vocab_size {
-        return Some(format!("width {} / vocabulary {} against the model's {} / {}",
-            c.n_embd, c.vocab_size, config.n_embd, config.vocab_size));
+    let vocab = side.get("tokenizer.ggml.tokens").and_then(|v| v.as_array()).map(|a| a.len())
+        .or_else(|| side.tensor("token_embd.weight").and_then(|t| t.dims.get(1)).map(|&d| d as usize));
+    if let Some(v) = vocab.filter(|&v| v != config.vocab_size) {
+        return Some(format!("its vocabulary has {v} tokens and the model's {}", config.vocab_size));
     }
-    if c.nextn_predict_layers != 1 {
-        return Some(format!("it declares {} MTP heads, and airun runs exactly one", c.nextn_predict_layers));
+    let heads = key("nextn_predict_layers").unwrap_or(0);
+    if heads != 1 {
+        return Some(format!("it declares {heads} MTP heads, and airun runs exactly one"));
     }
-    if c.n_run_layers() != config.n_run_layers() {
-        return Some(format!("its head follows {} layers and the model has {}", c.n_run_layers(), config.n_run_layers()));
+    let trunk = key("block_count").unwrap_or(0).saturating_sub(heads);
+    if trunk != config.n_run_layers() {
+        return Some(format!("its head follows {trunk} layers and the model has {}", config.n_run_layers()));
     }
     if !crate::model::mtp_head_present(side, config) {
         return Some(format!("it has no blk.{}.nextn.eh_proj tensor", config.n_run_layers()));
+    }
+    // Qwen4 mixes the head's streams before the output (nextn.hc_head_*);
+    // the first conversions of its heads left those tensors out.
+    if config.hc.is_some() && side.tensor(&format!("blk.{}.nextn.hc_head_norm.weight", config.n_run_layers())).is_none() {
+        return Some(format!("it has no blk.{}.nextn.hc_head_norm tensor (an early conversion; newer ones carry it)",
+            config.n_run_layers()));
     }
     None
 }
@@ -1238,7 +1301,7 @@ fn larger_batch(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, devices: 
         })
     };
     let slots = |batch: usize| match plan_experts_at(gguf, config, &sized(batch), devices, &at(batch), opts.ctx) {
-        ExpertFit::Plan(p) => p.slots.iter().copied().min(),
+        ExpertFit::Plan(p) => p.slots.iter().copied().min(),   // as many in every layer (deal_experts comes later)
         _ => None,
     };
     let base_slots = if config.moe.is_some() && opts.alloc != AllocMode::Gpu && !fits_whole(opts.batch) {
@@ -1265,6 +1328,9 @@ struct ExpertPlan {
     note: String,
     /// KV caches the slots were sized on leaving VRAM (PlacementRequest::kv_ram_min).
     kv_ram: usize,
+    /// Experts of every layer the last GPU of `order` holds and computes, and
+    /// their bytes (see [`plan_pool`]); 0 without a pool.
+    pool: (usize, u64),
 }
 
 /// Host-to-device bandwidth below which a GPU only takes layers whose experts
@@ -1298,6 +1364,111 @@ fn expert_stage(gguf: &GgufFile, config: &Config) -> u64 {
 /// VRAM kept per layer a slow-link GPU holds whole: its few allocations (the
 /// expert stacks, the matrices' arena, the caches) round up to 2 MiB each.
 const WHOLE_LAYER_SLACK: u64 = 12 << 20;
+
+/// Whether a GPU with a slow host link may hold a pool of experts instead of
+/// whole layers (see [`plan_pool`]); AIRUN_EXPERT_POOL=0 says no.
+fn pool_enabled() -> bool {
+    std::env::var("AIRUN_EXPERT_POOL").map_or(true, |v| v.trim() != "0")
+}
+
+/// The plan for two GPUs, the second behind a slow host link, that gives the
+/// second no layer: it holds the output head, the MTP head and as many experts
+/// of every layer as fit beside them, and computes those while the first GPU,
+/// which runs every layer, computes the ones it holds (expert_pool.rs). Only a
+/// pass's activations cross the slow link. With whole layers there instead the
+/// GPUs take turns on a decode pass, and half of the VRAM is filled with
+/// experts that are hardly ever routed to.
+///
+/// None when the first GPU cannot hold the layers' other weights and state
+/// with a few times the active experts, or the experts are of a type the
+/// decode's integer kernels do not take.
+#[allow(clippy::too_many_arguments)]
+fn plan_pool(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, used: &[&Device], opts: &LoadOptions, ctx: usize,
+    experts: &[u64], state: &dyn Fn(usize) -> u64, main_budget: u64) -> Option<ExpertPlan> {
+    let moe = config.moe.as_ref()?;
+    let ne = moe.n_experts as u64;
+    let n_layers = config.n_run_layers();
+    let taken = |l: usize| ["gate", "up", "down"].iter().all(|k| gguf.tensor(&format!("blk.{l}.ffn_{k}_exps.weight"))
+        .is_some_and(|t| airun_cuda::hybrid::moe_q8_takes(airun_cuda::ops::KernelType(t.ty.id() as i32), 1)))
+        && !crate::model::expert_scales_in(gguf, l);
+    if !pool_enabled() || used.len() != 2 || config.tied_embeddings || !(0..n_layers).all(taken) {
+        return None;
+    }
+    // Its share of a prompt batch goes through the tensor-core grouped kernels.
+    let grouped = |l: usize| {
+        let row = |k: &str| gguf.tensor(&format!("blk.{l}.ffn_{k}_exps.weight"))
+            .map_or(0, |t| (t.nbytes / (t.n_elements() / t.dims[0].max(1)).max(1)) as usize);
+        airun_cuda::device::set_device(used[1].ordinal).is_ok()
+            && airun_cuda::hybrid::moe_grouped_mma(16, config.n_embd, moe.expert_ff, row("gate"), row("down"))
+    };
+    if !(0..n_layers).all(grouped) {
+        return None;
+    }
+    // One expert of every layer, and what else the first GPU holds.
+    let per_slot: u64 = (0..n_layers).map(|l| experts[l] / ne).sum();
+    let base: u64 = sizes.embedding + crate::runtime::pool_home_bytes(config.n_embd, opts.batch)
+        + (0..n_layers).map(|l| sizes.per_layer[l] - experts[l] + state(l)).sum::<u64>();
+    let (_, freed) = other_slots_kv(config, opts, ctx, n_layers, 1);
+    let slots = (main_budget.saturating_sub(base - freed.min(base)) / per_slot.max(1)) as usize;
+    // What it does for the first besides (index_share.rs, pool_ahead.rs, ple_share.rs).
+    let besides = crate::runtime::index_share_bytes(config, ctx) + crate::runtime::pool_ahead_bytes(config)
+        + crate::runtime::ple_share_bytes(gguf, config);
+    let room = used[1].free_mem.saturating_sub(opts.reserve_bytes + expert_stage(gguf, config) + POOL_SLACK
+        + crate::plan::scratch_bytes(config, opts.batch, ctx, true) + sizes.output + sizes.other + besides);
+    let pool = (room / per_slot.max(1)) as usize;
+    let k = moe.n_experts_used;
+    if slots < 4 * k || pool < k || slots + pool > moe.n_experts {
+        return None;
+    }
+    Some(ExpertPlan {
+        slots: vec![slots; n_layers],
+        counts: Some(vec![n_layers as f32, 0.0]),
+        order: used.iter().map(|d| d.ordinal).collect(),
+        note: format!("MoE experts: {slots} of {} per layer in VRAM on GPU {}, which runs every layer; {pool} more on \
+                       GPU {}, computed there at the same time (AIRUN_EXPERT_POOL=0 gives it whole layers)",
+                      moe.n_experts, used[0].ordinal, used[1].ordinal),
+        kv_ram: 0,
+        pool: (pool, pool as u64 * per_slot + besides),
+    })
+}
+
+/// Deals the same VRAM out unevenly: `slots` of each layer on its own GPU and
+/// `pool` on the other, as many in every layer until here, by how far the
+/// layer's routing spreads (expert_profile::deal_slots). A layer keeps at least
+/// half of what it had, for text unlike what the profile has seen.
+fn deal_experts(gguf: &GgufFile, config: &Config, profile: &crate::expert_profile::ExpertProfile, slots: &mut [usize],
+    pool: &mut [usize]) {
+    let Some(ne) = config.moe.as_ref().map(|m| m.n_experts) else { return };
+    let layers: Vec<usize> = (0..slots.len()).filter(|&l| slots[l] < ne).collect();
+    if layers.is_empty() || !layers.iter().all(|&l| profile.knows(l)) {
+        return;
+    }
+    let away = |pool: &[usize], l: usize| pool.get(l).copied().unwrap_or(0);
+    let bytes: Vec<u64> = layers.iter().map(|&l| ["gate", "up", "down"].iter()
+        .filter_map(|k| gguf.tensor(&format!("blk.{l}.ffn_{k}_exps.weight")).map(|t| t.nbytes / ne as u64)).sum()).collect();
+    let of = |n: &dyn Fn(usize) -> usize| layers.iter().zip(&bytes).map(|(&l, b)| n(l) as u64 * b).sum::<u64>();
+    let (own, all) = (of(&|l| slots[l]), of(&|l| slots[l] + away(pool, l)));
+    let least: Vec<usize> = layers.iter().map(|&l| (slots[l] + away(pool, l)) / 2).collect();
+    let next: Vec<Vec<f32>> = layers.iter().zip(&least).map(|(&l, &n)| {
+        let mut s = profile.shares(l).unwrap_or_default();
+        s.sort_by(|a, b| b.total_cmp(a));
+        s.split_off(n)
+    }).collect();
+    let held: u64 = least.iter().zip(&bytes).map(|(&n, b)| n as u64 * b).sum();
+    let more = crate::expert_profile::deal_slots(&next, &bytes, all.saturating_sub(held));
+    let share = own as f64 / all.max(1) as f64;
+    for (i, &l) in layers.iter().enumerate() {
+        let n = least[i] + more[i];
+        slots[l] = (n as f64 * share) as usize;
+        if let Some(p) = pool.get_mut(l) {
+            *p = (n as f64 * (1.0 - share)) as usize;
+        }
+    }
+}
+
+/// VRAM the pool's GPU keeps free of experts: its buffers' rounding, and the
+/// pool's own.
+const POOL_SLACK: u64 = 192 << 20;
 
 /// The expert plan at the requested context or, if that leaves no room for
 /// the active experts and fallback is allowed, at the largest halving of it
@@ -1364,6 +1535,11 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
     paired.sort_by_key(|&(_, s)| s);
     used = paired.iter().map(|&(d, _)| d).collect();
     slow = paired.iter().map(|&(_, s)| s).collect();
+    if slow == [false, true] && matches!(opts.split, SplitMode::Auto) {
+        if let Some(p) = plan_pool(gguf, config, sizes, &used, opts, ctx, &experts, &state, budget(used[0])) {
+            return ExpertFit::Plan(p);
+        }
+    }
     // Whole layers for the slow-link GPUs, taken from the end, where the
     // planner puts its last devices; the output head sits with the last one.
     let mut counts = vec![0usize; used.len()];
@@ -1420,26 +1596,9 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
     if slots_fast < moe.n_experts_used {
         return ExpertFit::TooFew;
     }
-    // With --parallel, the other slots' KV caches go to RAM before experts
-    // do: a pass reads a cache only as far as it is filled, an expert missing
-    // from VRAM every pass. The slots are sized as if slots 1.. had theirs in
-    // RAM, and the planner spills what it must (kv_spill_order, slot 0 last).
-    // Qwen4-35B-A3B at --parallel 4 -c 248144 --kv-type q4_0: 168 -> 218 of
-    // 256 experts in VRAM, a 17k-token prompt 495 -> 960 tok/s (1592 at
-    // --parallel 1). Passing the count as kv_ram_min instead left GPU 0 with
-    // 1.2 GiB unused and two of slot 0's caches in RAM.
-    if config.slots > 1 && slots_fast < moe.n_experts && crate::plan::kv_spills(config, opts.alloc)
-        && std::env::var_os("AIRUN_KV_VRAM_SLOTS").is_none() {
-        let one = config.kv_stage_bytes(ctx);
-        let per_slot = (0..end).filter(|&l| config.layer_kind(l) == crate::config::LayerKind::Attention).count();
-        let m = per_slot * (config.slots - 1);
-        if m > kv_moved {
-            let freed = (m as u64 * crate::config::vram_alloc_bytes(one)).saturating_sub(fast.len() as u64 * one);
-            let s = fit(base.saturating_sub(freed));
-            if s > slots_fast {
-                slots_fast = s;
-            }
-        }
+    let (others, freed) = other_slots_kv(config, opts, ctx, end, fast.len());
+    if slots_fast < moe.n_experts && others > kv_moved {
+        slots_fast = slots_fast.max(fit(base.saturating_sub(freed)));
     }
     // Split the fast layers in proportion to the fast GPUs' budgets.
     let mut left = end;
@@ -1464,7 +1623,29 @@ fn plan_experts_at(gguf: &GgufFile, config: &Config, sizes: &WeightSizes, device
         order: used.iter().map(|d| d.ordinal).collect(),
         note,
         kv_ram: kv_moved,
+        pool: (0, 0),
     })
+}
+
+/// With --parallel, the other slots' KV caches go to RAM before experts do: a
+/// pass reads a cache only as far as it is filled, an expert missing from VRAM
+/// every pass. The experts' slots are sized as if slots 1.. had the caches of
+/// layers `0..end` in RAM, and the planner spills what it must
+/// (plan::kv_spill_order, slot 0 last). Returns how many caches those are, and
+/// the VRAM they free on `gpus` GPUs, each of which reads them through a stage.
+///
+/// Qwen4-35B-A3B at --parallel 4 -c 248144 --kv-type q4_0: 168 -> 218 of 256
+/// experts in VRAM, a 17k-token prompt 495 -> 960 tok/s (1592 at --parallel
+/// 1). Passing the count as kv_ram_min instead left GPU 0 with 1.2 GiB unused
+/// and two of slot 0's caches in RAM.
+fn other_slots_kv(config: &Config, opts: &LoadOptions, ctx: usize, end: usize, gpus: usize) -> (usize, u64) {
+    if config.slots < 2 || !crate::plan::kv_spills(config, opts.alloc) || std::env::var_os("AIRUN_KV_VRAM_SLOTS").is_some() {
+        return (0, 0);
+    }
+    let one = config.kv_stage_bytes(ctx);
+    let caches = (0..end).filter(|&l| config.layer_kind(l) == crate::config::LayerKind::Attention).count()
+        * (config.slots - 1);
+    (caches, (caches as u64 * crate::config::vram_alloc_bytes(one)).saturating_sub(gpus as u64 * one))
 }
 
 /// Which GPUs, with these host-to-device bandwidths, count as having a slow
@@ -1540,6 +1721,9 @@ fn upload_labels(placement: &Placement, n_run: usize) -> Vec<String> {
         .map(|d| if d < 3 { "embedding + output".to_string() } else { label((d - 3).min(n_run.saturating_sub(1))) })
         .collect()
 }
+
+/// VRAM that stays free of experts on a GPU without a desktop.
+const QUIET_RESERVE: u64 = 128 << 20;
 
 /// The next smaller configuration to try, or `None` when out of options.
 ///

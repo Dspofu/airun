@@ -24,6 +24,15 @@ impl Stream {
         Ok(Self { raw, device })
     }
 
+    /// A stream whose kernels get the GPU's free slots before those of the
+    /// other streams: for a chain of small ones beside a large one.
+    pub fn ahead(device: i32) -> Result<Self> {
+        let mut raw: ffi::Stream = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter.
+        ffi::check(unsafe { ffi::airun_stream_create_ahead(device, &mut raw) })?;
+        Ok(Self { raw, device })
+    }
+
     /// The default (null) stream. Useful for one-off setup work.
     pub fn null(device: i32) -> Self {
         Self {

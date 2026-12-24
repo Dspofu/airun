@@ -50,6 +50,28 @@ pub struct GpuTensor {
     pub ram: Option<RamWeights>,
 }
 
+impl GpuTensor {
+    /// A small matrix read back from VRAM as floats, for the host; None for one
+    /// that is not whole there or whose type the CPU does not decode.
+    pub fn floats(&self, stream: &Stream) -> Option<Vec<f32>> {
+        if self.ram.is_some() || self.mapped.is_some() || self.host_experts.is_some() || self.n_experts != 1 {
+            return None;
+        }
+        let mut bytes = vec![0u8; self.rows * self.row_bytes];
+        if bytes.is_empty() || self.data.len() < bytes.len() {
+            return None;
+        }
+        self.data.copy_to_host(&mut bytes, stream).ok()?;
+        stream.synchronize().ok()?;
+        let mut out = vec![0f32; self.rows * self.k];
+        for (row, out) in bytes.chunks_exact(self.row_bytes).zip(out.chunks_exact_mut(self.k)) {
+            airun_gguf::dequant::dequantize(self.ty, row, self.k, out).ok()?;
+            out.iter_mut().for_each(|v| *v *= self.global_scale);
+        }
+        Some(out)
+    }
+}
+
 /// One f32 per expert, on the tensor's GPU and on the host.
 pub struct ExpertScale {
     /// Indexed by expert id.
@@ -120,8 +142,8 @@ pub struct RamCopy {
 /// `slots` of them in the tensor's VRAM, the rest in page-locked host memory
 /// mapped into the device's address space, read across PCIe as the kernels
 /// touch them. A table of per-expert addresses tells the kernels where each
-/// one is, so routing never waits on the host; [`Self::swap`] moves experts
-/// between the two as their use shifts.
+/// one is, so routing never waits on the host; expert_moves.rs moves experts
+/// between the two as their use shifts, through the slots left empty.
 pub struct MappedExperts {
     host: airun_cuda::PinnedBuffer<u8>,
     /// Device address of `host`.
@@ -129,7 +151,8 @@ pub struct MappedExperts {
     /// The kernels' table: one address per expert.
     pub table: DeviceBuffer<u64>,
     /// 1 per expert in VRAM, 0 per expert in host memory: which ones the
-    /// kernels must stage before computing (see hybrid::moe_stage_plan).
+    /// kernels must stage before computing (see hybrid::moe_stage_plan). 3 for
+    /// those another GPU computes ([`PoolLayer`]).
     pub resident: DeviceBuffer<u8>,
     resident_mirror: RefCell<airun_cuda::PinnedBuffer<u8>>,
     /// Its host copy, staged through pinned memory.
@@ -139,6 +162,8 @@ pub struct MappedExperts {
     pub place: RefCell<Vec<std::result::Result<usize, usize>>>,
     /// Slots in the tensor's own VRAM.
     base: usize,
+    /// How many of them, and as many host copies, hold no expert.
+    spare: usize,
     /// VRAM lent by the KV cache's still unused rows; slot `base + i` is
     /// `loans[i]`.
     loans: RefCell<Vec<Loan>>,
@@ -147,12 +172,37 @@ pub struct MappedExperts {
     home: RefCell<Vec<usize>>,
 }
 
-/// One expert's worth of VRAM in the KV cache's unused rows, usable while
-/// the sequence stays below row `p0` (see kv_loan.rs).
+/// The host index of an expert that another GPU holds ([`PoolLayer`]): it is
+/// in neither the VRAM nor the host memory of this one.
+pub const AWAY: usize = usize::MAX;
+
+/// What the kernels' residency map says of a place: 1 in VRAM, 0 in host
+/// memory, 3 on another GPU. The kernels skip an expert above 1; 2 is the
+/// CPU's in a prompt batch (hybrid::MoeCpuPf).
+fn residency(p: &std::result::Result<usize, usize>) -> u8 {
+    match *p {
+        Ok(_) => 1,
+        Err(AWAY) => 3,
+        Err(_) => 0,
+    }
+}
+
+/// Whether a place is a host copy.
+pub fn in_host(p: &std::result::Result<usize, usize>) -> bool {
+    matches!(*p, Err(j) if j != AWAY)
+}
+
+/// One expert's worth of VRAM that has another use at other times.
 #[derive(Clone, Copy, Debug)]
 pub struct Loan {
     pub addr: u64,
+    /// In the KV cache's unused rows it is usable while the sequence stays
+    /// below this one (see kv_loan.rs); `usize::MAX` for one without such a
+    /// limit (spare_vram.rs), 0 for one no expert may be in for now.
     pub p0: usize,
+    /// In the passes' scratch it is usable while they have at most this many
+    /// tokens ([`MappedExperts::open_scratch`]); 0 elsewhere.
+    pub rows: usize,
 }
 
 impl MappedExperts {
@@ -160,6 +210,7 @@ impl MappedExperts {
         match p {
             Ok(slot) if slot >= self.base => self.loans.borrow()[slot - self.base].addr,
             Ok(slot) => data.as_ptr() as u64 + (slot * stride) as u64,
+            Err(AWAY) => 0,
             Err(i) => self.host_dev + (i * stride) as u64,
         }
     }
@@ -178,12 +229,60 @@ impl MappedExperts {
     /// Replaces the loans; any expert in the old ones goes back to its host
     /// copy. The caller publishes the table.
     pub fn set_loans(&self, loans: Vec<Loan>) {
+        self.drop_spare();
+        self.open_scratch(usize::MAX);
         self.release_below(usize::MAX);
         *self.loans.borrow_mut() = loans;
     }
 
+    /// Ends the loans in the KV cache for good; the caller publishes.
+    pub fn close_rows(&self) {
+        self.release_below(usize::MAX);
+        self.loans.borrow_mut().iter_mut().filter(|l| l.p0 != usize::MAX).for_each(|l| l.p0 = 0);
+    }
+
+    /// Lets experts into the loans in scratch that passes of `tokens` tokens
+    /// leave alone, and sends those in the others back to their host copies.
+    /// Returns whether any went; the caller then publishes.
+    pub fn open_scratch(&self, tokens: usize) -> bool {
+        let mut loans = self.loans.borrow_mut();
+        let taken = |l: &Loan| l.rows > 0 && l.rows < tokens;
+        let out: Vec<usize> = self.place.borrow().iter().enumerate()
+            .filter(|(_, p)| p.is_ok_and(|s| s >= self.base && taken(&loans[s - self.base]))).map(|(e, _)| e).collect();
+        out.iter().for_each(|&e| self.release(e));
+        loans.iter_mut().filter(|l| l.rows > 0).for_each(|l| l.p0 = if taken(l) { 0 } else { usize::MAX });
+        !out.is_empty()
+    }
+
     pub fn loans(&self) -> Vec<Loan> {
         self.loans.borrow().clone()
+    }
+
+    /// Adds loans of VRAM beside the KV cache (spare_vram.rs) behind the others
+    /// and returns the first one's index; the caller fills and publishes.
+    pub fn add_spare(&self, spare: impl Iterator<Item = Loan>) -> usize {
+        let mut loans = self.loans.borrow_mut();
+        let first = loans.len();
+        loans.extend(spare);
+        first
+    }
+
+    /// Takes the loans [`Self::add_spare`] added away again, but for those in
+    /// the scratch, which come before the others; experts in them go back to
+    /// their host copies. Returns whether any did; the caller then publishes.
+    pub fn drop_spare(&self) -> bool {
+        let first = self.loans.borrow().iter().position(|l| l.p0 == usize::MAX && l.rows == 0)
+            .unwrap_or(usize::MAX - self.base);
+        let mut moved = false;
+        let n = self.place.borrow().len();
+        for e in 0..n {
+            if self.place.borrow()[e].is_ok_and(|s| s >= self.base + first) {
+                self.release(e);
+                moved = true;
+            }
+        }
+        self.loans.borrow_mut().truncate(first);
+        moved
     }
 
     /// Sends every expert in a loan starting below row `limit` back to its
@@ -242,57 +341,48 @@ impl MappedExperts {
         Ok(())
     }
 
-    /// Exchanges expert `hot` (in host memory) with `cold` (in VRAM), through
-    /// `staging` (one stride of VRAM), on `stream`. The caller uploads the
-    /// table afterwards with [`Self::publish`] and must not touch the host
-    /// copy of either expert until the stream has passed this point.
-    pub fn swap(&self, data: &DeviceBuffer<u8>, stride: usize, hot: usize, cold: usize,
-        staging: &DeviceBuffer<u8>, stream: &Stream) -> Result<()> {
-        let mut place = self.place.borrow_mut();
-        let (Err(j), Ok(slot)) = (place[hot], place[cold]) else {
-            return Err(CoreError::Other("expert swap between two experts on the same side; this is a bug".into()));
-        };
-        if slot >= self.base {
-            // A loan holds a copy: `cold` goes back to its own, `hot` keeps
-            // its host one.
-            let addr = self.loans.borrow()[slot - self.base].addr;
-            airun_cuda::copy_h2d(addr as *mut std::ffi::c_void, self.host_ptr(j, stride), stride, stream)?;
-            let mut home = self.home.borrow_mut();
-            place[cold] = Err(home[cold]);
-            home[cold] = usize::MAX;
-            place[hot] = Ok(slot);
-            home[hot] = j;
-            return Ok(());
-        }
-        let slot_ptr = data.offset_ptr(slot * stride);
-        let host_ptr = (self.host.as_raw() as *mut u8).wrapping_add(j * stride);
-        airun_cuda::copy_d2d(staging.as_mut_ptr(), slot_ptr, stride, stream)?;
-        airun_cuda::copy_h2d(slot_ptr, host_ptr as *const std::ffi::c_void, stride, stream)?;
-        airun_cuda::copy_d2h(host_ptr as *mut std::ffi::c_void, staging.as_ptr(), stride, stream)?;
-        place[hot] = Ok(slot);
-        place[cold] = Err(j);
-        Ok(())
+    /// The VRAM slots and host copies no expert starts in, for the moves.
+    pub fn spare_slots(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let filled = self.base - self.spare;
+        let host = self.place.borrow().iter().filter(|p| in_host(p)).count();
+        (filled..self.base, host..host + self.spare)
     }
 
-    /// [`Self::swap`] as one exchange for a batched launch
-    /// (hybrid::moe_swap_jobs): the device addresses of `cold`'s VRAM slot and
-    /// of `hot`'s host copy, whose contents trade places; `place` updated.
-    /// `None` (and nothing changed) when `cold` sits in a loan or the stride is
-    /// not a whole number of 16-byte units, which `swap` handles.
-    pub fn swap_jobs(&self, data: &DeviceBuffer<u8>, stride: usize, hot: usize, cold: usize)
-        -> Result<Option<(u64, u64)>> {
+    /// Whether place `p` is a slot of the tensor's own VRAM, not a loan.
+    pub fn owned(&self, p: std::result::Result<usize, usize>) -> bool {
+        p.is_ok_and(|s| s < self.base)
+    }
+
+    /// The device address of place `p`, as the kernels' table gives it.
+    pub fn place_addr(&self, data: &DeviceBuffer<u8>, stride: usize, p: std::result::Result<usize, usize>) -> u64 {
+        self.addr(data, stride, p)
+    }
+
+    /// Records that `hot`, copied by a move that landed, now is at VRAM slot
+    /// `to`; in a loan (`to` from `base` on) its host copy stays its home.
+    pub fn moved_in(&self, hot: usize, to: usize) {
         let mut place = self.place.borrow_mut();
-        let (Err(j), Ok(slot)) = (place[hot], place[cold]) else {
-            return Err(CoreError::Other("expert swap between two experts on the same side; this is a bug".into()));
-        };
-        if slot >= self.base || stride % 16 != 0 {
-            return Ok(None);
+        if to >= self.base {
+            self.home.borrow_mut()[hot] = place[hot].err().unwrap_or(usize::MAX);
         }
-        let slot_addr = data.as_ptr() as u64 + (slot * stride) as u64;
-        let host_addr = self.host_dev + (j * stride) as u64;
-        place[hot] = Ok(slot);
-        place[cold] = Err(j);
-        Ok(Some((slot_addr, host_addr)))
+        place[hot] = Ok(to);
+    }
+
+    /// Records that `cold` now is at host copy `to`.
+    pub fn moved_out(&self, cold: usize, to: usize) {
+        self.place.borrow_mut()[cold] = Err(to);
+    }
+
+    /// The place of loan `li`.
+    pub fn loan_place(&self, li: usize) -> usize {
+        self.base + li
+    }
+
+    /// Sends `e`, in a loan, back to its host copy; the caller publishes.
+    pub fn release(&self, e: usize) {
+        let mut home = self.home.borrow_mut();
+        self.place.borrow_mut()[e] = Err(home[e]);
+        home[e] = usize::MAX;
     }
 
     /// [`Self::publish`] as copies for a batched launch: fills the host
@@ -309,7 +399,7 @@ impl MappedExperts {
         let mut res = self.resident_mirror.borrow_mut();
         for (e, p) in self.place.borrow().iter().enumerate() {
             mirror.as_mut_slice()[e] = self.addr(data, stride, *p);
-            res.as_mut_slice()[e] = p.is_ok() as u8;
+            res.as_mut_slice()[e] = residency(p);
         }
         let dev = data.device();
         Ok(Some([
@@ -322,7 +412,7 @@ impl MappedExperts {
     /// the order of their host copies.
     pub fn host_experts(&self) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = self.place.borrow().iter().enumerate()
-            .filter_map(|(e, p)| p.err().map(|j| (e, j))).collect();
+            .filter_map(|(e, p)| p.err().filter(|&j| j != AWAY).map(|j| (e, j))).collect();
         out.sort_by_key(|&(_, j)| j);
         out
     }
@@ -343,7 +433,7 @@ impl MappedExperts {
         -> Result<()> {
         let place = self.place.borrow();
         let mut table: Vec<u64> = place.iter().map(|&p| self.addr(data, stride, p)).collect();
-        let mut res: Vec<u8> = place.iter().map(|p| p.is_ok() as u8).collect();
+        let mut res: Vec<u8> = place.iter().map(residency).collect();
         for &(e, addr) in over {
             table[e] = addr;
             res[e] = 1;
@@ -359,7 +449,7 @@ impl MappedExperts {
         let mut res = self.resident_mirror.borrow_mut();
         for (e, p) in self.place.borrow().iter().enumerate() {
             mirror.as_mut_slice()[e] = self.addr(data, stride, *p);
-            res.as_mut_slice()[e] = p.is_ok() as u8;
+            res.as_mut_slice()[e] = residency(p);
         }
         self.table.copy_from_host_at(0, mirror.as_slice(), stream)?;
         self.resident.copy_from_host_at(0, res.as_slice(), stream)?;
@@ -570,7 +660,7 @@ pub struct PleTable {
     /// the process's working-set lock, and 16 of them took ~1.5-2 ms of every
     /// token on Windows while the GPU waited. None if the file cannot be
     /// reopened (the mapping is used then).
-    reader: Option<crate::expert_reader::ExpertReader>,
+    few: Option<FewRows>,
     /// Gathers running now; the background copy (`warm`) yields to them.
     gathering: Arc<std::sync::atomic::AtomicUsize>,
     /// When the last gather ended (milliseconds on [`ple_clock_ms`], 0 none).
@@ -578,6 +668,19 @@ pub struct PleTable {
     /// The table copied into RAM by `warm`, filled from the start: rows
     /// below its `loaded` mark are read from it, the rest from the file.
     ram: std::sync::OnceLock<Arc<PleRamCopy>>,
+    /// Holds the drive of the file awake while rows are read from it.
+    awake: Option<crate::drive_awake::DriveAwake>,
+}
+
+/// How a gather of few rows reads the file ([`PLE_READ_ROWS`]).
+enum FewRows {
+    /// All of them asked for at once ([`PleTable::read_ahead`]), then read by
+    /// the calling thread as they arrive: no thread to wake, and rows asked for
+    /// earlier are here already.
+    Asked(std::fs::File),
+    /// On threads, where the system does not take such requests one file
+    /// range at a time (Windows).
+    Threads(crate::expert_reader::ExpertReader),
 }
 
 /// A copy of the PLE table in the process's memory, written in order by one
@@ -603,14 +706,14 @@ impl PleRamCopy {
     }
 }
 
-/// Rows a gather reads with `PleTable::reader`; more go through the mapping
+/// Rows a gather reads with `PleTable::few`; more go through the mapping
 /// with the page prefetch. A batched verify of 4 rows x 2 tokens gathers 128:
 /// through the mapping ~1.7 ms, with the reader ~1.35 (Qwen4-35B-A3B, table
 /// on a DRAM-less NVMe).
 const PLE_READ_ROWS: usize = 256;
 
-/// The reader's threads, each with a handle of its own: the reads it has in
-/// flight. 64 rows on 16 threads took ~0.95 ms, on 64 ~0.8.
+/// The reader's threads ([`FewRows::Threads`]), each with a handle of its own:
+/// the reads it has in flight. 64 rows on 16 threads took ~0.95 ms, on 64 ~0.8.
 const PLE_READ_THREADS: usize = 64;
 
 /// Rows the gather threads keep in flight. More only contended on the
@@ -622,6 +725,124 @@ const PLE_READERS: usize = 32;
 const PLE_WARM_QUIET_MS: u64 = 500;
 /// While requests run, the copy rests this many times what each read took.
 const PLE_WARM_REST: u32 = 3;
+/// The least of the table worth bringing into RAM: 1/PLE_WARM_LEAST of it, and
+/// as much fewer reads from the drive. A token's rows are spread over all of it.
+#[cfg(target_os = "linux")]
+const PLE_WARM_LEAST: u64 = 4;
+/// RAM [`PleTable::warm`] leaves without any use, for what other programs ask
+/// for before the system has reclaimed file cache.
+#[cfg(target_os = "linux")]
+const PLE_WARM_UNTOUCHED: u64 = 1536 << 20;
+
+/// What [`PleTable::warm`] started.
+pub enum PleWarm {
+    /// The table copied into the process's memory.
+    Copy,
+    /// This much of it read into the system's file cache.
+    Cache(u64),
+    /// Nothing: the RAM holds too little of it.
+    No,
+}
+
+/// How hard the background reads of the table push the drive: at its full speed,
+/// or in small pieces with rests between them while requests read rows of it.
+struct PlePace {
+    gathering: Arc<std::sync::atomic::AtomicUsize>,
+    gathered_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether what is read is to stay in the system's file cache. Never read
+    /// ahead of by the system then: that takes runs of free pages, of which a
+    /// machine with most of its RAM pinned has few, and to make some it dropped
+    /// the oldest pages of the table, one for each it read, with 10 GiB free.
+    kept: bool,
+    busy: Option<bool>,
+}
+
+impl PlePace {
+    /// Bytes to read next from `f`.
+    fn piece(&mut self, f: &std::fs::File) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let last = self.gathered_ms.load(Relaxed);
+        let busy = self.gathering.load(Relaxed) > 0
+            || (last > 0 && ple_clock_ms().saturating_sub(last) < PLE_WARM_QUIET_MS);
+        if self.busy != Some(busy) {
+            crate::disk::read_ahead(f, !busy && !self.kept);
+            self.busy = Some(busy);
+        }
+        if busy { 256 << 10 } else { 8 << 20 }
+    }
+
+    /// After a read that took `reading`.
+    fn rest(&self, reading: std::time::Duration) {
+        if self.busy == Some(true) {
+            std::thread::sleep((reading * PLE_WARM_REST).max(std::time::Duration::from_millis(1)));
+        }
+    }
+}
+
+/// How often [`keep_cached`] looks.
+#[cfg(target_os = "linux")]
+const PLE_KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Reads the pages of the table `info` that left the system's file cache again
+/// once the RAM has room for them, for as long as the model lives.
+///
+/// The table fits into RAM beside the experts only just, so what another
+/// program needs for a moment is taken from it. By themselves its pages come
+/// back one at a time, each when a row in it is wanted: with a seventh of them
+/// gone a decode step read ~7 rows from the drive (~0.5 ms of its 19), long
+/// after the RAM was free again.
+#[cfg(target_os = "linux")]
+fn keep_cached(file: &std::sync::Weak<GgufFile>, info: &TensorInfo, f: &std::fs::File, mut pace: PlePace) {
+    use std::os::unix::fs::FileExt;
+    let room = |over: u64| crate::disk::untouched_ram().is_some_and(|a| a > PLE_WARM_UNTOUCHED + over);
+    let mut buf = Vec::new();
+    for turn in 0usize.. {
+        std::thread::sleep(PLE_KEEP_EVERY);
+        if !room(256 << 20) {
+            continue;
+        }
+        let mut at = 0;
+        // A look at some of its pages, others each time, is enough to see that
+        // nothing was taken.
+        while let Some(file) = file.upgrade() {
+            let Ok(bytes) = file.tensor_bytes(info) else { return };
+            if at >= bytes.len() || (at == 0 && !crate::disk::lacks_pages(bytes, turn)) {
+                break;
+            }
+            let end = bytes.len().min(at + pace.piece(f));
+            if crate::disk::uncached_bytes(&bytes[at..end]) > 0 {
+                if !room(0) {
+                    break;
+                }
+                let reading = std::time::Instant::now();
+                buf.resize(end - at, 0);
+                if f.read_exact_at(&mut buf, info.file_offset + at as u64).is_err() {
+                    return;
+                }
+                pace.rest(reading.elapsed());
+            }
+            at = end;
+        }
+        if file.strong_count() == 0 {
+            return;
+        }
+    }
+}
+
+/// How long the rows of a step may take before [`ple_slow`] says so.
+const PLE_SLOW_MS: u64 = 500;
+
+/// Tells that `rows` rows took `ms`, at most once a minute.
+fn ple_slow(rows: usize, ms: u64, now: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let told = TOLD.load(Relaxed);
+    if (told == 0 || now - told > 60_000) && TOLD.compare_exchange(told, now, Relaxed, Relaxed).is_ok() {
+        eprintln!("note: a step waited {:.1} s for {rows} rows of the n-gram table: other programs keep the drive or \
+                   the RAM busy, or the table is still being read in; closing some of them makes replies steadier",
+            ms as f64 / 1000.0);
+    }
+}
 
 /// Milliseconds since the first call, from 1.
 fn ple_clock_ms() -> u64 {
@@ -725,86 +946,186 @@ impl PleTable {
         self.info.nbytes
     }
 
-    /// Copies the whole table into the process's memory on a thread of its
-    /// own, in order, so prompts stop reading its rows from the drive one by
-    /// one (a cold table holds a prompt to the drive's random reads: ~750
-    /// tok/s on a SATA SSD against ~2900 from RAM, Qwen4-35B-A3B on two
-    /// GPUs). Gathers use the part already copied. Only when the free RAM
-    /// holds it besides `reserve`; it stops, keeping what it has, if the free
-    /// RAM falls below `reserve`. While requests gather rows it reads in
-    /// small pieces and rests between them (PLE_WARM_REST): at full speed it
-    /// kept the drive's queue full, and every token's 16 rows waited behind it
-    /// (Qwen4 Flash-Next on a SATA SSD: ~29 tok/s during the copy, ~55 after).
+    /// Brings the table into RAM on a thread of its own, in order, so prompts
+    /// stop reading its rows from the drive one by one (a cold table holds a
+    /// prompt to the drive's random reads: ~750 tok/s on a SATA SSD against
+    /// ~2900 from RAM, Qwen4-35B-A3B on two GPUs). While requests gather rows
+    /// it reads in small pieces and rests between them (PLE_WARM_REST): at full
+    /// speed it kept the drive's queue full, and every token's 16 rows waited
+    /// behind it (Qwen4 Flash-Next on a SATA SSD: ~29 tok/s during the copy,
+    /// ~55 after).
     ///
-    /// Its own memory rather than the OS file cache: there the table's pages
-    /// went before the cache of the weights already in VRAM (Linux keeps
-    /// those on its active list), and a warm-up through the cache stalled at
-    /// ~35% of the table on a 30 GB machine. Returns whether it started.
-    pub fn warm(&self, reserve: u64) -> bool {
-        use std::io::{Read, Seek, SeekFrom};
+    /// Into the process's memory when the free RAM holds it besides `reserve`:
+    /// gathers use the part already copied, and nothing evicts it. Where that
+    /// is too much, Linux keeps it in the file cache instead ([`Self::warm_cache`]).
+    /// `weights_idle`: nothing reads the model's weights from the file any more.
+    pub fn warm(&self, reserve: u64, weights_idle: bool) -> PleWarm {
+        let whole = self.info.nbytes;
+        #[cfg(target_os = "linux")]
+        {
+            // Taking RAM that holds file cache makes the system reclaim as fast
+            // as the drive reads, and systemd-oomd kills a process that keeps
+            // it at that for 20 s: what the load left behind goes first.
+            let spare = |f: Option<u64>| f.unwrap_or(0).saturating_sub(PLE_WARM_UNTOUCHED);
+            if weights_idle && spare(crate::disk::untouched_ram()) < whole {
+                self.drop_cached_weights();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = weights_idle;
+        if crate::disk::available_ram().is_some_and(|a| a >= whole + reserve) && self.warm_copy(reserve).is_some() {
+            return PleWarm::Copy;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(bytes) = self.warm_cache() {
+            return PleWarm::Cache(bytes);
+        }
+        PleWarm::No
+    }
+
+    /// Has the system forget the model files' pages, except the table's.
+    #[cfg(target_os = "linux")]
+    fn drop_cached_weights(&self) {
+        for (i, path) in self.file.shard_paths().into_iter().enumerate() {
+            let Ok(f) = std::fs::File::open(path) else { continue };
+            if i == self.info.shard {
+                crate::disk::drop_cached(&f, 0, self.info.file_offset);
+                crate::disk::drop_cached(&f, self.info.file_offset + self.info.nbytes, 0);
+            } else {
+                crate::disk::drop_cached(&f, 0, 0);
+            }
+        }
+    }
+
+    /// The table read once through the system's file cache, as much of it as
+    /// fits in RAM nothing uses. Other programs that need the RAM get it back
+    /// at once, without swapping, and the rows are read from the drive again.
+    #[cfg(target_os = "linux")]
+    fn warm_cache(&self) -> Option<u64> {
+        let whole = self.info.nbytes;
+        let bytes = (crate::disk::untouched_ram()? + self.cached_bytes()).saturating_sub(PLE_WARM_UNTOUCHED).min(whole);
+        if bytes < whole.div_ceil(PLE_WARM_LEAST) {
+            return None;
+        }
+        let mut piece = Vec::new();
+        let (file, info) = (Arc::downgrade(&self.file), self.info.clone());
+        self.warm_with(bytes, true, move |f, n| {
+            piece.resize(n, 0);
+            std::io::Read::read_exact(f, &mut piece)
+        }, || crate::disk::untouched_ram().is_some_and(|a| a < PLE_WARM_UNTOUCHED / 2),
+        move |f, pace| keep_cached(&file, &info, &f, pace))?;
+        Some(bytes)
+    }
+
+    /// How much of the table the system's file cache holds.
+    #[cfg(target_os = "linux")]
+    fn cached_bytes(&self) -> u64 {
+        self.file.tensor_bytes(&self.info).map_or(0, |b| b.len() as u64 - crate::disk::uncached_bytes(b))
+    }
+
+    /// [`Self::warm`] into the process's own memory. It stops, keeping what it
+    /// has, if the free RAM falls below `reserve`.
+    fn warm_copy(&self, reserve: u64) -> Option<()> {
         use std::sync::atomic::Ordering;
         let len = self.info.nbytes as usize;
-        if !crate::disk::available_ram().is_some_and(|a| a >= self.info.nbytes + reserve) {
-            return false;
-        }
-        let Some(path) = self.file.shard_paths().get(self.info.shard).map(|p| p.to_path_buf()) else { return false };
-        let Ok(mut f) = std::fs::File::open(&path) else { return false };
-        if f.seek(SeekFrom::Start(self.info.file_offset)).is_err() {
-            return false;
-        }
         let mut buf = Vec::<u8>::new();
-        if buf.try_reserve_exact(len).is_err() {
-            return false;
-        }
+        buf.try_reserve_exact(len).ok()?;
         let copy = Arc::new(PleRamCopy { ptr: buf.as_mut_ptr(), _buf: buf, loaded: Default::default() });
-        if self.ram.set(Arc::clone(&copy)).is_err() {
-            return false;
-        }
-        let (gathering, gathered) = (Arc::clone(&self.gathering), Arc::clone(&self.gathered_ms));
+        self.ram.set(Arc::clone(&copy)).ok()?;
+        let start = self.info.file_offset;
+        self.warm_with(self.info.nbytes, false, move |f, n| {
+            let done = copy.loaded.load(Ordering::Relaxed);
+            // SAFETY: bytes done..done+n lie inside the allocation (no more than
+            // its length is asked for) and past `loaded`, so no reader sees them
+            // until the store below.
+            let dst = unsafe { std::slice::from_raw_parts_mut(copy.ptr.add(done), n) };
+            std::io::Read::read_exact(f, dst)?;
+            copy.loaded.store(done + n, Ordering::Release);
+            #[cfg(target_os = "linux")]
+            crate::disk::drop_cached(f, start + done as u64, n as u64);
+            #[cfg(not(target_os = "linux"))]
+            let _ = start;
+            Ok(())
+        }, move || crate::disk::available_ram().is_some_and(|a| a < reserve), |_, _| ())
+    }
+
+    /// Runs `read` over the table's first `bytes`, a piece at a time, on a
+    /// thread, until `full` says the RAM is; `after` follows either way. `kept`:
+    /// see [`PlePace`].
+    fn warm_with(&self, bytes: u64, kept: bool,
+        mut read: impl FnMut(&mut std::fs::File, usize) -> std::io::Result<()> + Send + 'static,
+        full: impl Fn() -> bool + Send + 'static, after: impl FnOnce(std::fs::File, PlePace) + Send + 'static) -> Option<()> {
+        use std::io::{Seek, SeekFrom};
+        let (len, whole) = (bytes as usize, self.info.nbytes as usize);
+        let path = self.file.shard_paths().get(self.info.shard).map(|p| p.to_path_buf())?;
+        let mut f = std::fs::File::open(&path).ok()?;
+        f.seek(SeekFrom::Start(self.info.file_offset)).ok()?;
+        let mut pace = PlePace {
+            gathering: Arc::clone(&self.gathering),
+            gathered_ms: Arc::clone(&self.gathered_ms),
+            kept,
+            busy: None,
+        };
         std::thread::Builder::new().name("airun-ple-warm".into()).spawn(move || {
-            const CHUNK: usize = 8 << 20;
-            const BUSY_CHUNK: usize = 256 << 10;
-            let mut was_busy = false;
             let mut checked = 0usize;
             let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
             let started = std::time::Instant::now();
             let mut done = 0usize;
-            while done < len {
-                let last = gathered.load(Ordering::Relaxed);
-                let busy = gathering.load(Ordering::Relaxed) > 0
-                    || (last > 0 && ple_clock_ms().saturating_sub(last) < PLE_WARM_QUIET_MS);
-                if busy != was_busy {
-                    crate::disk::read_ahead(&f, !busy);
-                    was_busy = busy;
-                }
-                let check = done >= checked;
-                if check {
+            let mut stopped = None;
+            while done < len && stopped.is_none() {
+                let n = pace.piece(&f).min(len - done);
+                if done >= checked {
                     checked = done + (256 << 20);
+                    if full() {
+                        stopped = Some("the free RAM is used up".to_string());
+                        break;
+                    }
                 }
-                if check && crate::disk::available_ram().is_some_and(|a| a < reserve) {
-                    eprintln!("note: stopped copying the n-gram table into RAM at {:.1} of {:.1} GiB: free RAM fell \
-                               below --ram-reserve; prompts read the rest from disk", gib(done), gib(len));
-                    return;
-                }
-                let n = if busy { BUSY_CHUNK } else { CHUNK }.min(len - done);
                 let reading = std::time::Instant::now();
-                // SAFETY: bytes done..done+n lie inside the allocation and past
-                // `loaded`, so no reader sees them until the store below.
-                let dst = unsafe { std::slice::from_raw_parts_mut(copy.ptr.add(done), n) };
-                if let Err(e) = f.read_exact(dst) {
-                    eprintln!("note: stopped copying the n-gram table into RAM at {:.1} of {:.1} GiB ({e}); \
-                               prompts read the rest from disk", gib(done), gib(len));
-                    return;
+                match read(&mut f, n) {
+                    Ok(()) => done += n,
+                    Err(e) => stopped = Some(e.to_string()),
                 }
-                done += n;
-                copy.loaded.store(done, Ordering::Release);
-                if busy {
-                    std::thread::sleep((reading.elapsed() * PLE_WARM_REST).max(std::time::Duration::from_millis(1)));
-                }
+                pace.rest(reading.elapsed());
             }
-            eprintln!("note: the n-gram table is in RAM ({:.0} s); prompts no longer read it from disk",
-                started.elapsed().as_secs_f64());
-        }).is_ok()
+            let secs = started.elapsed().as_secs_f64();
+            if let Some(why) = stopped {
+                eprintln!("note: stopped bringing the n-gram table into RAM at {:.1} of {:.1} GiB ({why}); its other \
+                           rows are read from disk", gib(done), gib(whole));
+            } else if len < whole {
+                eprintln!("note: {:.1} of {:.1} GiB of the n-gram table are in RAM ({secs:.0} s); only the other rows \
+                           are read from disk", gib(len), gib(whole));
+            } else {
+                eprintln!("note: the n-gram table is in RAM ({secs:.0} s); prompts no longer read it from disk");
+            }
+            after(f, pace);
+        }).ok().map(|_| ())
+    }
+
+    /// Whether the process's own copy holds row `r` by now.
+    fn in_ram(&self, r: u64) -> bool {
+        self.ram.get().is_some_and(|c| (r as usize + 1) * self.row_bytes <= c.loaded().len())
+    }
+
+    /// Asks the drive for `rows` without waiting for them: a later
+    /// [`Self::gather`] finds them in the system's file cache. The drive reads
+    /// them together, 16 in the time of about four; one already there costs
+    /// half a microsecond.
+    pub fn read_ahead(&self, rows: &[u64]) {
+        let Ok(bytes) = self.file.tensor_bytes(&self.info) else { return };
+        const PAGE: usize = 4096;
+        let (base, rb, n_rows) = (bytes.as_ptr() as usize, self.row_bytes, self.info.n_rows());
+        let mut ranges: Vec<(usize, usize)> = rows.iter().filter(|&&r| r < n_rows && !self.in_ram(r)).map(|&r| {
+            let a = base + r as usize * rb;
+            let start = a / PAGE * PAGE;
+            (start, (a + rb).div_ceil(PAGE) * PAGE - start)
+        }).collect();
+        if ranges.is_empty() {
+            return;
+        }
+        ranges.sort_unstable();
+        ranges.dedup();
+        prefetch_pages(&ranges);
     }
 
     /// Decodes `rows` into `out`, `head_dim` floats each, in order.
@@ -818,15 +1139,21 @@ impl PleTable {
 
     /// The rows as stored, before the table's scale.
     fn gather_raw(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
-        struct Busy<'a>(&'a std::sync::atomic::AtomicUsize, &'a std::sync::atomic::AtomicU64);
+        use std::sync::atomic::Ordering::Relaxed;
+        /// The rows read, and since when.
+        struct Busy<'a>(&'a PleTable, usize, u64);
         impl Drop for Busy<'_> {
             fn drop(&mut self) {
-                self.1.store(ple_clock_ms(), std::sync::atomic::Ordering::Relaxed);
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                let now = ple_clock_ms();
+                self.0.gathered_ms.store(now, Relaxed);
+                self.0.gathering.fetch_sub(1, Relaxed);
+                if self.1 <= PLE_READ_ROWS && now - self.2 >= PLE_SLOW_MS {
+                    ple_slow(self.1, now - self.2, now);
+                }
             }
         }
-        self.gathering.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _busy = Busy(&self.gathering, &self.gathered_ms);
+        self.gathering.fetch_add(1, Relaxed);
+        let _busy = Busy(self, rows.len(), ple_clock_ms());
         let bytes = self.file.tensor_bytes(&self.info)?;
         let n_rows = self.info.n_rows();
         if let Some(r) = rows.iter().find(|&&r| r >= n_rows) {
@@ -844,42 +1171,27 @@ impl PleTable {
             let at = r as usize * rb;
             if in_ram(r) { &ram[at..at + rb] } else { &bytes[at..at + rb] }
         };
-        let all_in_ram = rows.iter().all(|&r| in_ram(r));
-        if all_in_ram && rows.len() <= PLE_READ_ROWS {
-            for (i, &r) in rows.iter().enumerate() {
-                if airun_gguf::dequant::dequantize(ty, src(r), hd, &mut out[i * hd..(i + 1) * hd]).is_err() {
-                    return Err(CoreError::Other(format!(
-                        "cannot decode the PLE table's {ty} rows; check the model file with airun inspect")));
-                }
-            }
-            return Ok(());
+        let bad = || CoreError::Other(format!(
+            "cannot decode the PLE table's {ty} rows; check the model file with airun inspect"));
+        // Few rows: those in RAM at once, the others with positional reads.
+        let few = rows.len() <= PLE_READ_ROWS;
+        let away: Vec<usize> = (0..rows.len()).filter(|&i| !in_ram(rows[i])).collect();
+        if let Some(a) = self.awake.as_ref().filter(|_| !away.is_empty()) {
+            a.used();
         }
-        if let Some(reader) = self.reader.as_ref().filter(|_| rows.len() <= PLE_READ_ROWS) {
-            let mut raw = vec![0u8; rows.len() * rb];
-            let reads = raw.chunks_exact_mut(rb).zip(rows)
-                .map(|(buf, &r)| (self.info.shard, self.info.file_offset + r * rb as u64, buf)).collect();
-            if reader.read_all(reads).is_ok() {
-                for (i, src) in raw.chunks_exact(rb).enumerate() {
-                    if airun_gguf::dequant::dequantize(ty, src, hd, &mut out[i * hd..(i + 1) * hd]).is_err() {
-                        return Err(CoreError::Other(format!(
-                            "cannot decode the PLE table's {ty} rows; check the model file with airun inspect")));
-                    }
+        if few && (away.is_empty() || self.few.is_some()) {
+            let decode = |src: &[u8], i: usize, out: &mut [f32]|
+                airun_gguf::dequant::dequantize(ty, src, hd, &mut out[i * hd..(i + 1) * hd]).map_err(|_| bad());
+            if self.read_few(rows, &away, &mut |i, src| decode(src, i, out))? {
+                for (i, &r) in rows.iter().enumerate().filter(|&(_, &r)| in_ram(r)) {
+                    decode(src(r), i, out)?;
                 }
                 return Ok(());
             }
             // A failed read falls back to the mapping, which reports its own errors.
         }
-        if rows.len() > 64 && !all_in_ram {
-            const PAGE: usize = 4096;
-            let base = bytes.as_ptr() as usize;
-            let mut ranges: Vec<(usize, usize)> = rows.iter().filter(|&&r| !in_ram(r)).map(|&r| {
-                let a = base + r as usize * rb;
-                let start = a / PAGE * PAGE;
-                (start, (a + rb).div_ceil(PAGE) * PAGE - start)
-            }).collect();
-            ranges.sort_unstable();
-            ranges.dedup();
-            prefetch_pages(&ranges);
+        if rows.len() > 64 {
+            self.read_ahead(rows);
         }
         let dst = RowsOut(out.as_mut_ptr());
         let ok = self.pool.run(rows.len(), &|i| {
@@ -887,11 +1199,35 @@ impl PleTable {
             let row = unsafe { dst.row(i, hd) };
             airun_gguf::dequant::dequantize(ty, src(rows[i]), hd, row).is_ok()
         });
-        if !ok {
-            return Err(CoreError::Other(format!(
-                "cannot decode the PLE table's {ty} rows; check the model file with airun inspect")));
+        if ok { Ok(()) } else { Err(bad()) }
+    }
+
+    /// Reads `rows[i]` for each i of `away` from the file and hands its bytes
+    /// to `row`; false if a read failed.
+    fn read_few(&self, rows: &[u64], away: &[usize], row: &mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<bool> {
+        if away.is_empty() {
+            return Ok(true);
         }
-        Ok(())
+        let rb = self.row_bytes;
+        let at = |i: usize| self.info.file_offset + rows[i] * rb as u64;
+        let mut raw = vec![0u8; away.len() * rb];
+        let read = match &self.few {
+            Some(FewRows::Asked(f)) => {
+                if away.len() > 1 {
+                    self.read_ahead(rows);
+                }
+                raw.chunks_exact_mut(rb).zip(away).all(|(buf, &i)| crate::expert_reader::read_exact_at(f, buf, at(i)).is_ok())
+            }
+            Some(FewRows::Threads(reader)) => reader.read_all(raw.chunks_exact_mut(rb).zip(away)
+                .map(|(buf, &i)| (self.info.shard, at(i), buf)).collect()).is_ok(),
+            None => false,
+        };
+        if read {
+            for (src, &i) in raw.chunks_exact(rb).zip(away) {
+                row(i, src)?;
+            }
+        }
+        Ok(read)
     }
 }
 
@@ -911,6 +1247,24 @@ pub struct LayerWeights {
     /// The feed-forward columns kept in RAM (plan::split_ffn); `ffn` then
     /// holds the others.
     pub ffn_cpu: Option<FfnCpu>,
+    /// The layer's experts on another GPU.
+    pub pool: Option<PoolLayer>,
+}
+
+/// The experts of a layer that another GPU holds and computes while the
+/// layer's own GPU computes the rest (expert_pool.rs): the ones the routing
+/// profile ranks after those that fill that GPU's slots, for good.
+pub struct PoolLayer {
+    pub device: i32,
+    /// How many.
+    pub n: usize,
+    /// Per gate, up and down: their weights one after another, and the kernels'
+    /// table of every expert's address (0 for those not here).
+    pub data: [DeviceBuffer<u8>; 3],
+    pub table: [DeviceBuffer<u64>; 3],
+    /// Per expert, 1 for those here and 2 for the others, which the kernels
+    /// skip.
+    pub resident: DeviceBuffer<u8>,
 }
 
 /// The last intermediate columns of a dense feed-forward, in pinned RAM:
@@ -968,7 +1322,7 @@ pub struct Model {
     /// Routing counts that chose the resident experts, updated as the
     /// runtime routes and saved when it is done (see expert_profile).
     pub expert_profile: Option<RefCell<crate::expert_profile::ExpertProfile>>,
-    /// Where the MTP draft's learned tokens are kept (see spec::DraftExtra).
+    /// Where the MTP draft's learned tokens are kept (see draft_words.rs).
     pub draft_profile: Option<std::path::PathBuf>,
     /// The VRAM that layers kept in RAM are staged through, one per GPU that
     /// runs any (sized by the planner for the largest such layer).
@@ -992,6 +1346,9 @@ impl Model {
         placement: Placement,
         streams: &[(i32, Stream)],
         expert_slots: Option<&[usize]>,
+        // Experts of each layer kept on the output head's GPU ([`PoolLayer`]);
+        // empty without a pool.
+        pool: &[usize],
         profile: Option<&crate::expert_profile::ExpertProfile>,
         // Where the MTP head is read from: the model file, a file of its own
         // (see loader::mtp_source), or None to leave it out.
@@ -1042,7 +1399,7 @@ impl Model {
             load_f32(gguf, "output_norm.weight", out_dev, stream_for(out_dev)?)?
         };
         let hc_head = if hc_on {
-            Some(load_hc_mix(gguf, "output_hc", out_dev, stream_for(out_dev)?, &config, false)?)
+            Some(load_hc_mix(gguf, "output_hc", out_dev, stream_for(out_dev)?, &config, Inject::None)?)
         } else {
             None
         };
@@ -1057,14 +1414,24 @@ impl Model {
                 }
                 let row_bytes = p.head_dim / layout.elements as usize * layout.bytes as usize;
                 // AIRUN_PLE_MAP=1 reads every gather through the mapping.
-                let reader = (!std::env::var("AIRUN_PLE_MAP").is_ok_and(|v| v.trim() == "1"))
-                    .then(|| crate::expert_reader::ExpertReader::new(&gguf.shard_paths(), PLE_READ_THREADS).ok()).flatten();
+                let few = if std::env::var("AIRUN_PLE_MAP").is_ok_and(|v| v.trim() == "1") {
+                    None
+                } else if cfg!(windows) {
+                    crate::expert_reader::ExpertReader::new(&gguf.shard_paths(), PLE_READ_THREADS).ok().map(FewRows::Threads)
+                } else {
+                    gguf.shard_paths().get(info.shard).and_then(|p| std::fs::File::open(p).ok()).map(|f| {
+                        crate::disk::read_ahead(&f, false);
+                        FewRows::Asked(f)
+                    })
+                };
                 advise_random(gguf.tensor_bytes(&info)?);
                 let scale = global_scale_of(gguf, "per_layer_token_embd.weight");
+                let info_shard = info.shard;
                 Some(PleTable { file: Arc::clone(gguf), info, row_bytes, head_dim: p.head_dim, scale,
-                    pool: crate::gather_pool::GatherPool::new(PLE_READERS), reader,
+                    pool: crate::gather_pool::GatherPool::new(PLE_READERS), few,
                     gathering: Default::default(), gathered_ms: Default::default(),
-                    ram: Default::default() })
+                    ram: Default::default(),
+                    awake: gguf.shard_paths().get(info_shard).and_then(|p| crate::drive_awake::DriveAwake::new(p)) })
             }
             None => None,
         };
@@ -1147,7 +1514,18 @@ impl Model {
                 .ok_or_else(|| CoreError::Other(format!("layer {l} was not placed on any GPU")))?;
             let stream = stream_for(dev)?;
             let name = |suffix: &str| format!("blk.{l}.{suffix}");
-            let order = profile.filter(|p| p.knows(l)).map(|p| p.order(l));
+            let pool = pool.get(l).copied().unwrap_or(0);
+            let mut order = profile.filter(|p| p.knows(l)).map(|p| p.order(l));
+            let n_experts = config.moe.as_ref().map_or(0, |m| m.n_experts);
+            if pool > 0 && order.is_none() {
+                order = Some((0..n_experts).collect());
+            }
+            if let (Some(order), Some(slots), Some(shares)) =
+                (&mut order, expert_slots.map(|s| s[l]), profile.and_then(|p| p.shares(l))) {
+                if pool > 0 {
+                    rank_pool(order, &shares, slots - expert_spares(slots), pool);
+                }
+            }
             // A layer kept in RAM: its matrices are pinned host copies, staged
             // one after another into its GPU's staging buffer.
             let on_disk = placement.layer_on_disk(l);
@@ -1164,7 +1542,7 @@ impl Model {
                 let need: usize = gguf.tensors().iter()
                     .filter(|t| t.name.starts_with(&prefix) && !t.name.contains("_exps.")).map(|t| {
                     let ffn = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"].iter().any(|s| t.name.ends_with(s));
-                    let bytes = if hc_inject_to_bf16(t) || bf16_exact(gguf, t) {
+                    let bytes = if hc_inject_to_bf16(t) || bf16_exact(gguf, t, bf16_exact_on()) {
                         t.n_elements() as usize * 2
                     } else {
                         t.nbytes as usize
@@ -1211,7 +1589,7 @@ impl Model {
                         cursor.set(cursor.get() + len.div_ceil(256) * 256);
                         Ok(t)
                     }
-                    None => load_bf16_exact(gguf, n, dev, stream, &config),
+                    None => load_bf16_exact(gguf, n, dev, stream, &config, bf16_exact_on()),
                 }
             };
 
@@ -1261,11 +1639,11 @@ impl Model {
                 FfnWeights::Moe {
                     router: packed(&name("ffn_gate_inp.weight"))?,
                     gate_exps: load_cached(gguf, &name("ffn_gate_exps.weight"), dev, stream, &config, expert_slots.map(|s| s[l]),
-                        order.as_deref())?,
+                        order.as_deref(), pool)?,
                     up_exps: load_cached(gguf, &name("ffn_up_exps.weight"), dev, stream, &config, expert_slots.map(|s| s[l]),
-                        order.as_deref())?,
+                        order.as_deref(), pool)?,
                     down_exps: load_cached(gguf, &name("ffn_down_exps.weight"), dev, stream, &config, expert_slots.map(|s| s[l]),
-                        order.as_deref())?,
+                        order.as_deref(), pool)?,
                     shared,
                 }
             } else if let (Some(cols), None) = (placement.ffn_cpu_cols(dev).filter(|&c| c > 0), staging) {
@@ -1296,8 +1674,8 @@ impl Model {
                 },
                 ffn,
                 hc: if hc_on {
-                    Some((load_hc_mix(gguf, &name("hc_attn"), dev, stream, &config, true)?,
-                          load_hc_mix(gguf, &name("hc_ffn"), dev, stream, &config, true)?))
+                    Some((load_hc_mix(gguf, &name("hc_attn"), dev, stream, &config, Inject::AsStored)?,
+                          load_hc_mix(gguf, &name("hc_ffn"), dev, stream, &config, Inject::AsStored)?))
                 } else {
                     None
                 },
@@ -1314,8 +1692,14 @@ impl Model {
                 },
                 ram_copies: copies.into_inner(),
                 ffn_cpu,
+                pool: match (&order, expert_slots.map(|s| s[l])) {
+                    (Some(order), Some(slots)) if pool > 0 => Some(load_pool(gguf, l, out_dev, stream_for(out_dev)?,
+                        &order[pool_ranks(slots, pool)], n_experts)?),
+                    _ => None,
+                },
             };
             total_bytes += layer_bytes(&w);
+            total_bytes += w.pool.as_ref().map_or(0, |p| p.data.iter().map(|d| d.len()).sum::<usize>()) as u64;
             layers.push(w);
             if let Some(a) = arena {
                 weight_arenas.push(a.close());
@@ -1389,17 +1773,29 @@ impl Model {
     }
 }
 
+/// Whether a mix has an inject matrix, and as what it is loaded.
+#[derive(Clone, Copy, PartialEq)]
+enum Inject {
+    None,
+    /// See [`load_hc_inject`].
+    AsStored,
+    /// BF16 whatever the file has: 40 KB that a mix of a few tokens then takes
+    /// in its three launches (kernels/hc_mix.cu). For the MTP head, whose
+    /// drafts the model checks.
+    Bf16,
+}
+
 /// `<prefix>_norm/_down/_up/_inject.weight`.
 fn load_hc_mix(gguf: &Arc<GgufFile>, prefix: &str, dev: i32, stream: &Stream, config: &Config,
-    inject: bool) -> Result<HcMix> {
+    inject: Inject) -> Result<HcMix> {
     Ok(HcMix {
         norm: load_f32(gguf, &format!("{prefix}_norm.weight"), dev, stream)?,
         down: load_hc_matrix(gguf, &format!("{prefix}_down.weight"), dev, stream, config)?,
         up: load_hc_matrix(gguf, &format!("{prefix}_up.weight"), dev, stream, config)?,
-        inject: if inject {
-            Some(load_hc_inject(gguf, &format!("{prefix}_inject.weight"), dev, stream, config)?)
-        } else {
-            None
+        inject: match inject {
+            Inject::None => None,
+            how => Some(load_hc_inject(gguf, &format!("{prefix}_inject.weight"), dev, stream, config,
+                how == Inject::Bf16)?),
         },
     })
 }
@@ -1413,9 +1809,10 @@ fn load_hc_mix(gguf: &Arc<GgufFile>, prefix: &str, dev: i32, stream: &Stream, co
 /// with AIRUN_BF16_EXACT=1 too, plain decode stayed level and perplexity
 /// held, but the MTP drafts were accepted about a fifth less often
 /// (`--draft 3`), for a cause not yet found.
-fn load_hc_inject(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, config: &Config) -> Result<GpuTensor> {
+fn load_hc_inject(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, config: &Config, bf16: bool)
+    -> Result<GpuTensor> {
     let info = tensor_info(gguf, name, &config.arch_name)?;
-    if !hc_inject_to_bf16(info) {
+    if info.ty == airun_gguf::GgmlType::BF16 || !(bf16 || hc_inject_to_bf16(info)) {
         return load_packed(gguf, name, dev, stream, config);
     }
     requantize(gguf, info, airun_gguf::GgmlType::BF16, 1.0, dev, stream)
@@ -1428,9 +1825,10 @@ fn load_hc_inject(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, c
 /// 2048-wide row's 64 groups to 128 threads). Taken for the MoE router and the
 /// delta-net alpha projection. Off unless AIRUN_BF16_EXACT=1 (see
 /// [`load_hc_inject`] for why).
-fn load_bf16_exact(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, config: &Config) -> Result<GpuTensor> {
+fn load_bf16_exact(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, config: &Config, on: bool)
+    -> Result<GpuTensor> {
     let info = tensor_info(gguf, name, &config.arch_name)?;
-    if !bf16_exact(gguf, info) {
+    if !bf16_exact(gguf, info, on) {
         return load_packed(gguf, name, dev, stream, config);
     }
     let src = gguf.tensor_bytes(info)?;
@@ -1456,15 +1854,19 @@ fn load_bf16_exact(gguf: &Arc<GgufFile>, name: &str, dev: i32, stream: &Stream, 
 
 /// Whether [`load_bf16_exact`] takes this tensor: a 2-D F32 matrix of one of
 /// the names it serves, each value's low 16 bits zero.
-fn bf16_exact(gguf: &GgufFile, info: &airun_gguf::TensorInfo) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("AIRUN_BF16_EXACT").is_ok_and(|v| v.trim() == "1"))
-        || info.ty != airun_gguf::GgmlType::F32 || info.dims.len() != 2 || info.row_size() % 8 != 0
+fn bf16_exact(gguf: &GgufFile, info: &airun_gguf::TensorInfo, on: bool) -> bool {
+    if !on || info.ty != airun_gguf::GgmlType::F32 || info.dims.len() != 2 || info.row_size() % 8 != 0
         || !["ffn_gate_inp.weight", "ssm_alpha.weight"].iter().any(|s| info.name.ends_with(s)) {
         return false;
     }
     let Ok(src) = gguf.tensor_bytes(info) else { return false };
     src.chunks_exact(4).all(|b| b[0] == 0 && b[1] == 0)
+}
+
+/// AIRUN_BF16_EXACT=1: [`load_bf16_exact`] for the layers' matrices.
+fn bf16_exact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AIRUN_BF16_EXACT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether [`load_hc_inject`] converts this tensor to BF16 (the layer arena
@@ -1634,11 +2036,12 @@ pub fn spec_scratch_bytes(config: &Config, batch: usize, draft: usize) -> u64 {
 }
 
 /// The delta-net stash one linear-attention layer keeps for a speculative
-/// verify (every slot's verified rows), on that layer's GPU.
+/// verify (every slot's verified rows), on that layer's GPU, and the updates
+/// its state takes late.
 pub fn spec_stash_bytes(config: &Config, draft: usize) -> u64 {
     config.ssm.as_ref().map_or(0, |ssm| {
         let per_row = (ssm.qkv_dim() + 2 * ssm.k_dim() + ssm.v_dim() + 2 * ssm.n_v_heads) as u64 * 4;
-        config.slots.max(1) as u64 * (draft as u64 + 1) * per_row
+        config.slots.max(1) as u64 * (draft as u64 + 1) * per_row + crate::runtime::late_state_bytes(ssm)
     })
 }
 
@@ -1664,7 +2067,15 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
             output: load_packed(gguf, &name("attn_output.weight"), dev, stream, config)?,
             q_norm: load_f32_optional(gguf, &name("attn_q_norm.weight"), dev, stream)?,
             k_norm: load_f32_optional(gguf, &name("attn_k_norm.weight"), dev, stream)?,
-            indexer: None,
+            indexer: match &config.indexer {
+                Some(ix) if ix.ratio(l) > 0 => Some(IndexerWeights {
+                    q: load_packed(gguf, &name("indexer.q_proj.weight"), dev, stream, config)?,
+                    k: load_packed(gguf, &name("indexer.k_proj.weight"), dev, stream, config)?,
+                    q_norm: load_f32(gguf, &name("indexer.q_norm.weight"), dev, stream)?,
+                    k_norm: load_f32(gguf, &name("indexer.k_norm.weight"), dev, stream)?,
+                }),
+                _ => None,
+            },
         }),
         ffn_norm: if hc_on {
             empty()?
@@ -1697,7 +2108,8 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
                 }
             };
             FfnWeights::Moe {
-                router: load_bf16_exact(gguf, &name("ffn_gate_inp.weight"), dev, stream, config)?,
+                // An F32 router took ~35 us of a draft's ~620, a BF16 one ~8.
+                router: load_bf16_exact(gguf, &name("ffn_gate_inp.weight"), dev, stream, config, true)?,
                 gate_exps: experts("ffn_gate_exps.weight")?,
                 up_exps: experts("ffn_up_exps.weight")?,
                 down_exps: experts("ffn_down_exps.weight")?,
@@ -1711,17 +2123,18 @@ fn load_mtp_weights(gguf: &Arc<GgufFile>, config: &Config, dev: i32, stream: &St
             }
         },
         hc: if hc_on {
-            Some((load_hc_mix(gguf, &name("hc_attn"), dev, stream, config, true)?,
-                  load_hc_mix(gguf, &name("hc_ffn"), dev, stream, config, true)?))
+            Some((load_hc_mix(gguf, &name("hc_attn"), dev, stream, config, Inject::Bf16)?,
+                  load_hc_mix(gguf, &name("hc_ffn"), dev, stream, config, Inject::Bf16)?))
         } else {
             None
         },
         ple: None,
         ram_copies: Vec::new(),
         ffn_cpu: None,
+        pool: None,
     };
     let hc_head = if hc_on {
-        Some(load_hc_mix(gguf, &name("nextn.hc_head"), dev, stream, config, false)?)
+        Some(load_hc_mix(gguf, &name("nextn.hc_head"), dev, stream, config, Inject::None)?)
     } else {
         None
     };
@@ -2080,12 +2493,54 @@ fn load_packed(
     stream: &Stream,
     config: &Config,
 ) -> Result<GpuTensor> {
-    load_cached(gguf, name, device, stream, config, None, None)
+    load_cached(gguf, name, device, stream, config, None, None, 0)
 }
 
+/// The ranks of a layer's experts that another GPU keeps ([`PoolLayer`]),
+/// `pool` of them: the ones after those that fill the layer's own `slots`.
+fn pool_ranks(slots: usize, pool: usize) -> std::ops::Range<usize> {
+    let own = slots - expert_spares(slots);
+    own..own + pool
+}
+
+/// The part of a layer's routings to the experts in VRAM that the pool's are
+/// to get. Both GPUs then take about as long: what crosses the link costs the
+/// pool what the shared expert and the list cost the layer's own GPU.
+const POOL_SHARE: f32 = 0.5;
+
+/// Puts the `pool` experts the other GPU is to keep where [`pool_ranks`] takes
+/// them from, after the `own` ones of the layer's GPU. `order` ranks the
+/// experts by their `shares` of the layer's routings; of the first `own + pool`
+/// the pool gets the run of ranks whose shares come closest to POOL_SHARE of
+/// theirs all. With the least used of them it had a third of the routings, and
+/// the layer waited for its own GPU.
+fn rank_pool(order: &mut [usize], shares: &[f32], own: usize, pool: usize) {
+    let n = own + pool;
+    if pool == 0 || n > order.len() {
+        return;
+    }
+    let share = |r: &[usize]| r.iter().map(|&e| shares[e]).sum::<f32>();
+    let want = POOL_SHARE * share(&order[..n]);
+    // The share falls as the run moves down the ranks.
+    let mut got = share(&order[..pool]);
+    let mut from = 0;
+    while from < own {
+        let next = got - shares[order[from]] + shares[order[from + pool]];
+        if (next - want).abs() > (got - want).abs() {
+            break;
+        }
+        got = next;
+        from += 1;
+    }
+    order[from..n].rotate_left(pool);
+}
+
+/// `order` ranks an expert stack's experts: the first fill the `slots` VRAM
+/// slots, if given, and `pool` more are on another GPU ([`pool_ranks`]).
+#[allow(clippy::too_many_arguments)]
 fn load_cached(
     gguf: &Arc<GgufFile>, name: &str, device: i32, stream: &Stream,
-    config: &Config, slots: Option<usize>, order: Option<&[usize]>,
+    config: &Config, slots: Option<usize>, order: Option<&[usize]>, pool: usize,
 ) -> Result<GpuTensor> {
     let info = tensor_info(gguf, name, &config.arch_name)?;
 
@@ -2136,21 +2591,30 @@ fn load_cached(
             _ => (0..n_experts).collect(),
         };
         let expert = |e: usize| &bytes[e * expert_stride..(e + 1) * expert_stride];
+        let mut order = order;
+        let away: Vec<usize> = order.drain(pool_ranks(slots, pool)).collect();
+        // Slots left empty on both sides for the moves (expert_moves.rs).
+        let spare = expert_spares(slots);
+        let filled = slots - spare;
         let data = DeviceBuffer::<u8>::new(device, slots * expert_stride)?;
-        for (slot, &e) in order[..slots].iter().enumerate() {
+        for (slot, &e) in order[..filled].iter().enumerate() {
             data.copy_from_host_at(slot * expert_stride, expert(e), stream)?;
         }
-        let mut host = airun_cuda::PinnedBuffer::<u8>::new((n_experts - slots) * expert_stride).map_err(|e|
+        let host_slots = order.len() - filled + spare;
+        let mut host = airun_cuda::PinnedBuffer::<u8>::new(host_slots * expert_stride).map_err(|e|
             CoreError::Other(format!("cannot pin {} of host memory for the experts that do not fit in VRAM ({e}); \
                 raise --ram-reserve (in MiB) so they are read from the model file as they are routed, drop \
                 --no-disk-offload if given, or free RAM",
-                airun_cuda::human_bytes(((n_experts - slots) * expert_stride) as u64))))?;
-        for (i, &e) in order[slots..].iter().enumerate() {
+                airun_cuda::human_bytes((host_slots * expert_stride) as u64))))?;
+        for (i, &e) in order[filled..].iter().enumerate() {
             host.as_mut_slice()[i * expert_stride..(i + 1) * expert_stride].copy_from_slice(expert(e));
         }
         let mut place = vec![Ok(0); n_experts];
         for (i, &e) in order.iter().enumerate() {
-            place[e] = if i < slots { Ok(i) } else { Err(i - slots) };
+            place[e] = if i < filled { Ok(i) } else { Err(i - filled) };
+        }
+        for e in away {
+            place[e] = Err(AWAY);
         }
         let host_dev = host.device_ptr(device)? as u64;
         let m = MappedExperts {
@@ -2162,6 +2626,7 @@ fn load_cached(
             resident_mirror: RefCell::new(airun_cuda::PinnedBuffer::new(n_experts)?),
             place: RefCell::new(place),
             base: slots,
+            spare,
             loans: RefCell::new(Vec::new()),
             home: RefCell::new(vec![usize::MAX; n_experts]),
         };
@@ -2216,6 +2681,44 @@ fn load_cached(
         global_scale,
         expert_scale,
         ram: None,
+    })
+}
+
+/// Whether layer `l`'s expert stacks carry a scale per expert.
+pub fn expert_scales_in(gguf: &GgufFile, l: usize) -> bool {
+    ["gate", "up", "down"].iter().any(|k| {
+        let name = format!("blk.{l}.ffn_{k}_exps.weight");
+        gguf.tensor(&name).is_some_and(|t| expert_scales_of(gguf, &name, t.dims.last().map_or(0, |&d| d as usize))
+            .map_or(true, |s| s.is_some()))
+    })
+}
+
+/// Layer `l`'s `experts` on `device` (see [`PoolLayer`]).
+fn load_pool(gguf: &Arc<GgufFile>, l: usize, device: i32, stream: &Stream, experts: &[usize], n_experts: usize)
+    -> Result<PoolLayer> {
+    let one = |kind: &str| -> Result<(DeviceBuffer<u8>, DeviceBuffer<u64>)> {
+        let info = tensor_info(gguf, &format!("blk.{l}.ffn_{kind}_exps.weight"), "")?;
+        let bytes = gguf.tensor_bytes(info)?;
+        let stride = bytes.len() / n_experts;
+        let data = DeviceBuffer::<u8>::new(device, experts.len() * stride)?;
+        let mut table = vec![0u64; n_experts];
+        for (slot, &e) in experts.iter().enumerate() {
+            data.copy_from_host_at(slot * stride, &bytes[e * stride..(e + 1) * stride], stream)?;
+            table[e] = data.as_ptr() as u64 + (slot * stride) as u64;
+        }
+        Ok((data, DeviceBuffer::from_slice(device, &table, stream)?))
+    };
+    let (gate, up, down) = (one("gate")?, one("up")?, one("down")?);
+    let mut resident = vec![2u8; n_experts];
+    for &e in experts {
+        resident[e] = 1;
+    }
+    Ok(PoolLayer {
+        device,
+        n: experts.len(),
+        data: [gate.0, up.0, down.0],
+        table: [gate.1, up.1, down.1],
+        resident: DeviceBuffer::from_slice(device, &resident, stream)?,
     })
 }
 
@@ -2482,7 +2985,7 @@ fn requantize(gguf: &Arc<GgufFile>, info: &airun_gguf::TensorInfo, ty: airun_ggu
 /// hyper-connection, shared-expert and output projections) go to VRAM as
 /// Q6_K. Decode reads every one of them each token, so on a MoE whose
 /// experts mostly miss VRAM they are most of the GPU's bytes.
-fn dense_q6k(info: &airun_gguf::TensorInfo, n_experts: usize) -> bool {
+pub(crate) fn dense_q6k(info: &airun_gguf::TensorInfo, n_experts: usize) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("AIRUN_DENSE_Q6K").is_ok_and(|v| v.trim() == "1"))
         && info.ty == airun_gguf::GgmlType::Q8_0 && n_experts == 1 && info.dims.len() == 2
@@ -2513,6 +3016,19 @@ pub fn expert_ram() -> u64 {
         Some(mib) => mib << 20,
         None => EXPERT_RAM.load(std::sync::atomic::Ordering::Relaxed),
     }
+}
+
+/// Of `slots` VRAM slots a layer has for its experts, how many stay empty,
+/// with as many host copies, so that experts move while passes read them
+/// (expert_moves.rs). Each one a layer has under way needs a pair. Two were
+/// best in a replay of Qwen4 Flash-Next's routing: one lets too few moves run
+/// at once, three or four hold too many slots empty. AIRUN_EXPERT_SPARES sets
+/// it, 0 leaves the experts where the load put them.
+pub fn expert_spares(slots: usize) -> usize {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let n = N.get_or_init(|| std::env::var("AIRUN_EXPERT_SPARES").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(if slots >= 32 { 2 } else { 1 });
+    n.min(airun_cuda::hybrid::MOE_MOVE_RECS).min(slots.saturating_sub(1))
 }
 
 /// Whether experts that do not fit in VRAM live in mapped host memory (the

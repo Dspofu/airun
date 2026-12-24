@@ -70,6 +70,7 @@ struct Nvml {
     pcie_gen: Option<FnU32>,
     pcie_width: Option<FnU32>,
     pstate: Option<FnI32>,
+    display: Option<FnU32>,
     driver: Option<FnStr>,
 }
 
@@ -166,6 +167,7 @@ fn load() -> Option<Nvml> {
         pcie_gen: sym!(c"nvmlDeviceGetCurrPcieLinkGeneration", FnU32),
         pcie_width: sym!(c"nvmlDeviceGetCurrPcieLinkWidth", FnU32),
         pstate: sym!(c"nvmlDeviceGetPerformanceState", FnI32),
+        display: sym!(c"nvmlDeviceGetDisplayActive", FnU32),
         driver: sym!(c"nvmlSystemGetDriverVersion", FnStr),
     })
 }
@@ -187,6 +189,18 @@ pub fn driver_version() -> Option<String> {
     // SAFETY: `buf` holds as many bytes as passed.
     (unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } == SUCCESS)
         .then(|| unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+/// Whether a desktop has memory on the GPU at `pci_bus_id`, plugged into a
+/// monitor or not. None when NVML does not say.
+pub fn display_active(pci_bus_id: &str) -> Option<bool> {
+    let n = nvml()?;
+    let id = CString::new(pci_bus_id).ok()?;
+    let (mut dev, mut on): (Dev, u32) = (std::ptr::null_mut(), 0);
+    // SAFETY: `id` is NUL-terminated; `dev` and `on` are valid out-parameters
+    // (nvmlEnableState_t is an int-sized enum).
+    let ok = unsafe { (n.handle)(id.as_ptr(), &mut dev) == SUCCESS && n.display?(dev, &mut on) == SUCCESS };
+    ok.then_some(on != 0)
 }
 
 /// One reading of one GPU. A field is None where the card or driver does not

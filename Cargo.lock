@@ -59,6 +59,7 @@ dependencies = [
  "airun-cuda",
  "airun-gguf",
  "half",
+ "memmap2",
  "serde",
  "serde_json",
  "thiserror",

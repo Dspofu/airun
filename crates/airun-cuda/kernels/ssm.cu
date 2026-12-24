@@ -15,6 +15,7 @@
 // Matches `torch_recurrent_gated_delta_rule` in HuggingFace transformers.
 
 #include "airun.cuh"
+#include "vecdotq.cuh"
 
 // ---------------------------------------------------------------------------
 // Causal depthwise convolution
@@ -202,8 +203,428 @@ __global__ void delta_gates_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// A few tokens' queries, keys and values in one launch
+// ---------------------------------------------------------------------------
+
+// causal_conv1d_oop_kernel (with SiLU), the split of its rows into queries,
+// keys and values, l2norm_kernel on the first two and the queries' scale: seven
+// launches of a speculative verify, ~12 us a layer of mostly launch, in one.
+// The arithmetic and its order are theirs, so the results are bit-identical.
+// The history is only read. One block per head of a token, a thread a channel.
+__global__ void delta_inputs_kernel(
+    const float* __restrict__ x,        // [n_tokens][channels], as projected
+    const float* __restrict__ weight,   // [channels][kernel]
+    const float* __restrict__ state,    // [channels][kernel - 1]
+    float* __restrict__ q,              // [n_tokens][n_k_heads][head]
+    float* __restrict__ k,              // [n_tokens][n_k_heads][head]
+    float* __restrict__ v,              // [n_tokens][n_v_heads][head]
+    const int q_at, const int k_at, const int v_at,   // their first channel in a row of x
+    const int n_k_heads, const int n_v_heads,
+    const int channels, const int kernel,
+    const float eps, const float q_scale) {
+    AIRUN_PDL_WAIT();
+    extern __shared__ float shared[];
+    const int head = blockDim.x, t = blockIdx.y;
+    int h = blockIdx.x;
+    float* out = q;
+    int at = q_at, heads = n_k_heads;
+    if (h >= 2 * n_k_heads) { h -= 2 * n_k_heads; out = v; at = v_at; heads = n_v_heads; }
+    else if (h >= n_k_heads) { h -= n_k_heads; out = k; at = k_at; }
+    const bool unit = out != v, query = out == q;
+
+    const int c = at + h * head + threadIdx.x;
+    const int hist = kernel - 1;
+    const float* w = weight + (size_t)c * kernel;
+    const float* st = state + (size_t)c * hist;
+    float acc = 0.0f;
+    for (int i = 0; i < hist; ++i) {
+        const int src = t - hist + i;
+        acc = fmaf(w[i], src >= 0 ? x[(size_t)src * channels + c] : st[hist + src], acc);
+    }
+    acc = fmaf(w[hist], x[(size_t)t * channels + c], acc);
+    acc = acc / (1.0f + __expf(-acc));
+    if (unit) {
+        const float sumsq = block_reduce_sum(fmaf(acc, acc, 0.0f), shared);
+        __shared__ float inv;
+        if (threadIdx.x == 0) inv = rsqrtf(sumsq + eps);
+        __syncthreads();
+        acc *= inv;
+        if (query) acc *= q_scale;
+    }
+    out[((size_t)t * heads + h) * head + threadIdx.x] = acc;
+}
+
+// ---------------------------------------------------------------------------
 // The delta rule itself
 // ---------------------------------------------------------------------------
+
+// delta_inputs_kernel and delta_rule_reg_kernel (keep_state 0) of a few tokens
+// in one launch: a speculative verify's outputs from its projected rows, the
+// state left as it was, and the queries, keys and values the commit needs.
+//
+// The state S0 is read before the projections are there (AIRUN_PDL_WAIT), and
+// once: with F(j, t) the product of the decays after token j up to t, the rule
+// unrolls to
+//     S_t = F(-1, t) S0 + sum_{j <= t} F(j, t) k_j delta_j^T
+// so a column needs only S0^T k_j and S0^T q_j, one pass over it for all the
+// tokens, and the products of the tokens' keys and queries with each other.
+// Token after token, each took five barriers.
+//
+// One block per 64 value columns of a head, a warp 32 of them and 32 of the
+// state's 128 rows: all the blocks fit on a 36-SM GPU at once, the state in
+// their registers. Convolutions of 4 taps.
+//
+// LATE: the state may lack the updates of up to that many accepted tokens,
+// which wait in the layer's DeltaLate. They count like tokens before the
+// verify's, with updates that are known; the verify leaves its own behind them,
+// where delta_accept_kernel only has to count them. Written into the states at
+// every step, whole each time, they took a third as long as Qwen4 Flash-Next's
+// output matrix; a state read is all that a verify itself costs.
+#define DELTA_VERIFY_COLS 64
+#define DELTA_VERIFY_HEAD 128
+#define DELTA_VERIFY_TAPS 4
+#define DELTA_LATE 16                      // tokens held at most when a verify starts
+#define DELTA_LATE_ROOM (DELTA_LATE + 8)   // and room for those of the verify
+
+// The first `held` tokens of each: [DELTA_LATE_ROOM][n_k_heads][128] keys,
+// [..][n_v_heads][128] deltas, [..][n_v_heads] decays.
+struct DeltaLate {
+    const unsigned int* held;
+    float* k;
+    float* delta;
+    float* decay;
+};
+
+// The decays after each of the first `held` tokens of a value head, one a
+// lane, and in `all` the product of all of them.
+__device__ __forceinline__ float late_decays(const float* decay, const int n_v_heads, const int vh, const int held, float& all) {
+    const int lane = threadIdx.x & 31;
+    const float d = lane < held ? decay[(size_t)lane * n_v_heads + vh] : 1.0f;
+    float after = __shfl_down_sync(0xffffffffu, d, 1);
+    if (lane == 31) after = 1.0f;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const float up = __shfl_down_sync(0xffffffffu, after, o);
+        if (lane + o < 32) after *= up;
+    }
+    all = __shfl_sync(0xffffffffu, d * after, 0);
+    return after;
+}
+
+template <int NT, int LATE>
+__global__ __launch_bounds__(256, 3) void delta_verify_kernel(
+    const float* __restrict__ state,    // [n_v_heads][128][128]
+    const float* __restrict__ x,        // [n_tokens][channels], as projected
+    const float* __restrict__ weight,   // [channels][4]
+    const float* __restrict__ hist,     // [channels][3]
+    const float* __restrict__ decay,    // [n_tokens][n_v_heads]
+    const float* __restrict__ beta,     // [n_tokens][n_v_heads]
+    float* __restrict__ q,              // [n_tokens][n_k_heads][128]
+    float* __restrict__ k,              // [n_tokens][n_k_heads][128]
+    float* __restrict__ v,              // [n_tokens][n_v_heads][128]
+    float* __restrict__ out,            // [n_tokens][n_v_heads][128]
+    const DeltaLate late,               // instead of q, k and v
+    const int q_at, const int k_at, const int v_at, const int n_tokens, const int n_k_heads, const int n_v_heads,
+    const int channels, const float eps, const float q_scale) {
+    constexpr int H = DELTA_VERIFY_HEAD, HIST = DELTA_VERIFY_TAPS - 1, COLS = DELTA_VERIFY_COLS, SLICE = 32;
+    const int vh = blockIdx.x, kh = vh % n_k_heads, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int col0 = blockIdx.y * COLS, slice = warp & 3, at = (warp >> 2) * 32 + lane;
+    // Half of the threads have a query channel each, half a key's; and all of
+    // them a value column of one token (of two, past four tokens).
+    const bool is_q = tid < H;
+    const int c = (is_q ? q_at : k_at) + kh * H + (tid & (H - 1));
+    const int vc = v_at + vh * H + col0 + tid % COLS;
+    float s[SLICE];
+    const float* S = state + (size_t)vh * H * H + col0 + at;
+#pragma unroll
+    for (int i = 0; i < SLICE; ++i) s[i] = S[(slice * SLICE + i) * H];
+    const float4 w = ((const float4*)weight)[c], vw = ((const float4*)weight)[vc];
+    float h[HIST], vhist[HIST];
+#pragma unroll
+    for (int i = 0; i < HIST; ++i) {
+        h[i] = hist[(size_t)c * HIST + i];
+        vhist[i] = hist[(size_t)vc * HIST + i];
+    }
+    // Of the late tokens a thread has every other's key channel, every fourth's
+    // delta, and a lane's decays.
+    constexpr int KEYS = LATE / 2, DELTAS = LATE / 4;
+    const int half = tid / H;
+    int held = 0;
+    float late_k[KEYS + 1], late_d[DELTAS + 1], after = 1.0f, all_late = 1.0f;
+    if (LATE > 0) {
+        held = (int)*late.held;
+#pragma unroll
+        for (int i = 0; i < KEYS; ++i) {
+            const int j = 2 * i + half;
+            late_k[i] = j < held ? late.k[(size_t)(j * n_k_heads + kh) * H + (tid & (H - 1))] : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < DELTAS; ++i) {
+            const int j = 4 * i + slice;
+            late_d[i] = j < held ? late.delta[(size_t)(j * n_v_heads + vh) * H + col0 + at] : 0.0f;
+        }
+        after = late_decays(late.decay, n_v_heads, vh, held, all_late);
+        after = __shfl_sync(0xffffffffu, after, lane % (LATE > 0 ? LATE : 1));
+    }
+    AIRUN_PDL_WAIT();
+
+    __shared__ float qk[NT][2 * H];
+    __shared__ float vs[NT][COLS];
+    __shared__ float part[2 * NT * NT][H / 32];
+    __shared__ float m[2 * NT][4][COLS];
+    __shared__ float late_w[2 * NT][LATE + 1];
+    const auto silu = [](const float a) { return a / (1.0f + __expf(-a)); };
+    const auto conv = [](const float4 w, const float a, const float b, const float c, const float d) {
+        return fmaf(w.w, d, fmaf(w.z, c, fmaf(w.y, b, fmaf(w.x, a, 0.0f))));
+    };
+    {
+        float y[NT + HIST];
+#pragma unroll
+        for (int i = 0; i < HIST; ++i) y[i] = h[i];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) y[HIST + t] = t < n_tokens ? x[(size_t)t * channels + c] : 0.0f;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) y[t] = silu(conv(w, y[t], y[t + 1], y[t + 2], y[t + 3]));
+#pragma unroll
+        for (int t0 = 0; t0 < NT; t0 += 256 / COLS) {
+            const int t = t0 + tid / COLS;
+            if (t >= n_tokens) continue;
+            float u[DELTA_VERIFY_TAPS];
+#pragma unroll
+            for (int i = 0; i < DELTA_VERIFY_TAPS; ++i) {
+                const int src = t - HIST + i;
+                u[i] = src >= 0 ? x[(size_t)src * channels + vc] : src == -1 ? vhist[2] : src == -2 ? vhist[1] : vhist[0];
+            }
+            const float a = silu(conv(vw, u[0], u[1], u[2], u[3]));
+            vs[t][tid % COLS] = a;
+            if (LATE == 0) v[(size_t)(t * n_v_heads + vh) * H + col0 + tid % COLS] = a;
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float ss = warp_reduce_sum(y[t] * y[t]);
+            if (lane == 0) qk[t][warp] = ss;
+        }
+        __syncthreads();
+        float inv[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float* p = qk[t] + (is_q ? 0 : H / 32);
+            inv[t] = rsqrtf(((p[0] + p[1]) + (p[2] + p[3])) + eps);
+        }
+        __syncthreads();
+        const bool keeps = vh < n_k_heads && blockIdx.y == 0;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float a = y[t] * inv[t] * (is_q ? q_scale : 1.0f);
+            qk[t][tid] = a;
+            if (!keeps || t >= n_tokens) continue;
+            if (LATE == 0) (is_q ? q : k)[(size_t)(t * n_k_heads + kh) * H + (tid & (H - 1))] = a;
+            else if (!is_q) late.k[(size_t)((held + t) * n_k_heads + kh) * H + (tid & (H - 1))] = a;
+        }
+        __syncthreads();
+    }
+
+    // The state's columns times every token's query, then every key.
+    float mem[2 * NT];
+#pragma unroll
+    for (int t = 0; t < 2 * NT; ++t) {
+        const float* p = qk[t % NT] + (t < NT ? 0 : H) + slice * SLICE;
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < SLICE; ++i) a = fmaf(s[i], p[i], a);
+        mem[t] = a;
+    }
+    // Keys and queries times the keys before (and, for a query, of) their token.
+    {
+        float acc[NT * NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[t * NT + j] = j <= t ? qk[t][tid] * qk[j][H + (tid & (H - 1))] : 0.0f;
+        constexpr int N = NT * NT < 32 ? NT * NT : 32;
+#pragma unroll
+        for (int g = 0; g < NT * NT; g += N) {
+            const float a = lane_sums<N, 32>(acc + g);
+            if (lane < N) part[(is_q ? 0 : NT * NT) + g + lane][slice] = a;
+        }
+    }
+    if (LATE > 0) {
+        // And times the late tokens' keys, whose deltas that adds to the
+        // state's part: first a warp's channels, then the four warps', then
+        // the columns. m holds the warps' sums meanwhile.
+        constexpr int SUMS = 2 * NT * KEYS, N = SUMS < 32 ? (SUMS > 0 ? SUMS : 1) : 32;
+        float* sums = &m[0][0][0];
+#pragma unroll
+        for (int g = 0; g < SUMS; g += N) {
+            float acc[N];
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                const int t = (g + i) / (KEYS > 0 ? KEYS : 1);
+                acc[i] = qk[t % NT][(t < NT ? 0 : H) + (tid & (H - 1))] * late_k[(g + i) % (KEYS > 0 ? KEYS : 1)];
+            }
+            const float a = lane_sums<N, 32>(acc);
+            if (lane < N) sums[(half * SUMS + g + lane) * 4 + slice] = a;
+        }
+        __syncthreads();
+        if (tid < 2 * NT * LATE) {
+            const int j = tid % (LATE > 0 ? LATE : 1), t = tid / (LATE > 0 ? LATE : 1);
+            const float* p = sums + ((j & 1) * SUMS + t * KEYS + j / 2) * 4;
+            late_w[t][j] = after * ((p[0] + p[1]) + (p[2] + p[3]));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 2 * NT; ++t) {
+            mem[t] *= all_late;
+#pragma unroll
+            for (int i = 0; i < DELTAS; ++i) mem[t] = fmaf(late_w[t][4 * i + slice], late_d[i], mem[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 2 * NT; ++t) m[t][slice][at] = mem[t];
+    __syncthreads();
+
+    if (slice != 0) return;
+    const auto sum4 = [](const float a, const float b, const float c, const float d) { return (a + b) + (c + d); };
+    const auto dot = [&](const int of, const int t, const int j) {
+        const float* p = part[of * NT * NT + t * NT + j];
+        return sum4(p[0], p[1], p[2], p[3]);
+    };
+    const auto read = [&](const int i) { return sum4(m[i][0][at], m[i][1][at], m[i][2][at], m[i][3][at]); };
+    float delta[NT], f[NT], all = 1.0f;   // f[j]: the decays after token j
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t >= n_tokens) break;
+        const float d = decay[(size_t)t * n_v_heads + vh], b = beta[(size_t)t * n_v_heads + vh];
+        all *= d;
+        float mem = all * read(NT + t);
+#pragma unroll
+        for (int j = 0; j < t; ++j) {
+            f[j] *= d;
+            mem = fmaf(f[j] * dot(1, t, j), delta[j], mem);
+        }
+        delta[t] = (vs[t][at] - mem) * b;
+        if (LATE > 0) {
+            late.delta[(size_t)((held + t) * n_v_heads + vh) * H + col0 + at] = delta[t];
+            if (col0 + at == 0) late.decay[(size_t)(held + t) * n_v_heads + vh] = d;
+        }
+        f[t] = 1.0f;
+        float o = all * read(t);
+#pragma unroll
+        for (int j = 0; j <= t; ++j) o = fmaf(f[j] * dot(0, t, j), delta[j], o);
+        out[(size_t)(t * n_v_heads + vh) * H + col0 + at] = o;
+    }
+}
+
+// What the kernels over every layer at once read of one.
+struct DeltaLayer {
+    float* state;       // [n_v_heads][128][128]
+    float* hist;        // [channels][3]
+    const float* raw;   // the verify's rows, [n_tokens][channels]
+    DeltaLate late;     // each with the same `held`
+};
+
+// The first n tokens of a verify are accepted: every layer's convolution
+// history goes on over them, and their updates count.
+__global__ void delta_accept_kernel(const DeltaLayer* __restrict__ layers, unsigned int* __restrict__ held, const int n,
+                                    const int channels) {
+    AIRUN_PDL_WAIT();
+    constexpr int HIST = DELTA_VERIFY_TAPS - 1;
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) *held += (unsigned)n;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const DeltaLayer l = layers[blockIdx.y];
+    float* h = l.hist + (size_t)c * HIST;
+    float next[HIST];
+#pragma unroll
+    for (int i = 0; i < HIST; ++i) {
+        const int src = n - HIST + i;
+        next[i] = src >= 0 ? l.raw[(size_t)src * channels + c] : h[HIST + src];
+    }
+#pragma unroll
+    for (int i = 0; i < HIST; ++i) h[i] = next[i];
+}
+
+// The late updates of every layer into its state. A block takes 64 columns of
+// a head, a thread 32 rows of one, as in the verify.
+__global__ __launch_bounds__(256, 4) void delta_settle_kernel(const DeltaLayer* __restrict__ layers,
+    const unsigned int* __restrict__ held_at, const int n_k_heads, const int n_v_heads) {
+    AIRUN_PDL_WAIT();
+    constexpr int H = DELTA_VERIFY_HEAD, SLICE = 32;
+    const int held = min((int)*held_at, DELTA_LATE_ROOM);
+    if (held == 0) return;
+    const DeltaLayer l = layers[blockIdx.z];
+    const int vh = blockIdx.x, kh = vh % n_k_heads, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, slice = warp & 3;
+    const int col = blockIdx.y * DELTA_VERIFY_COLS + (warp >> 2) * 32 + lane;
+    __shared__ float decays[32];
+    __shared__ float4 keys[DELTA_LATE_ROOM][H / 4];   // times the decays after them
+    float* S = l.state + (size_t)vh * H * H + (size_t)slice * SLICE * H + col;
+    float s[SLICE], all;
+#pragma unroll
+    for (int i = 0; i < SLICE; ++i) s[i] = S[i * H];
+    const float after = late_decays(l.late.decay, n_v_heads, vh, held, all);
+    if (warp == 0) decays[lane] = after;
+    __syncthreads();
+    for (int i = tid; i < held * (H / 4); i += blockDim.x) {
+        const int j = i / (H / 4), at = i % (H / 4);
+        const float4 a = ((const float4*)(l.late.k + (size_t)(j * n_k_heads + kh) * H))[at];
+        const float f = decays[j];
+        keys[j][at] = make_float4(a.x * f, a.y * f, a.z * f, a.w * f);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < SLICE; ++i) s[i] *= all;
+    for (int j = 0; j < held; ++j) {
+        const float d = l.late.delta[(size_t)(j * n_v_heads + vh) * H + col];
+#pragma unroll
+        for (int i = 0; i < SLICE; i += 4) {
+            const float4 a = keys[j][(slice * SLICE + i) / 4];
+            s[i] = fmaf(a.x, d, s[i]);
+            s[i + 1] = fmaf(a.y, d, s[i + 1]);
+            s[i + 2] = fmaf(a.z, d, s[i + 2]);
+            s[i + 3] = fmaf(a.w, d, s[i + 3]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < SLICE; ++i) S[i * H] = s[i];
+}
+
+// Leaves value `at` of a row of Q8 activation blocks (quantize_act_kernel's);
+// a warp has a block's.
+__device__ __forceinline__ void q8a_store(block_q8a* q8, const size_t at, const float v) {
+    const int lane = threadIdx.x & 31;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float dq = amax / 127.0f, id = dq > 0.0f ? 1.0f / dq : 0.0f;
+    const int qi = __float2int_rn(v * id);
+    int sum = qi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    block_q8a* o = q8 + at / 32;
+    o->qs[lane] = (int8_t)qi;
+    if (lane == 0) o->ds = __floats2half2_rn(dq, dq * (float)sum);
+}
+
+// rmsnorm_gated_kernel (the norm first) that leaves its rows as Q8 activation
+// blocks for the output projection, and as floats in x. n a multiple of 32.
+__global__ void rmsnorm_gated_q8_kernel(
+    float* __restrict__ x, block_q8a* __restrict__ q8, const float* __restrict__ weight, const float* __restrict__ gate,
+    const int n, const float eps, const int sigmoid_gate) {
+    const float w = weight[threadIdx.x];
+    AIRUN_PDL_WAIT();
+    extern __shared__ float shared[];
+    __shared__ float inv;
+    const size_t at = (size_t)blockIdx.x * n + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const float a = x[at], g = gate[at];
+    const float ss = block_reduce_sum(a * a, shared);
+    if (threadIdx.x == 0) inv = rsqrtf(ss / (float)n + eps);
+    __syncthreads();
+    const float sg = 1.0f / (1.0f + __expf(-g));
+    const float v = a * inv * w * (sigmoid_gate ? sg : g * sg);
+    x[at] = v;
+    q8a_store(q8, at, v);
+}
 
 // One block per v-head; the token loop is inside because the recurrence is
 // strictly sequential.
@@ -607,6 +1028,15 @@ __global__ void sigmoid_gate_kernel(
     out[i] *= 1.0f / (1.0f + __expf(-gate[i]));
 }
 
+// The same for rows of n values whose gates start step floats apart, leaving
+// the Q8 activation blocks of the product that reads them; x stays as it is.
+__global__ void sigmoid_gate_q8_kernel(
+    const float* __restrict__ x, const float* __restrict__ gate, block_q8a* __restrict__ q8, const int n, const int step) {
+    AIRUN_PDL_WAIT();
+    const size_t at = (size_t)blockIdx.x * n + threadIdx.x;
+    q8a_store(q8, at, x[at] * (1.0f / (1.0f + __expf(-gate[(size_t)blockIdx.x * step + threadIdx.x]))));
+}
+
 // Extracts q, k and v from a delta-net projection grouped by key head.
 //
 // HuggingFace views this projection as [k_head][q | k | v...], so one key head's
@@ -719,6 +1149,82 @@ airun_status airun_conv_state_push(const void* x, void* state, int32_t n_tokens,
     if (kernel < 1 || kernel > 8) return AIRUN_ERR_BAD_ARG;
     conv_state_push_kernel<<<(channels + 255) / 256, 256, 0, stream>>>(
         (const float*)x, (float*)state, n_tokens, channels, kernel);
+    AIRUN_CHECK_LAUNCH();
+}
+
+airun_status airun_delta_inputs(const void* x, const void* weight, const void* state, void* q, void* k, void* v,
+                                int32_t q_at, int32_t k_at, int32_t v_at, int32_t n_tokens, int32_t n_k_heads,
+                                int32_t n_v_heads, int32_t head, int32_t channels, int32_t kernel, float eps,
+                                float q_scale, cudaStream_t stream) {
+    if (n_tokens <= 0) return AIRUN_OK;
+    if (kernel < 1 || kernel > 8 || head % 32 != 0 || head <= 0 || head > 1024 || n_k_heads <= 0
+        || n_v_heads <= 0) return AIRUN_ERR_BAD_ARG;
+    delta_inputs_kernel<<<dim3(2 * n_k_heads + n_v_heads, n_tokens), head, head / 32 * sizeof(float), stream>>>(
+        (const float*)x, (const float*)weight, (const float*)state, (float*)q, (float*)k, (float*)v, q_at, k_at, v_at,
+        n_k_heads, n_v_heads, channels, kernel, eps, q_scale);
+    AIRUN_CHECK_LAUNCH();
+}
+
+// 1 when airun_delta_verify takes these shapes.
+int32_t airun_delta_verify_takes(int32_t n_tokens, int32_t n_k_heads, int32_t n_v_heads, int32_t head_k, int32_t head_v,
+                                 int32_t taps) {
+    return n_tokens >= 1 && n_tokens <= 8 && n_k_heads > 0 && n_v_heads > 0 && n_v_heads % n_k_heads == 0
+        && head_k == DELTA_VERIFY_HEAD && head_v == DELTA_VERIFY_HEAD && taps == DELTA_VERIFY_TAPS;
+}
+
+// late: null, or where the layer's late updates are; q, k and v are not written then.
+airun_status airun_delta_verify(const void* state, const void* x, const void* weight, const void* hist, const void* decay,
+                                const void* beta, void* q, void* k, void* v, void* out, const DeltaLate* late, int32_t q_at,
+                                int32_t k_at, int32_t v_at, int32_t n_tokens, int32_t n_k_heads, int32_t n_v_heads, float eps,
+                                float q_scale, cudaStream_t stream) {
+    if (!airun_delta_verify_takes(n_tokens, n_k_heads, n_v_heads, DELTA_VERIFY_HEAD, DELTA_VERIFY_HEAD, DELTA_VERIFY_TAPS)
+        || ((uintptr_t)weight & 15) != 0) return AIRUN_ERR_BAD_ARG;
+    const dim3 grid(n_v_heads, DELTA_VERIFY_HEAD / DELTA_VERIFY_COLS);
+#define VERIFY(NT, LATE) delta_verify_kernel<NT, LATE><<<grid, 256, 0, stream>>>((const float*)state, (const float*)x, \
+        (const float*)weight, (const float*)hist, (const float*)decay, (const float*)beta, (float*)q, (float*)k, \
+        (float*)v, (float*)out, late ? *late : DeltaLate{}, q_at, k_at, v_at, n_tokens, n_k_heads, n_v_heads, \
+        (2 * n_k_heads + n_v_heads) * DELTA_VERIFY_HEAD, eps, q_scale)
+#define VERIFIES(LATE) \
+    if (n_tokens == 1) VERIFY(1, LATE); else if (n_tokens == 2) VERIFY(2, LATE); \
+    else if (n_tokens <= 4) VERIFY(4, LATE); else VERIFY(8, LATE)
+    if (late) { VERIFIES(DELTA_LATE); } else { VERIFIES(0); }
+#undef VERIFIES
+#undef VERIFY
+    AIRUN_CHECK_LAUNCH();
+}
+
+int32_t airun_delta_late(int32_t* room) {
+    *room = DELTA_LATE_ROOM;
+    return DELTA_LATE;
+}
+
+// layers: DeltaLayer [n_layers] on the GPU, all with `held`.
+airun_status airun_delta_accept(const void* layers, int32_t n_layers, void* held, int32_t n, int32_t channels,
+                                cudaStream_t stream) {
+    if (n_layers <= 0 || n <= 0 || channels <= 0) return AIRUN_OK;
+    if (n > DELTA_LATE_ROOM - DELTA_LATE) return AIRUN_ERR_BAD_ARG;
+    delta_accept_kernel<<<dim3((channels + 255) / 256, n_layers), 256, 0, stream>>>((const DeltaLayer*)layers,
+        (unsigned int*)held, n, channels);
+    AIRUN_CHECK_LAUNCH();
+}
+
+airun_status airun_delta_settle(const void* layers, int32_t n_layers, void* held, int32_t n_k_heads, int32_t n_v_heads,
+                                cudaStream_t stream) {
+    if (n_layers <= 0) return AIRUN_OK;
+    if (n_k_heads <= 0 || n_v_heads <= 0 || n_v_heads % n_k_heads != 0) return AIRUN_ERR_BAD_ARG;
+    const dim3 grid(n_v_heads, DELTA_VERIFY_HEAD / DELTA_VERIFY_COLS, n_layers);
+    delta_settle_kernel<<<grid, 256, 0, stream>>>((const DeltaLayer*)layers, (const unsigned int*)held, n_k_heads, n_v_heads);
+    const cudaError_t e = cudaMemsetAsync(held, 0, sizeof(unsigned int), stream);
+    if (e != cudaSuccess) return (airun_status)e;
+    AIRUN_CHECK_LAUNCH();
+}
+
+airun_status airun_rmsnorm_gated_q8(void* x, void* q8, const void* weight, const void* gate, int32_t n, int32_t rows,
+                                    float eps, int32_t sigmoid_gate, cudaStream_t stream) {
+    if (n <= 0 || rows <= 0) return AIRUN_OK;
+    if (n % 32 != 0 || n > 1024) return AIRUN_ERR_BAD_ARG;
+    rmsnorm_gated_q8_kernel<<<rows, n, n / 32 * sizeof(float), stream>>>((float*)x, (block_q8a*)q8, (const float*)weight,
+        (const float*)gate, n, eps, sigmoid_gate);
     AIRUN_CHECK_LAUNCH();
 }
 
@@ -874,6 +1380,14 @@ airun_status airun_sigmoid_gate(void* out, const void* gate, int64_t n, cudaStre
     const int threads = 256;
     sigmoid_gate_kernel<<<(unsigned)((n + threads - 1) / threads), threads, 0, stream>>>(
         (float*)out, (const float*)gate, n);
+    AIRUN_CHECK_LAUNCH();
+}
+
+airun_status airun_sigmoid_gate_q8(const void* x, const void* gate, void* q8, int32_t n, int32_t step, int32_t rows,
+                                   cudaStream_t stream) {
+    if (n <= 0 || rows <= 0) return AIRUN_OK;
+    if (n % 32 != 0 || n > 1024 || step < n) return AIRUN_ERR_BAD_ARG;
+    sigmoid_gate_q8_kernel<<<rows, n, 0, stream>>>((const float*)x, (const float*)gate, (block_q8a*)q8, n, step);
     AIRUN_CHECK_LAUNCH();
 }
 

@@ -19,8 +19,41 @@ use airun_cuda::qsa;
 #[path = "spec.rs"]
 mod spec;
 pub use spec::rows_draft_fixed;
+#[path = "draft_pace.rs"]
+mod draft_pace;
+#[path = "draft_words.rs"]
+mod draft_words;
 #[path = "kv_loan.rs"]
 mod kv_loan;
+
+#[path = "expert_moves.rs"]
+mod expert_moves;
+#[path = "expert_pool.rs"]
+mod expert_pool;
+#[path = "pool_prompt.rs"]
+mod pool_prompt;
+#[path = "index_share.rs"]
+mod index_share;
+#[path = "pool_ahead.rs"]
+mod pool_ahead;
+#[path = "ple_share.rs"]
+mod ple_share;
+#[path = "delta_late.rs"]
+mod delta_late;
+#[path = "l2_ahead.rs"]
+mod l2_ahead;
+#[path = "moe_few.rs"]
+mod moe_few;
+#[path = "head_share.rs"]
+mod head_share;
+#[path = "spare_vram.rs"]
+mod spare_vram;
+pub use head_share::head_share_bytes;
+pub use index_share::index_share_bytes;
+pub use ple_share::ple_share_bytes;
+pub use delta_late::late_state_bytes;
+pub use pool_ahead::pool_ahead_bytes;
+pub use pool_prompt::pool_home_bytes;
 pub use spec::RowsVerify;
 
 /// What a layer carries from one token to the next.
@@ -204,13 +237,25 @@ impl StateBuf<'_> {
     }
 }
 
+/// Which of a pass's tokens a block computes an output for. The others only
+/// leave their keys and values in its cache, which is all the MTP head needs
+/// of a prompt, and of the tokens a verify accepted before the last one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rows {
+    All,
+    /// The last token's output, as row 0.
+    Last,
+    None,
+}
+
 /// A sparse attention layer's indexer keys (see airun_cuda::qsa).
 struct QsaCache {
     /// Raw keys of the newest tokens, [QSA_RING + batch][dim] f16.
     ring: DeviceBuffer<u16>,
     ring_len: usize,
-    /// One pooled key per complete block, [ctx / ratio][dim].
-    pooled: DeviceBuffer<f32>,
+    /// One pooled f16 key per complete block, in runs of blocks
+    /// (qsa::pooled_len).
+    pooled: DeviceBuffer<u16>,
     ratio: usize,
 }
 
@@ -223,7 +268,7 @@ impl QsaCache {
         Ok(Some(QsaCache {
             ring: DeviceBuffer::zeroed(dev, (QSA_RING + b) * dim, stream)?,
             ring_len: QSA_RING + b,
-            pooled: DeviceBuffer::zeroed(dev, ctx / ratio * dim, stream)?,
+            pooled: DeviceBuffer::zeroed(dev, qsa::pooled_len(ctx / ratio, dim), stream)?,
             ratio,
         }))
     }
@@ -240,19 +285,23 @@ const QSA_LIST_MIN_TOKENS: usize = 64;
 
 /// Indexer scratch for the sparse attention layers of one device.
 struct QsaScratch {
-    /// Indexer queries [b][heads][dim] and raw keys [b][dim].
+    /// The most queries of a pass; past them it attends densely.
+    rows: usize,
+    /// Indexer queries [rows][heads][dim] and raw keys [b][dim].
     q: DeviceBuffer<f32>,
     k: DeviceBuffer<f32>,
-    /// Block scores, [QSA_GROUP][max_blocks].
+    /// Block scores, [QSA_GROUP][stride] (qsa::score_stride).
     scores: DeviceBuffer<f32>,
-    max_blocks: usize,
+    stride: usize,
     /// Decode: [count - 1, cells...], what qsa::attention (or
     /// attention_split_sel) reads.
     list: DeviceBuffer<i32>,
-    /// Batches: [b][words] bits of the cells each query sees, or each
+    /// Batches: [rows][words] bits of the cells each query sees, or each
     /// query's cell list as for `list` (qsa::attention).
     mask: DeviceBuffer<u32>,
     words: usize,
+    /// Of qsa::Inputs, where no other GPU is asked.
+    counts: DeviceBuffer<u32>,
 }
 
 /// Scratch buffers only hybrid models need.
@@ -282,8 +331,44 @@ struct HcScratch {
     /// Stream weights for the combine after the block, [b][hc]; after a fused
     /// mix (Runtime::hc_mix), each stream's share of them, [b][hc][hc].
     inject: DeviceBuffer<f32>,
+    /// The shares of a mix of a few tokens before a feed-forward: the kernel
+    /// that writes a mix's shares is the one that reads those of the mix
+    /// before it, so the two take turns with `inject`.
+    inject_ffn: DeviceBuffer<f32>,
+    /// A block's output that the next mix adds to the streams.
+    pending: std::cell::Cell<Option<Pending>>,
     /// On the device that runs the PLE layer.
     ple: Option<PleScratch>,
+}
+
+/// How a mix left the stream weights of the combine after its block.
+#[derive(Clone, Copy, PartialEq)]
+enum Mixed {
+    /// One a stream, in HcScratch::inject.
+    Whole,
+    /// Each stream's share of every one, in the same place.
+    Shares,
+    /// The shares, by the kernels of kernels/hc_mix.cu: the next mix may do
+    /// the combine. `ffn`: in HcScratch::inject_ffn.
+    Few { ffn: bool },
+}
+
+/// The combine a mix of a few tokens still has to do: `n` rows in xb2, and
+/// `more` rows to add to those.
+#[derive(Clone, Copy)]
+struct Pending {
+    n: usize,
+    more: moe_few::More,
+    ffn: bool,
+}
+
+// SAFETY: addresses of VRAM the runtime that holds this owns, too.
+unsafe impl Send for Pending {}
+
+impl HcScratch {
+    fn shares(&self, ffn: bool) -> &DeviceBuffer<f32> {
+        if ffn { &self.inject_ffn } else { &self.inject }
+    }
 }
 
 struct PleScratch {
@@ -314,6 +399,9 @@ struct MoeScratch {
     weights: DeviceBuffer<f32>,
     h: DeviceBuffer<f32>,
     shared_logit: DeviceBuffer<f32>,
+    /// The shared expert's rows when it runs beside the routed ones (a pass
+    /// whose host-side experts the CPU multiplies).
+    shared_out: Option<DeviceBuffer<f32>>,
     /// int8 activations for the decode's integer expert kernels
     /// (hybrid::moe_q8_scratch_bytes).
     q8: DeviceBuffer<u8>,
@@ -329,26 +417,18 @@ struct MoeScratch {
     /// Milliseconds spent waiting for routing results and reading misses.
     timing: std::cell::Cell<(f64, f64)>,
     /// With mapped experts: per local MoE layer, how often each expert was
-    /// routed to since the last rebalance (u32 on the device) ...
+    /// routed to since the last pass's copy (u32 on the device) ...
     counts: Option<DeviceBuffer<u32>>,
-    /// ... the decayed history the rebalance ranks by ...
-    scores: std::cell::RefCell<Vec<f32>>,
-    /// ... one expert's worth of VRAM to swap through ...
-    staging: Option<DeviceBuffer<u8>>,
-    /// ... and the batch's host-side experts copied into VRAM before the
-    /// expert kernels run: gate, up and down areas of STAGE_CAP experts, the
-    /// per-id staging index, the staged experts and their count.
+    /// ... those copies, a prompt's kept apart (see `CountFlush`) ...
+    flush: Option<std::cell::RefCell<CountFlush>>,
+    /// ... the experts on their way between RAM and VRAM (expert_moves.rs) ...
+    moves: Option<std::cell::RefCell<expert_moves::ExpertMoves>>,
+    /// ... the batch's host-side experts copied into VRAM before the expert
+    /// kernels run: gate, up and down areas of STAGE_CAP experts, the per-id
+    /// staging index, the staged experts and their count ...
     stage: Option<([DeviceBuffer<u8>; 3], DeviceBuffer<i32>, DeviceBuffer<i32>, DeviceBuffer<i32>)>,
     /// ... and the routed experts found in VRAM vs in host memory.
     mapped_hits: std::cell::Cell<(u64, u64)>,
-    /// ... the counts of prompt passes, kept out of `scores` (see
-    /// `CountFlush`) ...
-    flush: Option<std::cell::RefCell<CountFlush>>,
-    /// ... and what a swap costs: ns per byte of the expert moved in, from
-    /// the link's measured copy speed until the swaps time themselves (and
-    /// whether they have), and the two events that time them.
-    link_ns: std::cell::Cell<Option<(f64, bool)>>,
-    swap_events: Option<(airun_cuda::Event, airun_cuda::Event)>,
     /// Expert-major batches (see hybrid::moe_grouped): per-expert counts,
     /// offsets, the sorted pairs, and per-pair down projections.
     /// (counts, offsets, perm, ypair, fp16 activations) of the expert-major batch path.
@@ -367,19 +447,20 @@ struct MoeScratch {
     /// With mapped experts: a decode token's host-side experts multiplied on
     /// the CPU (moe_cpu.rs) instead of copied into `stage`.
     cpu: Option<crate::moe_cpu::CpuExperts>,
+    /// ... and what its passes of a few tokens need besides (moe_few.rs).
+    few: Option<moe_few::MoeFew>,
 }
 
-/// Routing counts copied out of a GPU's `counts` at the edges of each prompt
-/// pass, so a rebalance tells the prompt's routing (into the profile and the
-/// hit rate only) from the decode's (also into `scores`). The copies are
-/// queued on the GPU's stream and read after the rebalance's synchronization:
+/// Routing counts copied out of a GPU's `counts` after each pass, so a prompt's
+/// routing (into the profile and the hit rate only) stays apart from the
+/// decode's (also into the scores the expert moves are chosen by). The copies
+/// are queued on the GPU's stream and read once a decode pass has ended:
 /// successive prompt chunks still overlap across GPUs.
 ///
 /// A prompt routes unlike the reply that follows it (2.5k tokens of code on
 /// Qwen4-35B-A3B NVFP4 took the decode's misses from ~7% to 11-15%), and its
 /// counts, a few hundred routings an expert, outweighed the decode's for
-/// dozens of rebalances: the first decode windows chose ~900 swaps, which on
-/// a GPU with a PCIe x1 link held decode at ~25 tok/s against ~85.
+/// hundreds of tokens.
 struct CountFlush {
     /// FLUSH_SLOTS copies of `counts`.
     slots: airun_cuda::PinnedBuffer<u32>,
@@ -389,19 +470,20 @@ struct CountFlush {
     /// The copies read so far, split by kind.
     decode_sum: Vec<u32>,
     prompt_sum: Vec<u32>,
+    /// Recorded behind the last copy: past it, the pass is over too.
+    landed: airun_cuda::Event,
 }
 
-/// Copies of `counts` a rebalance window holds before one is read early.
+/// Copies of `counts` a run of prompt passes holds before they are read early.
 const FLUSH_SLOTS: usize = 16;
 
 impl CountFlush {
     fn new(len: usize) -> Result<Self> {
         Ok(Self { slots: airun_cuda::PinnedBuffer::new(FLUSH_SLOTS * len)?, prompt: Vec::with_capacity(FLUSH_SLOTS),
-            len, decode_sum: vec![0; len], prompt_sum: vec![0; len] })
+            len, decode_sum: vec![0; len], prompt_sum: vec![0; len], landed: airun_cuda::Event::new()? })
     }
 
-    /// Adds the queued copies to the sums; the stream that wrote them must be
-    /// synchronized.
+    /// Adds the queued copies to the sums, once they have `landed`.
     fn drain(&mut self) {
         for (i, &p) in self.prompt.iter().enumerate() {
             let sum = if p { &mut self.prompt_sum } else { &mut self.decode_sum };
@@ -413,76 +495,52 @@ impl CountFlush {
     }
 }
 
-/// A rebalance's expert moves as two batched launches: every swap as one
-/// exchange between an evicted expert's VRAM slot and the incoming expert's
-/// host copy (hybrid::moe_swap_jobs, both PCIe directions at once), then the
-/// tables' uploads (hybrid::moe_copy_jobs). Each swap used to be three
-/// cudaMemcpyAsync a tensor (~35 us of overhead each, ~600 a rebalance), then
-/// three batched copy phases through a VRAM stage area, one PCIe direction at
-/// a time, and the swaps past the stage area's room went the slow way.
+/// Copies of 16-byte units run as one launch (hybrid::moe_copy_jobs): the
+/// expert tables' uploads, two a tensor, which cost ~35 us of overhead each as
+/// cudaMemcpyAsync.
 #[derive(Default)]
-struct SwapBatch {
-    /// The two sides of each exchange, and the running total of 16-byte
-    /// units (the jobs' boundaries, starting at 0).
-    swaps: (Vec<u64>, Vec<u64>, Vec<u64>),
-    /// Sources, destinations and boundaries of the copies after them.
-    copies: (Vec<u64>, Vec<u64>, Vec<u64>),
+struct CopyBatch {
+    /// Sources, destinations, and the running total of units (the jobs'
+    /// boundaries, starting at 0).
+    src: Vec<u64>,
+    dst: Vec<u64>,
+    start: Vec<u64>,
 }
 
-/// Blocks of a rebalance's exchange launch. Fewer are faster: on PCIe 4.0 x8
-/// 1-8 blocks moved 11.0-11.2 GB/s each way, 16 blocks 7.9 and 32+ 6.3 (the
-/// DMA engines, both directions at once on two streams: 6.8).
-/// `cargo test -p airun-cuda --test pcie_bench swap_bandwidth -- --ignored`.
-const SWAP_BLOCKS: usize = 4;
-
-impl SwapBatch {
-    fn push(list: &mut (Vec<u64>, Vec<u64>, Vec<u64>), a: u64, b: u64, bytes: u64) {
-        if list.2.is_empty() {
-            list.2.push(0);
-        }
-        let last = *list.2.last().expect("starts with 0");
-        list.0.push(a);
-        list.1.push(b);
-        list.2.push(last + bytes / 16);
-    }
-
-    /// One copy of `bytes` (a multiple of 16), after every exchange.
+impl CopyBatch {
+    /// One copy of `bytes` (a multiple of 16).
     fn copy(&mut self, src: u64, dst: u64, bytes: u64) {
-        Self::push(&mut self.copies, src, dst, bytes);
-    }
-
-    /// One tensor's swap (MappedExperts::swap_jobs): `bytes` (a multiple of
-    /// 16) exchanged between a VRAM slot and a host copy.
-    fn swap(&mut self, (slot, host): (u64, u64), bytes: usize) {
-        Self::push(&mut self.swaps, slot, host, bytes as u64);
-    }
-
-    /// Queues the exchanges, then the copies, on `stream`; the returned
-    /// buffers hold the job lists and must outlive the launches.
-    fn launch(self, device: i32, stream: &Stream) -> Result<Vec<DeviceBuffer<u64>>> {
-        let mut keep = Vec::new();
-        for (swap, (a, b, start)) in [(true, self.swaps), (false, self.copies)] {
-            if a.is_empty() {
-                continue;
-            }
-            let n = a.len();
-            let all: Vec<u64> = a.into_iter().chain(b).chain(start).collect();
-            let buf = DeviceBuffer::<u64>::from_slice(device, &all, stream)?;
-            let (a, b, start) = (buf.as_ptr(), buf.offset_ptr(n), buf.offset_ptr(2 * n));
-            if swap {
-                hybrid::moe_swap_jobs(a, b, start, n, SWAP_BLOCKS, stream)?;
-            } else {
-                hybrid::moe_copy_jobs(a, b, start, n, 8, stream)?;
-            }
-            keep.push(buf);
+        if self.start.is_empty() {
+            self.start.push(0);
         }
-        Ok(keep)
+        let last = *self.start.last().expect("starts with 0");
+        self.src.push(src);
+        self.dst.push(dst);
+        self.start.push(last + bytes / 16);
+    }
+
+    /// The job list as the kernel reads it: sources, destinations, boundaries.
+    fn list(self) -> impl Iterator<Item = u64> {
+        self.src.into_iter().chain(self.dst).chain(self.start)
+    }
+
+    /// Queues the copies on `stream`; the returned buffer holds the job list
+    /// and must outlive the launch.
+    fn launch(self, device: i32, stream: &Stream) -> Result<Vec<DeviceBuffer<u64>>> {
+        let n = self.src.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let all: Vec<u64> = self.list().collect();
+        let buf = DeviceBuffer::<u64>::from_slice(device, &all, stream)?;
+        hybrid::moe_copy_jobs(buf.as_ptr(), buf.offset_ptr(n), buf.offset_ptr(2 * n), n, 8, stream)?;
+        Ok(vec![buf])
     }
 }
 
-/// Queues the uploads of a MoE layer's expert tables (after a swap or a loan
-/// fill) into `batch`, or uploads them right away where they cannot batch.
-fn publish_into(batch: &mut SwapBatch, tensors: [&GpuTensor; 3], stream: &Stream) -> Result<()> {
+/// Queues the uploads of a MoE layer's expert tables into `batch`, or uploads
+/// them right away where they cannot batch.
+fn publish_into(batch: &mut CopyBatch, tensors: [&GpuTensor; 3], stream: &Stream) -> Result<()> {
     for t in tensors {
         if let Some(tm) = &t.mapped {
             match tm.publish_jobs(&t.data, t.expert_stride)? {
@@ -557,7 +615,9 @@ fn cpu_expert_layer(layer: &crate::model::LayerWeights, top_k: usize) -> Option<
     // expert go in before the SwiGLU, on the CPU as in the GPU's kernels.
     let scales = (gate_exps.scaled() || up_exps.scaled())
         .then(|| (gate_exps.global_scale, up_exps.global_scale, gate_exps.expert_scale.is_some()));
-    (gate.ty == up.ty && top_k <= crate::moe_cpu::SLOTS).then_some(crate::moe_cpu::LayerRef { gate, up, down, scales })
+    let gate_scales = gate_exps.expert_scale.as_ref().map(|s| s.host.clone());
+    (gate.ty == up.ty && top_k <= crate::moe_cpu::SLOTS)
+        .then_some(crate::moe_cpu::LayerRef { gate, up, down, scales, gate_scales })
 }
 
 /// A decode's host-side experts copied while the layer's attention runs.
@@ -645,6 +705,41 @@ struct QAct {
     /// device and the model have them; same freshness protocol.
     fp4: Option<DeviceBuffer<u8>>,
     fp4_valid: std::cell::Cell<bool>,
+    /// `buf` holds xb as the last mix left it (hc::mix), for the block after it.
+    mixed: std::cell::Cell<bool>,
+}
+
+impl QAct {
+    /// For inputs that fit `buf`.
+    fn of(buf: DeviceBuffer<u8>) -> Self {
+        Self {
+            buf,
+            valid: Default::default(),
+            host_x: Default::default(),
+            host_y: Default::default(),
+            host_valid: Default::default(),
+            host_mid: Default::default(),
+            fp4: None,
+            fp4_valid: Default::default(),
+            mixed: Default::default(),
+        }
+    }
+
+    /// The next products' input is xb, which the mix before them may have
+    /// quantized.
+    fn start_block(&self) {
+        if !self.mixed.replace(false) {
+            self.forget();
+        }
+    }
+
+    /// The next product's input is another one.
+    fn forget(&self) {
+        self.valid.set(false);
+        self.fp4_valid.set(false);
+        self.host_valid.set(false);
+        self.mixed.set(false);
+    }
 }
 
 /// A prompt chunk's residual on its way between GPUs (Runtime::handoff_staged).
@@ -763,6 +858,11 @@ struct DeviceState {
     side: Stream,
     fork: airun_cuda::Event,
     join: airun_cuda::Event,
+    /// Chains of small kernels beside a large one of `stream`, whose blocks
+    /// they get ahead of (run_linear_verify).
+    ahead: Stream,
+    /// Bytes the GPU may read ahead of their product (l2_ahead.rs).
+    l2_room: usize,
     /// Cross-GPU handoff (see Runtime::handoff): this shard finished the
     /// rows it passes on, and the rows it received have been copied in.
     sent: airun_cuda::Event,
@@ -819,6 +919,9 @@ struct DeviceState {
     /// Per layer, parallel to `states`; allocated for delta-net layers once
     /// speculative decoding starts.
     stash: Vec<Option<DeltaStash>>,
+    /// What the delta-net states lack of the tokens accepted last, allocated
+    /// with the stash.
+    late: Option<delta_late::LateStates>,
     /// On the embedding's GPU, with the table in RAM: a prompt chunk's rows.
     embed_stage: Option<EmbedStage>,
 }
@@ -902,14 +1005,13 @@ struct PipeTrace {
 struct SpanExperts {
     copy: Stream,
     areas: Vec<SpanArea>,
-    /// Experts an area holds ...
-    cap: usize,
-    /// ... in three parts (gate, up, down) of `cap` times these bytes.
-    sub: [usize; 3],
+    /// VRAM taken for them, beside the KV cache's unused rows.
+    _own: Option<DeviceBuffer<u8>>,
 }
 
 struct SpanArea {
-    buf: DeviceBuffer<u8>,
+    /// Where each expert it can hold goes: gate, up and down.
+    slots: Vec<[u64; 3]>,
     /// Recorded on the copy stream once the area's copies have landed ...
     ready: airun_cuda::Event,
     /// ... and on the device's stream once its layer's batches are done.
@@ -920,6 +1022,40 @@ struct SpanArea {
     applied: Option<usize>,
     /// ... and per gate, up and down the (expert, address) of each copy.
     over: [Vec<(usize, u64)>; 3],
+}
+
+/// VRAM for a layer-by-layer pass on one GPU ([`Runtime::span_room`]).
+struct SpanRoom {
+    /// The most experts one of its layers keeps in host memory, and per gate,
+    /// up and down the widest of them.
+    most: usize,
+    sub: [usize; 3],
+    /// Bytes a pass can allocate, and pieces of the KV cache it can borrow.
+    free: usize,
+    kv: Vec<(u64, usize)>,
+}
+
+impl SpanRoom {
+    /// Experts there is room for beside `saved` allocated bytes.
+    fn slots(&self, saved: usize) -> usize {
+        let per = self.sub.iter().sum::<usize>().max(1);
+        self.free.saturating_sub(saved) / per + self.kv.iter().map(|p| p.1 / per).sum::<usize>()
+    }
+
+    /// Of those, what an area holds: alone, and as one of two.
+    fn areas(&self, saved: usize) -> (usize, usize) {
+        let slots = self.slots(saved);
+        (self.most.min(slots), self.most.min(slots / 2))
+    }
+
+    /// Adds the slots of a piece at `at` with room for `n`, `most` in all: its
+    /// gates, then its ups, then its downs, for experts to go in long copies.
+    fn cut(&self, at: u64, n: usize, most: usize, slots: &mut Vec<[u64; 3]>) {
+        let n = n.min(most - slots.len());
+        let [gate, up, down] = self.sub.map(|b| b as u64);
+        let (ups, downs) = (at + n as u64 * gate, at + n as u64 * (gate + up));
+        slots.extend((0..n as u64).map(|i| [at + i * gate, ups + i * up, downs + i * down]));
+    }
 }
 
 /// The captured decode step and the pinned staging its replays read.
@@ -1289,6 +1425,9 @@ pub struct Runtime {
     /// Set during a speculative verify: delta-net layers stash their inputs
     /// instead of advancing their state.
     defer: bool,
+    /// Set while a layer-by-layer pass runs a batch whose experts on the pool
+    /// are added later (pool_prompt.rs).
+    put_off: bool,
     /// Set when the caller projects the logits itself (a verify needs every
     /// row, not just the last).
     skip_logits: bool,
@@ -1329,26 +1468,29 @@ pub struct Runtime {
     draft: usize,
     /// Called after each prefill batch (see `set_prefill_hook`).
     prefill_hook: Option<PrefillHook>,
-    /// Forward passes since the mapped experts were last rebalanced.
-    since_rebalance: usize,
-    /// Swaps the last rebalance chose and has not run yet, as (device state,
-    /// layer, host expert going in, resident expert going out), and how many
-    /// run a forward pass (see `run_swaps`).
-    pending_swaps: std::collections::VecDeque<(usize, usize, usize, usize)>,
-    swap_share: usize,
-    /// Set by a prompt pass for the rebalance that follows it (see
-    /// `CountFlush`).
+    /// Set by a prompt pass for the `rebalance_experts` that follows it.
     prompt_pass: bool,
-    /// Whether the GPUs' `counts` hold decode passes not yet copied out.
-    counts_decode: bool,
-    /// Rebalances so far; every PROFILE_SAVE_EVERY of them saves the profile.
-    rebalances: usize,
+    /// A decode pass's routing was noted and its expert moves are not chosen
+    /// yet ([`Self::place_experts`]).
+    place_due: bool,
+    /// Decode passes so far; every so many the routing profile is saved.
+    decode_passes: usize,
     /// Experts in the KV cache's unused rows (see kv_loan.rs).
     loan: Option<kv_loan::LoanState>,
+    /// The GPU of the layers scores part of a verify's tokens itself.
+    head_share: Option<head_share::HeadShare>,
+    /// Experts in VRAM the plan left over, on the layers' GPUs and the pool's.
+    spare: Vec<spare_vram::SpareSlots>,
+    pool_extra: Option<DeviceBuffer<u8>>,
+    /// What the last pass needed of scratch that lends to experts
+    /// (spare_vram.rs); None when none does.
+    scratch: Option<usize>,
     /// See [`Self::note_plain_prefill`].
     plain_batch_ns: std::cell::Cell<Option<f64>>,
     /// Time spent reading PLE rows so far (`ple_fill_after`).
     pub(crate) ple_read: std::cell::Cell<std::time::Duration>,
+    /// The GPU that computes part of every layer's experts, if one does.
+    pool: Option<expert_pool::ExpertPool>,
 }
 
 /// Greedy decode as a chain of graph launches (see [`Runtime::generate`]): the
@@ -1456,19 +1598,33 @@ impl Runtime {
                 });
             }
 
+            // A GPU without layers (the output's and the MTP head's, or an
+            // expert pool's) needs fewer rows of what only layers fill: a head's
+            // prompt passes stop at its caches (spec::Rows::None), and a pool
+            // takes a batch in parts.
+            let layerless = shard.layers.is_empty();
+            let head_rows = if layerless { b.min(spec::HEAD_ROWS) } else { b };
+            let moe_rows = if model.layers.iter().any(|l| l.pool.as_ref().is_some_and(|p| p.device == dev)) {
+                head_rows.max(pool_prompt::part_rows(b))
+            } else {
+                head_rows
+            };
             let hybrid_scratch = match &cfg.ssm {
-                Some(ssm) => Some(HybridScratch {
-                    qkv: DeviceBuffer::new(dev, b * ssm.qkv_dim())?,
-                    conv_out: DeviceBuffer::new(dev, b * ssm.qkv_dim())?,
-                    z: DeviceBuffer::new(dev, b * ssm.inner_size)?,
-                    core: DeviceBuffer::new(dev, b * ssm.v_dim())?,
-                    a: DeviceBuffer::new(dev, b * ssm.n_v_heads)?,
-                    b: DeviceBuffer::new(dev, b * ssm.n_v_heads)?,
-                    decay: DeviceBuffer::new(dev, b * ssm.n_v_heads)?,
-                    beta: DeviceBuffer::new(dev, b * ssm.n_v_heads)?,
-                    q_wide: DeviceBuffer::new(dev, b * cfg.q_dim() * 2)?,
-                    attn_gate: DeviceBuffer::new(dev, b * cfg.q_dim())?,
-                }),
+                Some(ssm) => {
+                    let delta = if layerless { 1 } else { b };
+                    Some(HybridScratch {
+                        qkv: DeviceBuffer::new(dev, delta * ssm.qkv_dim())?,
+                        conv_out: DeviceBuffer::new(dev, delta * ssm.qkv_dim())?,
+                        z: DeviceBuffer::new(dev, delta * ssm.inner_size)?,
+                        core: DeviceBuffer::new(dev, delta * ssm.v_dim())?,
+                        a: DeviceBuffer::new(dev, delta * ssm.n_v_heads)?,
+                        b: DeviceBuffer::new(dev, delta * ssm.n_v_heads)?,
+                        decay: DeviceBuffer::new(dev, delta * ssm.n_v_heads)?,
+                        beta: DeviceBuffer::new(dev, delta * ssm.n_v_heads)?,
+                        q_wide: DeviceBuffer::new(dev, head_rows * cfg.q_dim() * 2)?,
+                        attn_gate: DeviceBuffer::new(dev, head_rows * cfg.q_dim())?,
+                    })
+                }
                 None => None,
             };
 
@@ -1490,8 +1646,14 @@ impl Runtime {
                     logits: DeviceBuffer::new(dev, b * moe.n_experts)?,
                     ids: DeviceBuffer::new(dev, b * moe.n_experts_used)?,
                     weights: DeviceBuffer::new(dev, b * moe.n_experts_used)?,
-                    h: DeviceBuffer::new(dev, b * moe.n_experts_used * moe.expert_ff)?,
+                    h: DeviceBuffer::new(dev, moe_rows * moe.n_experts_used * moe.expert_ff)?,
                     shared_logit: DeviceBuffer::new(dev, b)?,
+                    shared_out: if mapped_layers > 0 && crate::moe_cpu::enabled() && model.layers.iter()
+                        .any(|l| matches!(&l.ffn, FfnWeights::Moe { shared: Some(_), .. })) {
+                        Some(DeviceBuffer::new(dev, hybrid::MOE_CPU_TOKENS * cfg.n_embd)?)
+                    } else {
+                        None
+                    },
                     q8: DeviceBuffer::new(dev, hybrid::moe_q8_scratch_bytes(cfg.n_embd, moe.n_experts_used,
                         moe.expert_ff))?,
                     upload: {
@@ -1530,24 +1692,11 @@ impl Runtime {
                     } else {
                         None
                     },
-                    // Seeded from the routing profile at the decayed counts'
-                    // steady state, so a rebalance weighs what a few tokens
-                    // route against the long-run use, not against nothing.
-                    scores: std::cell::RefCell::new({
-                        let mut sc = vec![0.0; mapped_layers * moe.n_experts];
-                        if let (true, Some(p)) = (mapped_layers > 0, &model.expert_profile) {
-                            let steady = rebalance_every() as f32 * moe.n_experts_used as f32 / (1.0 - REBALANCE_DECAY);
-                            for (local, &l) in shard.layers.iter().enumerate() {
-                                if let Some(sh) = p.borrow().shares(l) {
-                                    for (d, x) in sc[local * moe.n_experts..][..moe.n_experts].iter_mut().zip(sh) {
-                                        *d = x * steady;
-                                    }
-                                }
-                            }
-                        }
-                        sc
-                    }),
-                    staging: if mapped_layers > 0 { Some(DeviceBuffer::new(dev, mapped_stride)?) } else { None },
+                    moves: if mapped_layers > 0 {
+                        expert_moves::ExpertMoves::new(dev, &shard.layers, &model, &stream)?.map(std::cell::RefCell::new)
+                    } else {
+                        None
+                    },
                     // The per-id indices and the list also serve a CPU
                     // expert request, of up to moe_cpu::SLOTS routed ids.
                     stage: if mapped_layers > 0 {
@@ -1561,21 +1710,15 @@ impl Runtime {
                         None
                     },
                     mapped_hits: std::cell::Cell::new((0, 0)),
-                    flush: if mapped_layers > 0 && prompts_off_board() {
+                    flush: if mapped_layers > 0 {
                         Some(std::cell::RefCell::new(CountFlush::new(mapped_layers * moe.n_experts)?))
-                    } else {
-                        None
-                    },
-                    link_ns: std::cell::Cell::new(None),
-                    swap_events: if mapped_layers > 0 {
-                        Some((airun_cuda::Event::new()?, airun_cuda::Event::new()?))
                     } else {
                         None
                     },
                     grouped: if b >= MOE_MMQ_MIN {
                         Some((DeviceBuffer::new(dev, moe.n_experts)?, DeviceBuffer::new(dev, moe.n_experts + 1)?,
                               DeviceBuffer::new(dev, b * moe.n_experts_used)?,
-                              DeviceBuffer::new(dev, b * moe.n_experts_used * cfg.n_embd)?,
+                              DeviceBuffer::new(dev, moe_rows * moe.n_experts_used * cfg.n_embd)?,
                               DeviceBuffer::new(dev, b * cfg.n_embd)?))
                     } else {
                         None
@@ -1594,7 +1737,9 @@ impl Runtime {
                     } else {
                         None
                     },
-                    pre: if mapped_layers > 0 && prefetch_enabled() && 2 * PRE_MAX * moe.n_experts_used <= STAGE_CAP {
+                    // Its plan kernel does not know experts on another GPU.
+                    pre: if mapped_layers > 0 && prefetch_enabled() && 2 * PRE_MAX * moe.n_experts_used <= STAGE_CAP
+                        && model.layers.iter().all(|l| l.pool.is_none()) {
                         let k = PRE_MAX * moe.n_experts_used;
                         Some(Prefetch {
                             x: DeviceBuffer::new(dev, PRE_MAX * cfg.n_embd)?,
@@ -1634,10 +1779,20 @@ impl Runtime {
                                 },
                             };
                             device::set_device(dev)?;
-                            Some(crate::moe_cpu::CpuExperts::new(dev, refs, cfg.n_embd, moe.expert_ff, &shape, &stream)?)
+                            let router = |l: usize| match &model.layers[l].ffn {
+                                FfnWeights::Moe { router, .. } => router.floats(&stream),
+                                _ => None,
+                            };
+                            Some(crate::moe_cpu::CpuExperts::new(dev, refs, cfg.n_embd, moe.expert_ff, &shape, &router,
+                                &stream)?)
                         } else {
                             None
                         }
+                    } else {
+                        None
+                    },
+                    few: if mapped_layers > 0 && crate::moe_cpu::enabled() {
+                        Some(moe_few::MoeFew::at_home(&stream, moe.n_experts_used, moe.expert_ff, cfg.n_embd)?)
                     } else {
                         None
                     },
@@ -1651,6 +1806,8 @@ impl Runtime {
                     gate: DeviceBuffer::new(dev, b * hc_width)?,
                     lo: DeviceBuffer::new(dev, b * h.low_rank)?,
                     inject: DeviceBuffer::new(dev, b * h.count * h.count)?,
+                    inject_ffn: DeviceBuffer::new(dev, HC_MIX_MAX * h.count * h.count)?,
+                    pending: std::cell::Cell::new(None),
                     ple: match &cfg.ple {
                         Some(p) if shard.layers.contains(&p.layer) => Some(PleScratch {
                             emb_host: std::cell::RefCell::new(airun_cuda::PinnedBuffer::new(b * p.n_heads() * p.head_dim)?),
@@ -1669,16 +1826,24 @@ impl Runtime {
                 None => None,
             };
 
-            let qsa_scratch = match (&cfg.indexer, cfg.qsa_extent(shard.layers.iter().copied(), ctx)) {
-                (Some(ix), Some(e)) => Some(QsaScratch {
-                    q: DeviceBuffer::new(dev, b * ix.heads * ix.dim)?,
-                    k: DeviceBuffer::new(dev, b * ix.dim)?,
-                    scores: DeviceBuffer::new(dev, QSA_GROUP.min(b) * e.max_blocks)?,
-                    max_blocks: e.max_blocks,
-                    list: DeviceBuffer::new(dev, 1 + e.width)?,
-                    mask: DeviceBuffer::new(dev, b * e.words)?,
-                    words: e.words,
-                }),
+            // The MTP head's block, on the output's GPU, has an index too.
+            let head = (model.mtp.is_some() && states.len() + 1 == placement.shards.len()).then_some(cfg.n_run_layers());
+            let sparse = shard.layers.iter().any(|&l| cfg.qsa_ratio(l, ctx).is_some());
+            let qsa_scratch = match (&cfg.indexer, cfg.qsa_extent(shard.layers.iter().copied().chain(head), ctx)) {
+                (Some(ix), Some(e)) => {
+                    let rows = if sparse { b } else { cfg.head_queries(b) };
+                    Some(QsaScratch {
+                        rows,
+                        q: DeviceBuffer::new(dev, rows * ix.heads * ix.dim)?,
+                        k: DeviceBuffer::new(dev, b * ix.dim)?,
+                        scores: DeviceBuffer::new(dev, QSA_GROUP.min(rows) * e.stride)?,
+                        stride: e.stride,
+                        list: DeviceBuffer::new(dev, 1 + e.width)?,
+                        mask: DeviceBuffer::new(dev, rows * e.words)?,
+                        words: e.words,
+                        counts: DeviceBuffer::zeroed(dev, qsa::SHARED_COUNTS, &stream)?,
+                    })
+                }
                 _ => None,
             };
 
@@ -1723,6 +1888,8 @@ impl Runtime {
                 side: Stream::new(dev)?,
                 fork: airun_cuda::Event::new()?,
                 join: airun_cuda::Event::new()?,
+                ahead: Stream::ahead(dev)?,
+                l2_room: l2_ahead::room(dev)?,
                 sent: airun_cuda::Event::new()?,
                 copied: airun_cuda::Event::new()?,
                 hand: if placement.shards.len() > 1 && b >= HANDOFF_STAGE_MIN && handoff_stage_on() {
@@ -1739,10 +1906,10 @@ impl Runtime {
                 x: DeviceBuffer::new(dev, b * hc_width)?,
                 xb: DeviceBuffer::new(dev, b * cfg.n_embd)?,
                 xb2: DeviceBuffer::new(dev, b * cfg.n_embd)?,
-                q: DeviceBuffer::new(dev, b * q_width)?,
+                q: DeviceBuffer::new(dev, head_rows * q_width)?,
                 k: DeviceBuffer::new(dev, b * k_width)?,
                 v: DeviceBuffer::new(dev, b * v_width)?,
-                attn: DeviceBuffer::new(dev, b * attn_width)?,
+                attn: DeviceBuffer::new(dev, head_rows * attn_width)?,
                 attn_partial: DeviceBuffer::new(dev, cfg.n_head * ops::attention_splits(ctx) * (cfg.head_dim + 2))?,
                 rows_tab: None,
                 rows_partial: None,
@@ -1784,6 +1951,7 @@ impl Runtime {
                         None
                     },
                     fp4_valid: std::cell::Cell::new(false),
+                    mixed: std::cell::Cell::new(false),
                 },
                 hybrid: hybrid_scratch,
                 moe: moe_scratch,
@@ -1793,9 +1961,11 @@ impl Runtime {
                 states: layer_states,
                 layers: shard.layers.clone(),
                 stash: Vec::new(),
+                late: None,
             });
         }
 
+        let pool = expert_pool::ExpertPool::new(&model, &states, max_batch, ctx)?;
         let mut rt = Self {
             model,
             tokenizer: std::sync::Arc::new(tokenizer),
@@ -1826,6 +1996,7 @@ impl Runtime {
             logits_host: None,
             sparse: None,
             defer: false,
+            put_off: false,
             skip_logits: false,
             spec: None,
             images: Vec::new(),
@@ -1843,15 +2014,17 @@ impl Runtime {
             rows_spec: None,
             draft: 0,
             prefill_hook: None,
-            since_rebalance: 0,
-            pending_swaps: std::collections::VecDeque::new(),
-            swap_share: 0,
             prompt_pass: false,
-            counts_decode: false,
-            rebalances: 0,
+            place_due: false,
+            decode_passes: 0,
             loan: None,
+            head_share: None,
+            spare: Vec::new(),
+            pool_extra: None,
+            scratch: None,
             plain_batch_ns: Default::default(),
             ple_read: Default::default(),
+            pool,
         };
         rt.setup_kv_loans()?;
         Ok(rt)
@@ -1937,6 +2110,7 @@ impl Runtime {
         self.turn_snap = None;
         self.image_spans.clear();
         let _ = self.set_rope_shift(0);
+        self.late_forget();
         for st in &self.states {
             if device::set_device(st.device).is_err() {
                 continue;
@@ -2033,7 +2207,8 @@ impl Runtime {
         let (hist, rest) = input.split_at_checked(n_hist * 4).ok_or_else(|| bad("it is truncated"))?;
         let history: Vec<u32> = hist.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         input = rest;
-        self.kv_loan_guard(n_past)?;
+        self.loan_guard(n_past, 0)?;
+        self.index_forget();
         // The rows written depend on the position, so it must be set first.
         self.n_past = n_past;
         self.turn_snap = None;
@@ -2090,7 +2265,9 @@ impl Runtime {
     /// What a state file must agree with to be loaded here.
     fn state_fingerprint(&self) -> [u64; 6] {
         let cfg = &self.model.config;
-        [cfg.n_layers as u64, cfg.n_embd as u64, cfg.vocab_size as u64, self.ctx as u64,
+        // How the block keys of a model with an indexer lie.
+        let index = cfg.indexer.as_ref().map_or(0, |_| qsa::RUN as u64);
+        [cfg.n_layers as u64 | index << 32, cfg.n_embd as u64, cfg.vocab_size as u64, self.ctx as u64,
             cfg.kv_type.row_bytes(cfg.head_dim) as u64, cfg.n_head_kv as u64]
     }
 
@@ -2126,8 +2303,11 @@ impl Runtime {
                             // sequence is cut back past it. At a 248k context the turn
                             // snapshot copied ~30 MiB of them a layer, uncounted by the
                             // plan, and Flash-Next at --parallel 4 ran out of VRAM.
+                            // Only the blocks in use: experts may borrow the rest.
                             if kv {
-                                f(StateBuf::F32(&q.pooled), 0, q.pooled.len(), &st.stream)?;
+                                let dim = cfg.indexer.as_ref().map_or(0, |ix| ix.dim);
+                                let len = qsa::pooled_len(self.n_past / q.ratio, dim).min(q.pooled.len());
+                                f(StateBuf::U16(&q.pooled), 0, len, &st.stream)?;
                             }
                         }
                     }
@@ -2218,7 +2398,7 @@ impl Runtime {
         let host = self.logits_host.as_mut().expect("allocated above");
         logits.copy_to_host(host.as_mut_slice(), &st.stream)?;
         st.stream.synchronize()?;
-        cpu_experts_ok(&self.states)?;
+        self.experts_ok()?;
         Ok(self.logits_host.as_mut().expect("allocated above").as_mut_slice())
     }
 
@@ -2253,9 +2433,12 @@ impl Runtime {
         ops::topk_rows(logits.as_ptr(), 1, vocab, k, out.as_mut_ptr(), scratch.as_mut_ptr(), &st.stream)?;
         out.copy_to_host(host.as_mut_slice(), &st.stream)?;
         st.stream.synchronize()?;
-        cpu_experts_ok(&self.states)?;
-        let h = host.as_slice();
-        Ok(Some((0..k).map(|i| (h[k + i].to_bits(), h[i])).collect()))
+        let cands = {
+            let h = host.as_slice();
+            (0..k).map(|i| (h[k + i].to_bits(), h[i])).collect()
+        };
+        self.experts_ok()?;
+        Ok(Some(cands))
     }
 
     /// The last step's logits row, still on the device, to the pinned host
@@ -2299,7 +2482,7 @@ impl Runtime {
         dev.copy_to_host(host.as_mut_slice(), &st.stream)?;
         st.stream.synchronize()?;
         let pick = host.as_slice()[0] as u32;
-        cpu_experts_ok(&self.states)?;
+        self.experts_ok()?;
         Ok(pick)
     }
 
@@ -2352,7 +2535,7 @@ impl Runtime {
 
     /// Queues one chained step; returns the slot its pick lands in.
     fn chain_launch(&mut self) -> Result<usize> {
-        self.kv_loan_guard(self.n_past + 2)?;
+        self.loan_guard(self.n_past + 2, 1)?;
         let mut ch = self.chain.take().ok_or_else(|| {
             CoreError::Other("chained decode launched before it was seeded; this is a bug".into())
         })?;
@@ -2398,268 +2581,6 @@ impl Runtime {
         })?;
         ch.ready[slot].synchronize()?;
         Ok(ch.slots.as_slice()[slot] as u32)
-    }
-
-    /// Moves the most used host-side experts into VRAM in place of the least
-    /// used resident ones, layer by layer, from the routing counts the MoE
-    /// layers accumulated on the device. Every few forward passes it reads the
-    /// counts back (a synchronization) and chooses the swaps; they then run a
-    /// share a pass ([`Self::run_swaps`]), each moving three experts each way
-    /// across PCIe. A prompt pass sets `prompt_pass` first: its counts go
-    /// into the routing profile and the hit rate, not into the scores the
-    /// swaps are chosen by (see `CountFlush`).
-    pub(crate) fn rebalance_experts(&mut self) -> Result<()> {
-        if std::mem::take(&mut self.prompt_pass) {
-            self.flush_counts(true)?;
-        } else {
-            self.counts_decode = true;
-        }
-        self.since_rebalance += 1;
-        if self.since_rebalance < rebalance_every() {
-            return self.run_swaps();
-        }
-        self.since_rebalance = 0;
-        self.counts_decode = false;
-        self.rebalances += 1;
-        let max_swaps = max_swaps();
-        let Some(ne) = self.model.config.moe.as_ref().map(|m| m.n_experts) else { return Ok(()) };
-        let timing = host_timing().then(std::time::Instant::now);
-        let cost = swap_cost();
-        // Swaps the last rebalance left are chosen again from the new scores.
-        let mut queue = std::collections::VecDeque::new();
-        for (si, st) in self.states.iter().enumerate() {
-            let Some(m) = &st.moe else { continue };
-            let (Some(counts), Some(_)) = (&m.counts, &m.staging) else { continue };
-            device::set_device(st.device)?;
-            // The decode passes since the last copy, then those copied out
-            // around prompt passes.
-            let mut host = counts.to_vec(&st.stream)?;
-            counts.fill_zero(&st.stream)?;
-            let prompt_host = match &m.flush {
-                Some(f) => {
-                    let mut f = f.borrow_mut();
-                    f.drain();
-                    for (d, s) in host.iter_mut().zip(f.decode_sum.iter_mut()) {
-                        *d = d.saturating_add(std::mem::take(s));
-                    }
-                    f.prompt_sum.iter().any(|&x| x > 0).then(|| {
-                        let len = f.len;
-                        std::mem::replace(&mut f.prompt_sum, vec![0; len])
-                    })
-                }
-                None => None,
-            };
-            // A window of prompt passes alone leaves the scores as they were
-            // (not even decayed): it says nothing of what the decode routes.
-            let decoded = m.flush.is_none() || host.iter().any(|&x| x > 0);
-            let mut scores = m.scores.borrow_mut();
-            let (mut hits, mut misses) = m.mapped_hits.get();
-            // What a swap costs, per byte of the expert moved in, and what a
-            // copied miss costs.
-            let swap_ns = if cost { swap_ns_per_byte(m, st.device) } else { None };
-            let copy_ns = if cost { crate::loader::h2d_gbps(st.device) } else { None }.filter(|&g| g > 0.0).map(|g| 1.0 / g);
-            // The tables of layers whose loans filled, in one launch.
-            let mut batch = SwapBatch::default();
-            for (local, &layer) in st.layers.iter().enumerate() {
-                let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn else {
-                    continue;
-                };
-                let Some(gm) = &gate_exps.mapped else { continue };
-                let sc = &mut scores[local * ne..(local + 1) * ne];
-                let c = &host[local * ne..(local + 1) * ne];
-                let p = prompt_host.as_ref().map(|p| &p[local * ne..(local + 1) * ne]);
-                let place = gm.place.borrow().clone();
-                for e in 0..ne {
-                    let all = u64::from(c[e]) + p.map_or(0, |p| u64::from(p[e]));
-                    if place[e].is_ok() { hits += all } else { misses += all }
-                    if decoded {
-                        sc[e] = sc[e] * REBALANCE_DECAY + c[e] as f32;
-                    }
-                }
-                if let Some(prof) = &self.model.expert_profile {
-                    match p {
-                        Some(p) => prof.borrow_mut().add(layer, &c.iter().zip(p).map(|(a, b)| a.saturating_add(*b))
-                            .collect::<Vec<u32>>()),
-                        None => prof.borrow_mut().add(layer, c),
-                    }
-                }
-                let cpu = m.cpu.as_ref().is_some_and(|cx| cx.serves(layer));
-                // Routings an expert brought in must win by to repay its
-                // move: the move's time over a miss's. A miss the CPU
-                // computes costs its measured time; any other copies the
-                // expert into VRAM.
-                let bytes = (gate_exps.expert_stride + up_exps.expert_stride + down_exps.expert_stride) as f64;
-                let miss = m.cpu.as_ref().filter(|_| cpu).map(|cx| f64::from(cx.miss_ns())).filter(|&x| x > 0.0)
-                    .or(copy_ns.map(|ns| bytes * ns));
-                let lead = match (swap_ns, miss) {
-                    (Some(ns), Some(miss)) if miss > 0.0 => (bytes * ns / miss) as f32,
-                    _ => 0.0,
-                };
-                // A free loan takes a hot expert for one copy, a third of a
-                // swap's.
-                let filled = self.loan_fill(st, layer, sc, max_swaps, SWAP_MARGIN.max(lead))?;
-                let place = if filled > 0 { gm.place.borrow().clone() } else { place };
-                let mut resident: Vec<usize> = (0..ne).filter(|&e| place[e].is_ok()).collect();
-                let mut outside: Vec<usize> = (0..ne).filter(|&e| place[e].is_err()).collect();
-                resident.sort_by(|&a, &b| sc[a].total_cmp(&sc[b]));
-                outside.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]));
-                for (&hot, &cold) in outside.iter().zip(&resident).take(max_swaps) {
-                    // A swap moves both experts across PCIe, three times
-                    // what one miss costs; it pays only when the hot expert
-                    // is expected to be routed a few times more than the
-                    // cold one (the scores count about the last 80 tokens),
-                    // and by more than the swap's time in misses.
-                    if sc[hot] <= sc[cold] * 1.25 + SWAP_MARGIN || sc[hot] - sc[cold] < lead {
-                        break;
-                    }
-                    queue.push_back((si, layer, hot, cold));
-                }
-                if filled > 0 {
-                    publish_into(&mut batch, [gate_exps, up_exps, down_exps], &st.stream)?;
-                }
-            }
-            let _jobs = batch.launch(st.device, &st.stream)?;
-            m.mapped_hits.set((hits, misses));
-            // The table mirrors are reused by the next publish.
-            st.stream.synchronize()?;
-        }
-        self.swap_share = queue.len().div_ceil(rebalance_every());
-        self.pending_swaps = queue;
-        if let Some(t) = timing {
-            let (h, m) = self.states.iter().filter_map(|s| s.moe.as_ref())
-                .fold((0, 0), |(h, m), s| { let (a, b) = s.mapped_hits.get(); (h + a, m + b) });
-            let links: Vec<String> = self.states.iter().filter_map(|s| s.moe.as_ref()?.link_ns.get()
-                .map(|(ns, measured)| format!("{:.2} GB/s{}", 1.0 / ns, if measured { "" } else { " (link)" })))
-                .collect();
-            eprintln!("host: rebalance {:.2} ms, {} swaps chosen, {} a pass; hit rate {:.1}% since load; swaps at {}",
-                t.elapsed().as_secs_f64() * 1e3, self.pending_swaps.len(), self.swap_share,
-                100.0 * h as f64 / (h + m).max(1) as f64, if links.is_empty() { "-".into() } else { links.join(", ") });
-        }
-        self.loan_filled();
-        if self.rebalances % PROFILE_SAVE_EVERY == 0 {
-            self.save_expert_profile();
-        }
-        self.run_swaps()
-    }
-
-    /// Copies the GPUs' routing counts out and zeroes them, without waiting:
-    /// after a prompt pass (`prompt`), or before one if decode passes are
-    /// pending. See `CountFlush`.
-    fn flush_counts(&mut self, prompt: bool) -> Result<()> {
-        if !prompt && !std::mem::take(&mut self.counts_decode) {
-            return Ok(());
-        }
-        for st in &self.states {
-            let Some(m) = &st.moe else { continue };
-            let (Some(counts), Some(f)) = (&m.counts, &m.flush) else { continue };
-            let mut f = f.borrow_mut();
-            device::set_device(st.device)?;
-            if f.prompt.len() == FLUSH_SLOTS {
-                st.stream.synchronize()?;
-                f.drain();
-            }
-            let (i, len) = (f.prompt.len(), f.len);
-            // Read only after the stream is synchronized (rebalance, drain).
-            counts.copy_to_host(&mut f.slots.as_mut_slice()[i * len..(i + 1) * len], &st.stream)?;
-            counts.fill_zero(&st.stream)?;
-            f.prompt.push(prompt);
-        }
-        Ok(())
-    }
-
-    /// Called before a prompt pass is queued, which then sets `prompt_pass`
-    /// for its rebalance: the decode passes before it keep their counts.
-    fn prompt_begins(&mut self) -> Result<()> {
-        if prompts_off_board() {
-            self.flush_counts(false)?;
-        }
-        Ok(())
-    }
-
-    /// Runs the next share of the swaps the last rebalance chose: per GPU one
-    /// exchange launch and the tables' uploads, then waits for them. Called
-    /// once the pass is queued, so the GPU does them after its layers; spread
-    /// over the passes until the next rebalance, a share fits the time a GPU
-    /// waits for the next one's layers. On Qwen4 Flash-Next over two RTX 5060
-    /// Ti all ~60 swaps at once (~130 MB each way) held every 8th token back
-    /// by ~12 ms; a share is ~17 MB, ~1.6 ms beside the second GPU's ~3.5.
-    fn run_swaps(&mut self) -> Result<()> {
-        if self.pending_swaps.is_empty() {
-            return Ok(());
-        }
-        let n = self.swap_share.clamp(1, self.pending_swaps.len());
-        let share: Vec<(usize, usize, usize, usize)> = self.pending_swaps.drain(..n).collect();
-        let timing = host_timing().then(std::time::Instant::now);
-        let mut bytes = 0usize;
-        for (si, st) in self.states.iter().enumerate() {
-            let Some(staging) = st.moe.as_ref().and_then(|m| m.staging.as_ref()) else { continue };
-            let mut batch = SwapBatch::default();
-            let mut layers: Vec<usize> = Vec::new();
-            // Bytes moved in on this GPU, for its swap speed.
-            let mut moved = 0usize;
-            let events = st.moe.as_ref().and_then(|m| m.swap_events.as_ref());
-            for &(_, layer, hot, cold) in share.iter().filter(|s| s.0 == si) {
-                let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn else {
-                    continue;
-                };
-                let Some(gm) = &gate_exps.mapped else { continue };
-                // Still one expert in RAM and one in VRAM: a loan may have
-                // taken or given back either since the choice.
-                if !gm.place.borrow().get(hot).is_some_and(|p| p.is_err())
-                    || !gm.place.borrow().get(cold).is_some_and(|p| p.is_ok()) {
-                    continue;
-                }
-                if layers.is_empty() {
-                    device::set_device(st.device)?;
-                    if let Some((start, _)) = events {
-                        start.record(&st.stream)?;
-                    }
-                }
-                for t in [gate_exps, up_exps, down_exps] {
-                    let tm = t.mapped.as_ref().ok_or_else(|| CoreError::Other(
-                        "a layer's expert tensors disagree on where their experts live; reload the model".into()))?;
-                    match tm.swap_jobs(&t.data, t.expert_stride, hot, cold)? {
-                        Some(job) => batch.swap(job, t.expert_stride),
-                        None => tm.swap(&t.data, t.expert_stride, hot, cold, staging, &st.stream)?,
-                    }
-                    bytes += t.expert_stride;
-                    moved += t.expert_stride;
-                }
-                if !layers.contains(&layer) {
-                    layers.push(layer);
-                }
-            }
-            if layers.is_empty() {
-                continue;
-            }
-            for &layer in &layers {
-                if let FfnWeights::Moe { gate_exps, up_exps, down_exps, .. } = &self.model.layers[layer].ffn {
-                    publish_into(&mut batch, [gate_exps, up_exps, down_exps], &st.stream)?;
-                }
-            }
-            // Kept until the stream is synchronized below.
-            let _jobs = batch.launch(st.device, &st.stream)?;
-            if let Some((_, end)) = events {
-                end.record(&st.stream)?;
-            }
-            // The table mirrors are reused by the next publish.
-            st.stream.synchronize()?;
-            // The swaps' own time (the start waited for the pass's layers),
-            // averaged over the last few shares.
-            if let (Some((start, end)), Some(m), true) = (events, st.moe.as_ref(), moved > 0) {
-                let ns = f64::from(airun_cuda::Event::elapsed_ms(start, end)?) * 1e6 / moved as f64;
-                let avg = match m.link_ns.get() {
-                    Some((old, true)) => 0.75 * old + 0.25 * ns,
-                    _ => ns,
-                };
-                m.link_ns.set(Some((avg, true)));
-            }
-        }
-        if let Some(t) = timing {
-            eprintln!("host: {n} expert swaps, {:.1} MB each way, in {:.2} ms", bytes as f64 / 1e6,
-                t.elapsed().as_secs_f64() * 1e3);
-        }
-        Ok(())
     }
 
     /// Saves the routing profile; a failure is reported and otherwise ignored,
@@ -2784,9 +2705,6 @@ impl Runtime {
         // Past what a decode pass can be (a token, a verify, batched rows):
         // a prompt chunk, whose routing stays out of the swap scores.
         let prompt = tokens.len() > crate::moe_cpu::TOKENS;
-        if prompt {
-            self.prompt_begins()?;
-        }
         self.step_inner(tokens)?;
         self.prompt_pass = prompt;
         self.rebalance_experts()
@@ -2813,7 +2731,8 @@ impl Runtime {
             )));
         }
 
-        self.kv_loan_guard(self.n_past + tokens.len())?;
+        self.loan_guard(self.n_past + tokens.len(), tokens.len())?;
+        self.index_follow()?;
 
         // The MTP head's cache does not follow a plain pass.
         if let Some(sp) = self.spec.as_mut() {
@@ -2873,12 +2792,34 @@ impl Runtime {
     /// Prompt tokens one layer-by-layer pass takes at most (see
     /// [`Self::step_layered`]): AIRUN_LAYERED_TOKENS, default 8192. Its saved
     /// rows cost 8 bytes per token and model width on each GPU (27B: 168 MiB
-    /// for 4096 tokens), 4 per stream on a hyper-connection model.
-    fn layered_span(&self) -> usize {
+    /// for 4096 tokens), 4 per stream on a hyper-connection model. Fewer where
+    /// that keeps the rows in VRAM, for the answers of an expert pool to be
+    /// added to (pool_prompt.rs), with room for areas beside them.
+    fn layered_span(&self, upto: usize) -> usize {
         static SPAN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let span = *SPAN.get_or_init(|| std::env::var("AIRUN_LAYERED_TOKENS").ok()
             .and_then(|v| v.trim().parse().ok()).unwrap_or(8192));
-        span.max(self.max_batch) / self.max_batch * self.max_batch
+        let most = span.max(self.max_batch) / self.max_batch;
+        most.min(self.batches_in_vram(most, upto).unwrap_or(most)) * self.max_batch
+    }
+
+    /// Whether answers of the pool can be added after the batch's layer.
+    fn pool_can_wait(&self) -> bool {
+        self.model.config.hc.is_some() && self.max_batch > HC_FUSED_MAX
+            && self.pool.as_ref().is_some_and(|p| p.prompt.is_some())
+    }
+
+    /// The most batches, of `most`, whose saved rows fit in the first shard's
+    /// VRAM, at best with the smallest areas worth having beside them; None
+    /// where nothing is to be gained from that, or not two of them fit.
+    fn batches_in_vram(&self, most: usize, upto: usize) -> Option<usize> {
+        if !self.pool_can_wait() {
+            return None;
+        }
+        let row = self.model.config.head_width() * std::mem::size_of::<f32>() * self.max_batch;
+        let room = self.span_room(0, upto);
+        let fits = |b: usize, slots: usize| room.free >= b * row && room.slots(b * row) >= slots;
+        (2..=most).rev().find(|&b| fits(b, room.most / 2 + 1)).or_else(|| (2..=most.min(4)).rev().find(|&b| fits(b, 0)))
     }
 
     /// Of a prompt with `done` tokens in the caches, `len` in all and an
@@ -2921,9 +2862,13 @@ impl Runtime {
             None if len > done => (len - done - 1) / mb * mb,
             None => 0,
         };
-        let take = if take > self.layered_span() { self.layered_span() } else { take };
+        let mut take = take.min(self.layered_span(done + take));
+        // A pool of experts takes a few tokens as one pass over all layers.
+        if !self.pool_captures(mb) && take % mb < GROUPED_MIN {
+            take -= take % mb;
+        }
         if take <= mb || prompt[done..done + take].iter().any(|&t| is_image_token(t))
-            || self.n_past + take > self.ctx || (only_experts && !self.span_pays(take)) {
+            || self.n_past + take > self.ctx || (only_experts && !self.span_pays(take, done + take)) {
             return 0;
         }
         take
@@ -2944,8 +2889,12 @@ impl Runtime {
     /// device, with the batch and its first position.
     pub(crate) fn step_layered(&mut self, tokens: &[u32],
                                after: &mut dyn FnMut(&mut Self, &[u32], usize) -> Result<()>) -> Result<()> {
-        self.kv_loan_guard(self.n_past + tokens.len())?;
-        self.prompt_begins()?;
+        self.loan_guard(self.n_past + tokens.len(), tokens.len())?;
+        self.index_follow()?;
+        // The layers' tables are rewritten from the experts' places.
+        self.settle_moves()?;
+        self.spare_lend()?;
+        self.pool_forgive();
         let cfg = self.model.config.clone();
         if let Some(sp) = self.spec.as_mut() {
             sp.synced = false;
@@ -2971,13 +2920,15 @@ impl Runtime {
                 device::set_device(dev)?;
                 let len = tokens.len() * width;
                 let saved_bytes = if hc { 1 } else { 2 } * len * std::mem::size_of::<f32>();
-                let (sx, saved_vram) = self.span_setup(si, saved_bytes, chunks.len())?;
+                let waits = si == 0 && self.pool_can_wait();
+                let (sx, saved_vram) = self.span_setup(si, saved_bytes, chunks.len(), waits, start + tokens.len())?;
                 span.push(sx);
                 // Runs of layers: the VRAM ones together, each staged one alone.
                 let n_local = self.states[si].layers.len();
                 let staged = |rt: &Self, j: usize| {
                     let l = rt.states[si].layers[j];
                     !rt.model.layers[l].ram_copies.is_empty() || (span[si].is_some() && rt.host_experts_of(l).is_some())
+                        || (waits && rt.model.layers[l].pool.is_some())
                 };
                 let mut segs: Vec<std::ops::Range<usize>> = Vec::new();
                 let mut i = 0;
@@ -3061,6 +3012,7 @@ impl Runtime {
                                 }
                             } else {
                                 let (sx, sxb) = saved[si].as_ref().expect("allocated for several runs");
+                                self.pool_catch_up(si, sx, off * width, n * width)?;
                                 airun_cuda::copy_d2d(st.x.as_mut_ptr(), sx.offset_ptr(off * width), n * row, &st.stream)?;
                                 if let Some(sxb) = sxb {
                                     airun_cuda::copy_d2d(st.xb.as_mut_ptr(), sxb.offset_ptr(off * width), n * row,
@@ -3076,7 +3028,13 @@ impl Runtime {
                             self.ple_fill_after(&tokens[..off], &ids)?;
                             self.ple_upload(si, n, true)?;
                         }
-                        self.shard_layers(si, seg.clone(), n, &cfg)?;
+                        // The pool's part of the layer is added to the saved rows
+                        // while the next batches run.
+                        self.put_off = waits && seg.len() == 1 && saved[si].as_ref().is_some_and(|(sx, _)| !sx.is_in_ram())
+                            && self.model.layers[self.states[si].layers[seg.start]].pool.is_some();
+                        let ran = self.shard_layers(si, seg.clone(), n, &cfg);
+                        let put_off = std::mem::take(&mut self.put_off);
+                        ran?;
                         if last_seg && last_shard {
                             self.shard_output(n, &cfg)?;
                             // As after a step: the MTP head's attention counts its keys
@@ -3087,6 +3045,9 @@ impl Runtime {
                             let st = &self.states[si];
                             let (sx, sxb) = saved[si].as_ref().expect("allocated when not the end");
                             airun_cuda::copy_d2d(sx.offset_ptr(off * width), st.x.as_ptr(), n * row, &st.stream)?;
+                            if put_off {
+                                self.pool_put_off(si, sx, off * width)?;
+                            }
                             if let Some(sxb) = sxb {
                                 airun_cuda::copy_d2d(sxb.offset_ptr(off * width), st.xb.as_ptr(), n * row, &st.stream)?;
                             }
@@ -3099,6 +3060,9 @@ impl Runtime {
                 }
                 // The next shard reads the rows saved on this one's stream.
                 device::set_device(dev)?;
+                if let Some((sx, _)) = &saved[si] {
+                    self.pool_catch_up(si, sx, 0, len)?;
+                }
                 self.states[si].stream.synchronize()?;
             }
             Ok(())
@@ -3126,6 +3090,7 @@ impl Runtime {
         }
         drop(span);
         drop(saved);
+        self.spare_back()?;
         self.n_past = start + tokens.len();
         result?;
         self.history.extend_from_slice(tokens);
@@ -3140,7 +3105,7 @@ impl Runtime {
         let (Some(gm), true) = (&gate_exps.mapped, up_exps.mapped.is_some() && down_exps.mapped.is_some()) else {
             return None;
         };
-        let n = gm.place.borrow().iter().filter(|p| p.is_err()).count();
+        let n = gm.place.borrow().iter().filter(|p| crate::model::in_host(p)).count();
         (n > 0).then_some(([gate_exps, up_exps, down_exps], n))
     }
 
@@ -3164,31 +3129,35 @@ impl Runtime {
         (most > 0).then_some((most, sub))
     }
 
-    /// VRAM a layer-by-layer pass leaves free on a device: what a pass and a
-    /// snapshot may still allocate.
-    const SPAN_SPARE: usize = 256 << 20;
-
-    /// How many of shard `si`'s host-side experts an area could hold in the
-    /// VRAM free now, less `saved` bytes: alone, and as one of two.
-    fn span_room(&self, si: usize, saved: usize) -> Option<(usize, usize, usize, [usize; 3])> {
-        let (most, sub) = self.span_need(si)?;
-        let free = airun_cuda::device::mem_info(self.states[si].device).map_or(0, |(f, _)| f as usize);
-        let room = free.saturating_sub(Self::SPAN_SPARE + saved) / sub.iter().sum::<usize>().max(1);
-        Some((most, most.min(room), most.min(room / 2), sub))
+    /// The VRAM shard `si` has for a layer-by-layer pass over the tokens before
+    /// `upto`: what is free less what a pass and a snapshot may still allocate,
+    /// and the KV cache's rows past them.
+    fn span_room(&self, si: usize, upto: usize) -> SpanRoom {
+        let (most, sub) = self.span_need(si).unwrap_or_default();
+        let free = airun_cuda::device::mem_info(self.states[si].device).map_or(0, |(f, _)| f as usize)
+            + self.spare_bytes(si);
+        let keep = if self.snap_dev.is_some() || self.snap_dev_off { 64 << 20 } else { 256 << 20 };
+        SpanRoom { most, sub, free: free.saturating_sub(keep), kv: self.kv_unused(si, upto) }
     }
 
-    /// Whether `take` tokens are worth a layer-by-layer pass for host-side
-    /// experts alone: some shard has the VRAM for areas that pay (see
-    /// span_plan.rs). With two areas the copies hide behind the kernels and
-    /// one and a half batches are enough (Qwen4 Flash-Next, batches of 1024:
-    /// below that level or slower, from there ~3-12% faster); a single one is
-    /// on the path and takes three.
-    fn span_pays(&self, take: usize) -> bool {
+    /// Whether `take` tokens, up to position `upto`, are worth a layer-by-layer
+    /// pass for host-side experts alone: some shard has the VRAM for areas that
+    /// pay (see span_plan.rs), or the home of an expert pool for the rows its
+    /// answers are added to later. With two areas the copies hide behind the
+    /// kernels and one and a half batches are enough (Qwen4 Flash-Next, batches
+    /// of 1024: below that level or slower, from there ~3-12% faster); a single
+    /// one is on the path and takes three.
+    fn span_pays(&self, take: usize, upto: usize) -> bool {
         let mb = self.max_batch;
+        let batches = take.div_ceil(mb);
+        if batches >= 2 && self.batches_in_vram(batches, upto) == Some(batches) {
+            return true;
+        }
         let mut pays = false;
         for si in 0..self.states.len() {
-            let Some((most, one, two, sub)) = self.span_room(si, 0) else { continue };
-            let least = match crate::span_plan::fits(most, one, two) {
+            let room = self.span_room(si, upto);
+            let (one, two) = room.areas(0);
+            let least = match crate::span_plan::fits(room.most, one, two) {
                 (_, true) => (mb * 3).div_ceil(2),
                 (true, false) => 3 * mb,
                 _ => continue,
@@ -3196,7 +3165,7 @@ impl Runtime {
             if take < least {
                 return false;
             }
-            pays |= crate::span_plan::choose(most, one, two, take.div_ceil(mb), &self.span_costs(si, &sub)).is_some();
+            pays |= crate::span_plan::choose(room.most, one, two, batches, &self.span_costs(si, &room.sub)).is_some();
         }
         pays
     }
@@ -3247,81 +3216,105 @@ impl Runtime {
         self.model.expert_profile.as_ref()?.borrow().shares(layer)
     }
 
-    /// The expert areas of shard `si` for a layer-by-layer pass of `batches`
-    /// that saves `saved_bytes` of rows there, and whether those rows go in
-    /// VRAM: they do when two areas still fit beside them, or in what the
-    /// areas leave. How many areas and of what size: span_plan.rs.
-    fn span_setup(&self, si: usize, saved_bytes: usize, batches: usize) -> Result<(Option<SpanExperts>, bool)> {
+    /// The expert areas of shard `si` for a layer-by-layer pass of `batches`,
+    /// up to position `upto`, that saves `saved_bytes` of rows there, and
+    /// whether those rows go in VRAM: they do when two areas still fit beside
+    /// them, or in what the areas leave, or before any area when the pass
+    /// `waits` for a pool's answers on them. How many areas and of what size:
+    /// span_plan.rs.
+    fn span_setup(&mut self, si: usize, saved_bytes: usize, batches: usize, waits: bool, upto: usize)
+        -> Result<(Option<SpanExperts>, bool)> {
         let dev = self.states[si].device;
-        let avail = || airun_cuda::device::mem_info(dev).map_or(0, |(f, _)| f as usize).saturating_sub(Self::SPAN_SPARE);
-        let Some((most, one, two, sub)) = self.span_room(si, 0) else { return Ok((None, avail() >= saved_bytes)) };
-        let beside = self.span_room(si, saved_bytes).map_or(0, |r| r.2);
-        let two = if crate::span_plan::fits(most, 0, beside).1 { beside } else { two };
-        let Some((cap, wanted)) = crate::span_plan::choose(most, one, two, batches, &self.span_costs(si, &sub)) else {
-            return Ok((None, avail() >= saved_bytes));
+        let room = self.span_room(si, upto);
+        let fits_saved = room.free >= saved_bytes;
+        if room.most == 0 {
+            return Ok((None, fits_saved));
+        }
+        let first = waits && fits_saved;
+        let (one, mut two) = room.areas(if first { saved_bytes } else { 0 });
+        let beside = room.areas(saved_bytes).1;
+        if fits_saved && crate::span_plan::fits(room.most, 0, beside).1 {
+            two = beside;
+        }
+        let Some((cap, wanted)) = crate::span_plan::choose(room.most, one, two, batches, &self.span_costs(si, &room.sub))
+        else {
+            return Ok((None, fits_saved));
         };
-        let per: usize = sub.iter().sum();
-        let saved_vram = avail() >= wanted * cap * per + saved_bytes;
-        let mut areas = Vec::with_capacity(wanted);
-        for _ in 0..wanted {
-            match DeviceBuffer::<u8>::new(dev, cap * per) {
-                Ok(buf) => areas.push(SpanArea { buf, ready: airun_cuda::Event::new()?, free: airun_cuda::Event::new()?,
-                    layer: None, applied: None, over: Default::default() }),
+        // The KV cache's rows first, whose loans end here.
+        let per: usize = room.sub.iter().sum();
+        let mut slots = Vec::with_capacity(wanted * cap);
+        if !room.kv.is_empty() {
+            self.loan_guard(self.ctx, 0)?;
+        }
+        for &(at, bytes) in &room.kv {
+            room.cut(at, bytes / per, wanted * cap, &mut slots);
+        }
+        let own = wanted * cap - slots.len();
+        let saved_vram = room.free >= own * per + saved_bytes;
+        device::set_device(dev)?;
+        let own = if own == 0 { None } else {
+            match DeviceBuffer::<u8>::new(dev, own * per + 256) {
+                Ok(buf) => {
+                    room.cut((buf.as_ptr() as u64).next_multiple_of(256), own, wanted * cap, &mut slots);
+                    Some(buf)
+                }
                 Err(_) => {
                     // SAFETY: only reads and resets the runtime's last-error slot.
                     unsafe { airun_cuda::ffi::airun_clear_error() };
-                    break;
+                    None
                 }
             }
+        };
+        let cap = slots.len() / wanted;
+        if cap * 4 < room.most {
+            return Ok((None, fits_saved));
         }
-        if areas.is_empty() {
-            return Ok((None, saved_vram));
-        }
-        Ok((Some(SpanExperts { copy: Stream::new(dev)?, areas, cap, sub }), saved_vram))
+        let areas = slots.chunks_exact(cap).map(|s| Ok(SpanArea { slots: s.to_vec(), ready: airun_cuda::Event::new()?,
+            free: airun_cuda::Event::new()?, layer: None, applied: None, over: Default::default() }))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((Some(SpanExperts { copy: Stream::new(dev)?, areas, _own: own }), saved_vram))
     }
 
     /// Queues the copies of layer `layer`'s host-side experts (the most routed
-    /// ones, if the area holds fewer) into area `a`
-    /// of shard `si`, on the copy stream once the area's last reader is done.
+    /// ones, if the area holds fewer) into area `a` of shard `si`, on the copy
+    /// stream once the area's last reader is done.
     fn span_fill(&self, sx: &mut SpanExperts, a: usize, si: usize, layer: usize) -> Result<()> {
         let Some((tensors, n_host)) = self.host_experts_of(layer) else { return Ok(()) };
         let gm = tensors[0].mapped.as_ref().expect("host_experts_of checked it");
         let ne = gm.place.borrow().len();
-        let mut chosen = vec![n_host <= sx.cap; ne];
-        if n_host > sx.cap {
+        let area = &mut sx.areas[a];
+        let cap = area.slots.len();
+        let mut chosen = vec![n_host <= cap; ne];
+        if n_host > cap {
             let st = &self.states[si];
             let local = st.layers.iter().position(|&l| l == layer).unwrap_or(0);
-            let scores = st.moe.as_ref().map(|m| m.scores.borrow().clone()).unwrap_or_default();
-            let shares = self.span_shares(layer)
-                .unwrap_or_else(|| scores.get(local * ne..(local + 1) * ne).map_or(vec![0.0; ne], <[f32]>::to_vec));
+            let shares = self.span_shares(layer).or_else(|| st.moe.as_ref()?.moves.as_ref()
+                .map(|mv| mv.borrow().layer_scores(local, ne).to_vec())).unwrap_or_else(|| vec![0.0; ne]);
             let score = |e: usize| shares[e];
             let mut host = gm.host_experts();
             host.sort_by(|x, y| score(y.0).total_cmp(&score(x.0)));
-            for &(e, _) in host.iter().take(sx.cap) {
+            for &(e, _) in host.iter().take(cap) {
                 chosen[e] = true;
             }
         }
-        let area = &mut sx.areas[a];
         sx.copy.wait_for(&area.free)?;
-        let mut base = area.buf.as_ptr() as u64;
         for (ti, t) in tensors.iter().enumerate() {
             let tm = t.mapped.as_ref().expect("host_experts_of checked it");
             let stride = t.expert_stride;
-            let list: Vec<(usize, usize)> = tm.host_experts().into_iter().filter(|&(e, _)| chosen[e])
-                .take(sx.cap).collect();
-            // Experts whose host copies are adjacent go in one copy.
+            let list: Vec<(usize, usize)> = tm.host_experts().into_iter().filter(|&(e, _)| chosen[e]).take(cap).collect();
+            let to = |i: usize| area.slots[i][ti];
+            // Experts next to each other in both places go in one copy.
             let mut i = 0;
             while i < list.len() {
                 let mut r = i + 1;
-                while r < list.len() && list[r].1 == list[r - 1].1 + 1 {
+                while r < list.len() && list[r].1 == list[r - 1].1 + 1 && to(r) == to(r - 1) + stride as u64 {
                     r += 1;
                 }
-                airun_cuda::copy_h2d((base + (i * stride) as u64) as *mut std::ffi::c_void, tm.host_copy(list[i].1, stride),
-                    (r - i) * stride, &sx.copy)?;
+                airun_cuda::copy_h2d(to(i) as *mut std::ffi::c_void, tm.host_copy(list[i].1, stride), (r - i) * stride,
+                    &sx.copy)?;
                 i = r;
             }
-            area.over[ti] = list.iter().enumerate().map(|(i, &(e, _))| (e, base + (i * stride) as u64)).collect();
-            base += (sx.cap * sx.sub[ti]) as u64;
+            area.over[ti] = list.iter().enumerate().map(|(i, &(e, _))| (e, area.slots[i][ti])).collect();
         }
         area.ready.record(&sx.copy)?;
         area.layer = Some(layer);
@@ -3393,8 +3386,9 @@ impl Runtime {
         dg.position.as_mut_slice()[0] = self.n_past as i32;
 
         let timing = host_timing().then(|| (std::time::Instant::now(), std::cell::Cell::new(0.0f64)));
-        let mut result = Ok(());
+        let mut result = self.pool_start(1, false, false);
         'shards: for si in 0..self.states.len() {
+            if result.is_err() { break; }
             if si > 0 {
                 result = self.handoff(si, 1);
                 if result.is_err() { break; }
@@ -3423,6 +3417,10 @@ impl Runtime {
                     let t = std::time::Instant::now();
                     result = self.ple_fill(dg.token.as_slice());
                     if let Some((_, ple)) = &timing { ple.set(t.elapsed().as_secs_f64() * 1000.0); }
+                    if result.is_err() { break 'shards; }
+                }
+                if si == 0 && self.pool_rest_at(piece) {
+                    result = self.pool_start(1, true, false);
                     if result.is_err() { break 'shards; }
                 }
                 result = dg.graphs[si][pi].launch(&self.states[si].stream).map_err(Into::into);
@@ -3476,6 +3474,13 @@ impl Runtime {
         }).collect()
     }
 
+    /// Whether the second part of the pool's pass ([`Self::pool_start`]) goes
+    /// out ahead of this piece of the first shard: the PLE layer's, or the
+    /// first where there is none.
+    fn pool_rest_at(&self, piece: &DecodePiece) -> bool {
+        piece.ple || (piece.input && self.model.config.ple.is_none())
+    }
+
     /// Queues one decode piece of shard `si` (see [`Self::decode_pieces`]):
     /// [`Self::queue_shard`]'s work for its layers.
     fn queue_piece(&mut self, si: usize, piece: &DecodePiece, token_ids: &[i32], positions: &[i32]) -> Result<()> {
@@ -3507,7 +3512,7 @@ impl Runtime {
         // Callers guard before any capture; this catches the rest.
         if upload {
             let upto = positions.iter().max().map_or(0, |&p| p.max(0) as usize + 1);
-            self.kv_loan_guard(upto)?;
+            self.loan_guard(upto, positions.len())?;
         }
         // The previous batch's PLE upload may still be queued behind a shard
         // that runs asynchronously (see handoff); its staging is refilled
@@ -3517,6 +3522,14 @@ impl Runtime {
                 ps.uploaded.synchronize()?;
             }
         }
+        // The pool waits only so long for a layer's rows, and reading the PLE
+        // rows takes as long as the disk does: first, if it takes part.
+        if upload && self.pool.is_some() && token_ids.len() < GROUPED_MIN {
+            self.ple_fill(token_ids)?;
+        }
+        let verify = self.defer && self.mixed.is_none();
+        self.pool_start(token_ids.len(), false, verify)?;
+        self.pool_start(token_ids.len(), true, verify)?;
         for si in 0..self.states.len() {
             let t = host_timing().then(std::time::Instant::now);
             if si > 0 {
@@ -3546,6 +3559,7 @@ impl Runtime {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_PREFILL_GRAPH").is_ok_and(|v| v.trim() != "0"));
         self.states.len() > 1 && !off && !self.prefill_graph_off && !graphs_disabled() && !self.defer && self.mixed.is_none()
+            && self.pool.is_none()
             && !self.states.iter().any(|s| s.moe.as_ref().is_some_and(|m| m.upload.is_some()))
             && !self.model.layers.iter().any(|l| !l.ram_copies.is_empty())
     }
@@ -3565,7 +3579,7 @@ impl Runtime {
     /// first GPU's EarlyInputs ([`Self::prefetch_inputs`]).
     fn queue_forward_graphed(&mut self, token_ids: &[i32], positions: &[i32], pre: (bool, bool)) -> Result<()> {
         let upto = positions.iter().max().map_or(0, |&p| p.max(0) as usize + 1);
-        self.kv_loan_guard(upto)?;
+        self.loan_guard(upto, positions.len())?;
         let next = self.next_chunk.take();
         // As in queue_forward_with: the previous batch's PLE upload must have
         // read the pinned rows refilled below (prefetched rows are not).
@@ -4047,6 +4061,9 @@ impl Runtime {
             if fill_ple {
                 self.ple_fill(token_ids)?;
             }
+            if self.ple_shared() {
+                return Ok(());
+            }
             self.ple_upload(si, token_ids.len(), record_ple_event)?;
         }
         Ok(())
@@ -4054,6 +4071,13 @@ impl Runtime {
 
     /// Shard `si`'s layers at positions `locals` of its list, over `n` rows.
     fn shard_layers(&mut self, si: usize, locals: std::ops::Range<usize>, n: usize, cfg: &Config) -> Result<()> {
+        // The output's mix does the last layer's combine; whatever else comes
+        // after these layers reads the streams as they are.
+        let at_output = si + 1 == self.states.len() && locals.end == self.states[si].layers.len();
+        if let Some(h) = self.states[si].hc.as_ref().filter(|_| locals.start == 0) {
+            // Left by a pass that failed half way.
+            h.pending.set(None);
+        }
         for local in locals {
             let layer = self.states[si].layers[local];
             // A layer kept in RAM (--alloc): copy its weights into the staging
@@ -4090,7 +4114,7 @@ impl Runtime {
             crate::cpu::set_layer_resident(false);
             ran?;
         }
-        Ok(())
+        if at_output { Ok(()) } else { self.hc_settle(si, cfg) }
     }
 
     /// The end of the last shard's part: the final norm and the logits of the
@@ -4104,7 +4128,7 @@ impl Runtime {
         // The last layer's residual add already left this norm in xb; on a
         // hyper-connection model the final mix is the norm.
         if let Some(head) = &self.model.hc_head {
-            self.hc_mix(last, head, n, &cfg)?;
+            self.hc_mix(last, head, false, n, &cfg)?;
         } else if fused_norms_disabled() || st.layers.is_empty() {
             ops::rmsnorm(
                 st.xb.as_mut_ptr(),
@@ -4298,7 +4322,6 @@ impl Runtime {
                 sp.synced = false;
             }
         }
-        self.prompt_begins()?;
         let start_slot = self.n_past;
         let before = self.rope_shift;
         let t0 = self.n_past as i32 - self.rope_shift;
@@ -4483,6 +4506,7 @@ impl Runtime {
         if s >= self.slots.len() {
             return Err(CoreError::Other(format!("slot {s} does not exist ({} slots)", self.slots.len())));
         }
+        self.late_settle()?;
         // Rows prefetched for the slot being left follow its history.
         self.prefetched = None;
         let a = self.active_slot;
@@ -4515,9 +4539,9 @@ impl Runtime {
             let incoming = self.slots[s].head.take();
             self.slots[a].head = sp.swap_head(incoming);
             // These captured the old slot's delta-net, KV and head addresses.
-            sp.vsgraph = None;
+            sp.vgraphs.clear();
             sp.agraphs.clear();
-            sp.parked.clear();
+            sp.dgraphs.clear();
             sp.cgraphs.clear();
             sp.forget_head_graph();
         }
@@ -4598,9 +4622,9 @@ impl Runtime {
         self.chain = None;
         self.mixed_graphs = None;
         if let Some(sp) = self.spec.as_mut() {
-            sp.vsgraph = None;
+            sp.vgraphs.clear();
             sp.agraphs.clear();
-            sp.parked.clear();
+            sp.dgraphs.clear();
             sp.cgraphs.clear();
             sp.forget_head_graph();
         }
@@ -4678,7 +4702,7 @@ impl Runtime {
     /// weight once for all the rows -- what makes serving several requests
     /// faster than taking them in turn.
     pub fn decode_rows(&mut self, rows: &[(usize, u32)]) -> Result<&mut [f32]> {
-        self.kv_loan_guard(self.n_past + 1)?;
+        self.loan_guard(self.n_past + 1, rows.len())?;
         if rows.len() == 1 {
             self.switch_slot(rows[0].0)?;
             self.rows_last = 1;
@@ -4691,7 +4715,8 @@ impl Runtime {
         let (dev, host) = self.rows_logits.as_mut().expect("decode_rows_queue allocates them");
         dev.copy_to_host(&mut host.as_mut_slice()[..n * vocab], &st.stream)?;
         st.stream.synchronize()?;
-        Ok(&mut host.as_mut_slice()[..n * vocab])
+        self.experts_ok()?;
+        Ok(&mut self.rows_logits.as_mut().expect("read above").1.as_mut_slice()[..n * vocab])
     }
 
     /// [`Self::decode_rows`] for samplers that work from a row's best logits
@@ -4708,7 +4733,7 @@ impl Runtime {
     pub fn decode_rows_sparse(&mut self, rows: &[(usize, u32)]) -> Result<Option<Vec<(u32, f32)>>> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_SPARSE_SAMPLING").is_ok_and(|v| v.trim() != "0"));
-        self.kv_loan_guard(self.n_past + 1)?;
+        self.loan_guard(self.n_past + 1, rows.len())?;
         if rows.len() == 1 {
             self.switch_slot(rows[0].0)?;
             self.rows_last = 1;
@@ -4723,6 +4748,7 @@ impl Runtime {
         device::set_device(st.device)?;
         let Some(scratch) = scratch else {
             st.stream.synchronize()?;
+            self.experts_ok()?;
             return Ok(None);
         };
         if self.rows_topk.as_ref().is_none_or(|(o, s, _)| o.len() < 2 * n * k || s.len() < scratch) {
@@ -4736,7 +4762,9 @@ impl Runtime {
         out.copy_to_host(&mut host.as_mut_slice()[..2 * n * k], &st.stream)?;
         st.stream.synchronize()?;
         let h = host.as_slice();
-        Ok(Some((0..n * k).map(|i| (h[n * k + i].to_bits(), h[i])).collect()))
+        let cands = (0..n * k).map(|i| (h[n * k + i].to_bits(), h[i])).collect();
+        self.experts_ok()?;
+        Ok(Some(cands))
     }
 
     /// Row `b`'s full logits from the last [`Self::decode_rows_sparse`], to
@@ -4806,7 +4834,7 @@ impl Runtime {
         self.mixed = Some(rows.iter().map(|&(s, _)| s).collect());
         self.image_rows = Some(n);
         self.skip_logits = true;
-        let graphed = !graphs_disabled() && !mixed_graphs_disabled() && !self.mixed_graph_off
+        let graphed = !graphs_disabled() && !mixed_graphs_disabled() && !self.mixed_graph_off && self.pool_captures(n)
             && !self.states.iter().any(|s| s.moe.as_ref().is_some_and(|m| m.upload.is_some()));
         let queued = if graphed {
             let mut launched = false;
@@ -4934,8 +4962,9 @@ impl Runtime {
             self.mixed_graphs = Some(mg);
             return Err(e);
         }
-        let mut result = Ok(());
+        let mut result = self.pool_start(n, false, false).and_then(|_| self.pool_start(n, true, false));
         for si in 0..self.states.len() {
+            if result.is_err() { break; }
             if si > 0 {
                 result = self.handoff(si, n);
                 if result.is_err() { break; }
@@ -4990,12 +5019,29 @@ impl Runtime {
         common
     }
 
+    /// Empties slot `s` after a pass through it failed: its caches may hold
+    /// part of that pass, so the request sent again starts from its prompt.
+    pub fn forget_slot(&mut self, s: usize) {
+        if s == self.active_slot {
+            self.reset();
+        } else if let Some(slot) = self.slots.get_mut(s) {
+            slot.n_past = 0;
+            slot.history.clear();
+            slot.turn_snap = None;
+            slot.image_spans.clear();
+        }
+        self.set_head_synced(s, false);
+    }
+
     /// Drops the cache cursor back to `n`, discarding what came after.
     ///
     /// Only ever called with a value [`reusable_prefix`] returned, which is what
     /// makes it safe on hybrids: there it is the full history, the turn
     /// snapshot's point (whose recurrent state is put back here) or zero.
     fn rewind_to(&mut self, n: usize) {
+        // What a pass that failed halfway left behind is not this sequence's
+        // error; a GPU that fails here fails its next pass.
+        let _ = self.experts_forget();
         if n == 0 {
             self.reset();
             return;
@@ -5392,10 +5438,10 @@ impl Runtime {
         let next = self.next_norm(si, local);
         let stash = self.states[si].stash.get(local).and_then(|s| s.as_ref()).filter(|_| self.defer);
         if cfg.hc.is_some() {
-            return self.run_block_hc(si, &self.model.layers[layer], &self.states[si].states[local], stash,
+            return self.run_block_hc(si, &self.model.layers[layer], &self.states[si].states[local], stash, Rows::All,
                 layer, n, cfg);
         }
-        self.run_block(si, &self.model.layers[layer], &self.states[si].states[local], stash, layer,
+        self.run_block(si, &self.model.layers[layer], &self.states[si].states[local], stash, Rows::All, layer,
             n, cfg, norm_first, next)
     }
 
@@ -5409,6 +5455,7 @@ impl Runtime {
         w: &crate::model::LayerWeights,
         state: &LayerState,
         stash: Option<&DeltaStash>,
+        rows: Rows,
         layer: usize,
         n: usize,
         cfg: &Config,
@@ -5441,10 +5488,18 @@ impl Runtime {
             st.xb2.fill_zero(stream)?;
         } else {
             match &w.block {
-                Block::Attention(a) => self.run_attention(si, state, layer, a, n, cfg)?,
+                Block::Attention(a) => self.run_attention(si, state, layer, a, rows, n, cfg)?,
                 Block::Linear(l) => self.run_linear_attention(si, state, stash, layer, l, n, cfg)?,
             }
         }
+        let n = match rows {
+            Rows::All => n,
+            Rows::Last => {
+                last_row_first(&st.x, n, cfg.n_embd, stream)?;
+                1
+            }
+            Rows::None => return Ok(()),
+        };
         trace_block(st, layer, kind, n, cfg)?;
 
         // --- feed-forward ---
@@ -5510,6 +5565,7 @@ impl Runtime {
         w: &crate::model::LayerWeights,
         state: &LayerState,
         stash: Option<&DeltaStash>,
+        rows: Rows,
         layer: usize,
         n: usize,
         cfg: &Config,
@@ -5521,39 +5577,114 @@ impl Runtime {
             "layer {layer} has no hyper-connection weights; the file is incomplete")))?;
 
         if let Some(p) = &w.ple {
+            self.hc_settle(si, cfg)?;
             self.run_ple(si, p, n, cfg)?;
         }
 
-        let parts = self.hc_mix(si, mix_attn, n, cfg)?;
+        let mixed = self.hc_mix(si, mix_attn, false, n, cfg)?;
         match &w.block {
-            Block::Attention(a) => self.run_attention(si, state, layer, a, n, cfg)?,
+            Block::Attention(a) => self.run_attention(si, state, layer, a, rows, n, cfg)?,
             Block::Linear(l) => self.run_linear_attention(si, state, stash, layer, l, n, cfg)?,
         }
+        let n = match rows {
+            Rows::All => n,
+            Rows::Last => {
+                last_row_first(&st.x, n, streams * cfg.n_embd, &st.stream)?;
+                last_row_first(&h.inject, n, if mixed == Mixed::Whole { streams } else { streams * streams }, &st.stream)?;
+                1
+            }
+            Rows::None => return Ok(()),
+        };
         trace_block(st, layer, "mixer", n, cfg)?;
-        hc_combine(st, h, parts, n, streams, cfg.n_embd)?;
+        self.hc_combine(si, mixed, [std::ptr::null(); 3], n, cfg)?;
 
-        let parts = self.hc_mix(si, mix_ffn, n, cfg)?;
+        let mixed = self.hc_mix(si, mix_ffn, true, n, cfg)?;
+        let mut more = [std::ptr::null(); 3];
         match &w.ffn {
+            // The combine adds what the CPU and another GPU answered.
+            FfnWeights::Moe { router, gate_exps, up_exps, down_exps, shared }
+                if mixed != Mixed::Whole && self.takes_few(si, layer, n) && std::env::var_os("AIRUN_TRACE_LAYERS").is_none() =>
+                more = self.run_moe_few(si, layer, router, [gate_exps, up_exps, down_exps], shared.as_ref(), n, cfg)?,
             FfnWeights::Moe { router, gate_exps, up_exps, down_exps, shared } =>
                 self.run_moe(si, layer, router, gate_exps, up_exps, down_exps, shared.as_ref(), n, cfg)?,
             FfnWeights::Dense { .. } => return Err(CoreError::Other(
                 "a hyper-connection model with a dense feed-forward is not supported yet".into())),
         }
         trace_block(st, layer, "ffn", n, cfg)?;
-        hc_combine(st, h, parts, n, streams, cfg.n_embd)
+        self.hc_combine(si, mixed, more, n, cfg)
     }
 
-    /// A hyper-connection mix of the streams in x into xb (and, when the mix
-    /// has one, the stream weights for the next combine into the inject
-    /// scratch). True when those weights were left as per-stream parts (a
-    /// fused mix): the combine after the block sums them (`hc_combine`).
-    fn hc_mix(&self, si: usize, mix: &crate::model::HcMix, n: usize, cfg: &Config) -> Result<bool> {
+    /// The combine after a block: its output in xb2, and `more` rows of it
+    /// unless the weights are whole, added into every stream of x under the
+    /// weights the mix before the block left. A mix of a few tokens leaves it
+    /// to the next one: [`Self::hc_settle`] before anything else reads x.
+    fn hc_combine(&self, si: usize, mixed: Mixed, more: moe_few::More, n: usize, cfg: &Config) -> Result<()> {
+        let st = &self.states[si];
+        let h = st.hc.as_ref().ok_or_else(|| CoreError::Other("hyper-connection model without its scratch".into()))?;
+        let (streams, d) = (cfg.hc.as_ref().map_or(1, |h| h.count), cfg.n_embd);
+        match mixed {
+            Mixed::Whole => hc::hc_post(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, d, &st.stream)?,
+            Mixed::Shares => hc::hc_post_parts(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, d, more,
+                &st.stream)?,
+            Mixed::Few { ffn } => h.pending.set(Some(Pending { n, more, ffn })),
+        }
+        Ok(())
+    }
+
+    /// The combine left to the next mix, if any, now.
+    fn hc_settle(&self, si: usize, cfg: &Config) -> Result<()> {
+        let st = &self.states[si];
+        let Some(h) = &st.hc else { return Ok(()) };
+        if let Some(p) = h.pending.take() {
+            hc::hc_post_parts(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.shares(p.ffn).as_ptr(), p.n,
+                cfg.hc.as_ref().map_or(1, |h| h.count), cfg.n_embd, p.more, &st.stream)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `n` tokens go through `mix` in the three launches of
+    /// kernels/hc_mix.cu.
+    fn hc_mix_few(&self, mix: &crate::model::HcMix, n: usize, cfg: &Config) -> bool {
+        let Some(h) = cfg.hc.as_ref().filter(|h| h.count == 4 && n <= HC_MIX_MAX && !hc_fused_disabled()) else {
+            return false;
+        };
+        let q8_0 = |w: &GpuTensor, rows: usize, k: usize| w.kernel_type().0 == 8 && w.rows == rows && w.k == k
+            && w.row_bytes == k / 32 * 34 && w.global_scale == 1.0 && w.n_experts <= 1 && !on_cpu(w);
+        let wide = h.count * cfg.n_embd;
+        !matvec_f32_forced() && q8_0(&mix.down, h.low_rank, wide) && q8_0(&mix.up, wide, h.low_rank)
+            && mix.inject.as_ref().is_none_or(|w| w.kernel_type().0 == 30 && w.rows == h.count && w.k == wide
+                && w.global_scale == 1.0 && w.n_experts <= 1 && !on_cpu(w))
+            && hc::mix_takes(cfg.n_embd, h.low_rank, n,
+                [mix.norm.as_ptr(), mix.inject.as_ref().map_or(std::ptr::null(), |w| w.ptr())])
+    }
+
+    /// A hyper-connection mix of the streams in x into xb and, when the mix
+    /// has them, the stream weights for the combine after the next block
+    /// (`ffn`: a feed-forward). First the combine the block before left.
+    fn hc_mix(&self, si: usize, mix: &crate::model::HcMix, ffn: bool, n: usize, cfg: &Config) -> Result<Mixed> {
         let st = &self.states[si];
         let stream = &st.stream;
         let hcfg = cfg.hc.ok_or_else(|| CoreError::Other("hyper-connection mix without a config".into()))?;
         let h = st.hc.as_ref().ok_or_else(|| CoreError::Other("hyper-connection model without its scratch".into()))?;
         let d = cfg.n_embd;
         let count = hcfg.count;
+        if self.hc_mix_few(mix, n, cfg) && h.pending.get().is_none_or(|p| p.n == n && p.ffn != ffn) {
+            let null = std::ptr::null::<std::ffi::c_void>();
+            let (b, more, was) = h.pending.take().map_or((null, [null; 3], null),
+                |p| (st.xb2.as_ptr(), p.more, h.shares(p.ffn).as_ptr()));
+            st.q8act.forget();
+            hc::mix(&hc::Mix {
+                x: st.x.as_mut_ptr(), b, more, was,
+                parts: if mix.inject.is_some() { h.shares(ffn).as_mut_ptr() } else { std::ptr::null_mut() },
+                xn: h.xn.as_mut_ptr(), lo: h.lo.as_mut_ptr(), q8: st.q8act.buf.as_mut_ptr().cast(), out: st.xb.as_mut_ptr(),
+                gamma: mix.norm.as_ptr(), inject: mix.inject.as_ref().map_or(null, |w| w.ptr()),
+                down: mix.down.ptr(), up: mix.up.ptr(),
+            }, d, hcfg.low_rank, n, cfg.rms_eps, stream)?;
+            st.q8act.valid.set(true);
+            st.q8act.mixed.set(true);
+            return Ok(Mixed::Few { ffn });
+        }
+        self.hc_settle(si, cfg)?;
         // A few tokens (decode, verify): the norm also writes the down's
         // quantized input and each stream's share of the inject, and the scale
         // the up's (see rmsnorm_grouped_fused_kernel). Prompts keep the
@@ -5565,9 +5696,7 @@ impl Runtime {
         if n <= HC_FUSED_MAX && inject_ok && !hc_fused_disabled() && !on_cpu(&mix.down) && !on_cpu(&mix.up)
             && hc::rmsnorm_grouped_fused_takes(d, count, h.xn.as_ptr(), st.x.as_ptr(), mix.norm.as_ptr(), inject_ptr) {
             let q8 = &st.q8act;
-            q8.valid.set(false);
-            q8.fp4_valid.set(false);
-            q8.host_valid.set(false);
+            q8.forget();
             let down_q8 = takes_q8(&mix.down, n) && !fp4_prefill(&mix.down, n, q8);
             let parts = if mix.inject.is_some() { h.inject.as_mut_ptr() } else { std::ptr::null_mut() };
             hc::rmsnorm_grouped_fused(h.xn.as_mut_ptr(), if down_q8 { q8.buf.as_mut_ptr() } else { std::ptr::null_mut() },
@@ -5583,7 +5712,7 @@ impl Runtime {
             q8.host_valid.set(false);
             matvec_reuse(&mix.up, &h.lo, &h.gate, n, q8, stream)?;
             hc::hc_pre(st.xb.as_mut_ptr(), h.xn.as_ptr(), h.gate.as_ptr(), n, count, d, stream)?;
-            return Ok(mix.inject.is_some());
+            return Ok(if mix.inject.is_some() { Mixed::Shares } else { Mixed::Whole });
         }
         hc::rmsnorm_grouped(h.xn.as_mut_ptr(), st.x.as_ptr(), mix.norm.as_ptr(), d, n * hcfg.count, hcfg.count,
             cfg.rms_eps, stream)?;
@@ -5598,7 +5727,7 @@ impl Runtime {
         hc::silu_scale(h.lo.as_mut_ptr(), n * hcfg.low_rank, 1.0 / hcfg.count as f32, stream)?;
         matvec(&mix.up, &h.lo, &h.gate, n, &st.q8act, stream)?;
         hc::hc_pre(st.xb.as_mut_ptr(), h.xn.as_ptr(), h.gate.as_ptr(), n, hcfg.count, d, stream)?;
-        Ok(false)
+        Ok(Mixed::Whole)
     }
 
     /// The per-layer n-gram embedding block, in place on x. Its inputs were
@@ -5613,10 +5742,16 @@ impl Runtime {
         let h = st.hc.as_ref().ok_or_else(|| CoreError::Other("hyper-connection model without its scratch".into()))?;
         let ps = h.ple.as_ref().ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
         let (d, nh) = (cfg.n_embd, hcfg.count);
-        matvec_group(&[(&p.key, &ps.key), (&p.value, &ps.value)], &ps.emb, n, &st.q8act, stream)?;
-        hc::rmsnorm_grouped(ps.key.as_mut_ptr(), ps.key.as_ptr(), p.norm_key.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
+        let value = if self.ple_shared() {
+            self.ple_take(ps, n, stream)?;
+            ps.key.offset_ptr(n * nh * d)
+        } else {
+            matvec_group(&[(&p.key, &ps.key), (&p.value, &ps.value)], &ps.emb, n, &st.q8act, stream)?;
+            hc::rmsnorm_grouped(ps.key.as_mut_ptr(), ps.key.as_ptr(), p.norm_key.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
+            ps.value.as_ptr()
+        };
         hc::rmsnorm_grouped(h.xn.as_mut_ptr(), st.x.as_ptr(), p.norm_query.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
-        hc::ple_gate(ps.gated.as_mut_ptr(), ps.key.as_ptr(), h.xn.as_ptr(), ps.value.as_ptr(), n, nh, d, stream)?;
+        hc::ple_gate(ps.gated.as_mut_ptr(), ps.key.as_ptr(), h.xn.as_ptr(), value, n, nh, d, stream)?;
         hc::rmsnorm_grouped(h.gate.as_mut_ptr(), ps.gated.as_ptr(), p.norm_conv.as_ptr(), d, n * nh, nh, cfg.rms_eps, stream)?;
         match self.mixed.as_deref() {
             // Rows of different slots: each convolves over its own slot's history.
@@ -5675,27 +5810,7 @@ impl Runtime {
         let Some(st) = self.states.iter().find(|s| s.layers.contains(&pc.layer)) else { return Ok(()) };
         let ps = st.hc.as_ref().and_then(|h| h.ple.as_ref())
             .ok_or_else(|| CoreError::Other("the PLE layer's GPU has no PLE scratch".into()))?;
-        let keep = pc.ngram - 1;
-        let mut rows = Vec::with_capacity(token_ids.len() * pc.n_heads());
-        // decode_rows: row b continues slot rows[b]'s history, not the active one's.
-        let owners: Vec<usize> = match self.mixed.as_deref() {
-            Some(slots) if !self.mixed_head => slots.to_vec(),
-            _ => vec![self.active_slot],
-        };
-        let per = token_ids.len() / owners.len();
-        for (b, &slot) in owners.iter().enumerate() {
-            let history = self.slot_history(slot);
-            // The last `keep` tokens before the batch: of `before`, and of the
-            // history for what `before` lacks.
-            let own = before.len().min(keep);
-            let mut seq: Vec<u32> = history[history.len().saturating_sub(keep - own)..].to_vec();
-            seq.extend_from_slice(&before[before.len() - own..]);
-            let prefix = seq.len();
-            seq.extend(token_ids[b * per..(b + 1) * per].iter().map(|&t| t as u32));
-            for i in 0..per {
-                pc.rows(&seq[..prefix + i + 1], &mut rows);
-            }
-        }
+        let rows = self.ple_rows(pc, before, token_ids);
         let mut host = ps.emb_host.borrow_mut();
         let mut staged = ps.staged.borrow_mut();
         let (nh, hd) = (pc.n_heads(), pc.head_dim);
@@ -5727,6 +5842,41 @@ impl Runtime {
                 t.elapsed().as_secs_f64() * 1e3);
         }
         Ok(())
+    }
+
+    /// The PLE table's rows for `token_ids` after `before` ([`Self::ple_fill_after`]),
+    /// `n_heads` a token.
+    fn ple_rows(&self, pc: &crate::config::PleConfig, before: &[u32], token_ids: &[i32]) -> Vec<u64> {
+        let keep = pc.ngram - 1;
+        let mut rows = Vec::with_capacity(token_ids.len() * pc.n_heads());
+        // decode_rows: row b continues slot rows[b]'s history, not the active one's.
+        let owners: Vec<usize> = match self.mixed.as_deref() {
+            Some(slots) if !self.mixed_head => slots.to_vec(),
+            _ => vec![self.active_slot],
+        };
+        let per = token_ids.len() / owners.len();
+        for (b, &slot) in owners.iter().enumerate() {
+            let history = self.slot_history(slot);
+            // The last `keep` tokens before the batch: of `before`, and of the
+            // history for what `before` lacks.
+            let own = before.len().min(keep);
+            let mut seq: Vec<u32> = history[history.len().saturating_sub(keep - own)..].to_vec();
+            seq.extend_from_slice(&before[before.len() - own..]);
+            let prefix = seq.len();
+            seq.extend(token_ids[b * per..(b + 1) * per].iter().map(|&t| t as u32));
+            for i in 0..per {
+                pc.rows(&seq[..prefix + i + 1], &mut rows);
+            }
+        }
+        rows
+    }
+
+    /// Has the drive start on the PLE rows of `token_ids[from..]`, which
+    /// [`Self::ple_fill_after`] will want.
+    fn ple_ask(&self, before: &[u32], token_ids: &[i32], from: usize) {
+        if let (Some(pc), Some(table)) = (&self.model.config.ple, &self.model.ple_table) {
+            table.read_ahead(&self.ple_rows(pc, before, token_ids)[from * pc.n_heads()..]);
+        }
     }
 
     /// Queues the upload of `n` staged PLE rows on shard `si`.
@@ -5775,6 +5925,91 @@ impl Runtime {
         }
     }
 
+    /// The indexer keys of xb's `n` rows into their layer's cache. Raw keys
+    /// wait in the ring; blocks they complete are pooled, normed and rotated
+    /// -- the order llama.cpp applies them in.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_store(&self, st: &DeviceState, qc: &QsaCache, iw: &crate::model::IndexerWeights, qs: &QsaScratch,
+        ix: &crate::config::IndexerConfig, n: usize, cfg: &Config, stream: &Stream) -> Result<()> {
+        let pos = st.positions.as_ptr();
+        matvec_reuse(&iw.k, &st.xb, &qs.k, n, &st.q8act, stream)?;
+        qsa::store(qc.ring.as_mut_ptr(), qs.k.as_ptr(), pos, n, ix.dim, qc.ring_len, stream)?;
+        Ok(qsa::pool(qc.pooled.as_mut_ptr(), qc.ring.as_ptr(), iw.k_norm.as_ptr(), pos, n, ix.dim, qc.ratio,
+            qc.ring_len, self.ctx / qc.ratio, cfg.rms_eps, cfg.rope_dim, cfg.rope, stream)?)
+    }
+
+    /// The keys and values of xb's `n` rows into the cache `kv`, and the
+    /// indexer's keys of a sparse layer: what an attention block leaves behind
+    /// for later tokens, without its output.
+    fn store_keys(&self, si: usize, kv: &LayerState, a: &crate::model::AttentionWeights, n: usize, cfg: &Config)
+        -> Result<()> {
+        let st = &self.states[si];
+        let (stream, pos) = (&st.stream, st.positions.as_ptr());
+        let LayerState::Kv { k: kc, v: vc, qsa } = kv else {
+            return Err(CoreError::Other("an attention layer was given a recurrent state".into()));
+        };
+        matvec_group(&[(&a.k, &st.k), (&a.v, &st.v)], &st.xb, n, &st.q8act, stream)?;
+        let rope_dim = if std::env::var("AIRUN_ROPE_FULL").is_ok() { cfg.head_dim } else { cfg.rope_dim };
+        let rope = std::env::var("AIRUN_ROPE_OFF").is_err()
+            .then(|| (rope_dim, self.rope_for(si, cfg), std::env::var("AIRUN_ROPE_INTERLEAVED").is_ok()));
+        let (kp, vp) = self.kv_stage_in(st, kc, vc, pos, n)?;
+        let null = std::ptr::null::<std::ffi::c_void>();
+        ops::qk_norm_rope_store(std::ptr::null_mut(), None, st.k.as_ptr(), st.v.as_ptr(), null,
+            a.k_norm.as_ref().map_or(null, |w| w.as_ptr()), kp, vp, pos, n, 0, cfg.n_head_kv, cfg.head_dim, self.ctx,
+            cfg.rms_eps, rope, cfg.kv_type, stream)?;
+        self.kv_stage_out(st, kc, vc, pos, n)?;
+        if let (Some(qc), Some(iw), Some(qs), Some(ix)) = (qsa, &a.indexer, &st.qsa, &cfg.indexer) {
+            self.qsa_store(st, qc, iw, qs, ix, n, cfg, stream)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::qsa_store`], unless `stored`, and [`Self::qsa_select`] for a few
+    /// tokens: what the index takes from their rows in one launch, where that
+    /// kernel takes them.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_find(&self, st: &DeviceState, qc: &QsaCache, iw: &crate::model::IndexerWeights, qs: &QsaScratch,
+        ix: &crate::config::IndexerConfig, layer: usize, n: usize, cfg: &Config, lists: bool, stored: bool,
+        stream: &Stream) -> Result<()> {
+        let bf16 = |w: &GpuTensor| w.ty == airun_gguf::GgmlType::BF16 && !on_cpu(w) && w.global_scale == 1.0
+            && w.row_bytes == 2 * w.k && w.k == iw.q.k && w.data.device() == stream.device();
+        let share = self.index_shared(layer, n).filter(|_| lists && self.defer && self.mixed.is_none());
+        if !(bf16(&iw.q) && bf16(&iw.k) && qsa::Inputs::takes(n, ix.heads, ix.dim, iw.q.k, qc.ratio, qc.ring_len, cfg.rope_dim)
+            && (share.is_none() || !stored)) {
+            if !stored {
+                self.qsa_store(st, qc, iw, qs, ix, n, cfg, stream)?;
+            }
+            return self.qsa_select(st, qc, iw, qs, ix, layer, n, cfg.rope_dim, cfg, lists, stream);
+        }
+        let ask = share.map(|(p, ixs, _)| p.index_area(ixs, stream.device())).transpose()?;
+        qsa::Inputs {
+            wq: iw.q.ptr(),
+            wk: if stored { std::ptr::null() } else { iw.k.ptr() },
+            q_norm: iw.q_norm.as_ptr(),
+            k_norm: iw.k_norm.as_ptr(),
+            x: st.xb.as_ptr(),
+            pos: st.positions.as_ptr(),
+            q: if ask.is_some() { std::ptr::null_mut() } else { qs.q.as_mut_ptr() },
+            ring: qc.ring.as_mut_ptr(),
+            pooled: qc.pooled.as_mut_ptr(),
+            counts: share.map_or(&qs.counts, |(_, ixs, _)| ixs.counted()).as_mut_ptr(),
+            ask: ask.unwrap_or(std::ptr::null_mut()),
+            n: n as i32,
+            heads: ix.heads as i32,
+            k: iw.q.k as i32,
+            ratio: qc.ratio as i32,
+            ring_len: qc.ring_len as i32,
+            max_blocks: (self.ctx / qc.ratio) as i32,
+            rope_dim: cfg.rope_dim as i32,
+            eps: cfg.rms_eps,
+            rope: cfg.rope,
+        }.run(stream)?;
+        match share {
+            Some(share) => self.index_told(share, qs, st.positions.as_ptr(), n, stream),
+            None => self.qsa_pick(st, qc, qs, ix, n, lists, stream),
+        }
+    }
+
     /// The QSA indexer of one sparse attention layer for the batch's n tokens:
     /// updates the layer's key cache, then selects the cells every query sees
     /// into `qs.list` (one token) or the rows of `qs.mask`: bits, or with
@@ -5787,30 +6022,35 @@ impl Runtime {
         iw: &crate::model::IndexerWeights,
         qs: &QsaScratch,
         ix: &crate::config::IndexerConfig,
+        layer: usize,
         n: usize,
         rope_dim: usize,
         cfg: &Config,
         lists: bool,
+        stream: &Stream,
     ) -> Result<()> {
-        let stream = &st.stream;
         let pos = st.positions.as_ptr();
-        let width = ix.width(qc.ratio);
         // The indexer reads the same normalized input as q, k and v.
         matvec_reuse(&iw.q, &st.xb, &qs.q, n, &st.q8act, stream)?;
-        matvec_reuse(&iw.k, &st.xb, &qs.k, n, &st.q8act, stream)?;
         ops::rmsnorm(qs.q.as_mut_ptr(), qs.q.as_ptr(), iw.q_norm.as_ptr(), ix.dim, n * ix.heads, cfg.rms_eps,
             stream)?;
         ops::rope(qs.q.as_mut_ptr(), pos, n, ix.heads, ix.dim, rope_dim, cfg.rope, false, stream)?;
-        // Raw keys wait in the ring; blocks they complete are pooled, normed
-        // and rotated -- the order llama.cpp applies them in.
-        qsa::store(qc.ring.as_mut_ptr(), qs.k.as_ptr(), pos, n, ix.dim, qc.ring_len, stream)?;
-        qsa::pool(qc.pooled.as_mut_ptr(), qc.ring.as_ptr(), iw.k_norm.as_ptr(), pos, n, ix.dim, qc.ratio,
-            qc.ring_len, self.ctx / qc.ratio, cfg.rms_eps, rope_dim, cfg.rope, stream)?;
+        if let Some(share) = self.index_shared(layer, n).filter(|_| lists && self.defer && self.mixed.is_none()) {
+            return self.index_ask(share, qc, qs, pos, n, stream);
+        }
+        self.qsa_pick(st, qc, qs, ix, n, lists, stream)
+    }
+
+    /// [`Self::qsa_select`] once the queries are in `qs.q`.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_pick(&self, st: &DeviceState, qc: &QsaCache, qs: &QsaScratch, ix: &crate::config::IndexerConfig, n: usize,
+        lists: bool, stream: &Stream) -> Result<()> {
+        let (pos, width) = (st.positions.as_ptr(), ix.width(qc.ratio));
         let max_blocks = self.ctx / qc.ratio;
         for t0 in (0..n).step_by(QSA_GROUP) {
             let g = QSA_GROUP.min(n - t0);
-            qsa::score(qs.scores.as_mut_ptr(), qs.max_blocks, qs.q.as_ptr(), qc.pooled.as_ptr(), pos, t0, g,
-                ix.heads, ix.dim, qc.ratio, width, max_blocks, stream)?;
+            qsa::score(qs.scores.as_mut_ptr(), qs.stride, qs.q.as_ptr(), qc.pooled.as_ptr(), pos, t0, g,
+                ix.heads, ix.dim, qc.ratio, width, max_blocks, false, stream)?;
             let (list, list_stride, mask) = if n == 1 {
                 (qs.list.as_mut_ptr(), 0, std::ptr::null_mut())
             } else if lists {
@@ -5818,7 +6058,7 @@ impl Runtime {
             } else {
                 (std::ptr::null_mut(), 0, qs.mask.as_mut_ptr())
             };
-            qsa::select(qs.scores.as_ptr(), qs.max_blocks, pos, t0, g, qc.ratio, width, list, list_stride, mask,
+            qsa::select(qs.scores.as_ptr(), qs.stride, pos, t0, g, qc.ratio, width, list, list_stride, mask,
                 qs.words, stream)?;
         }
         Ok(())
@@ -5866,47 +6106,113 @@ impl Runtime {
         kv_state: &LayerState,
         layer: usize,
         a: &crate::model::AttentionWeights,
+        rows: Rows,
         n: usize,
         cfg: &Config,
     ) -> Result<()> {
         let st = &self.states[si];
         let stream = &st.stream;
 
+        // The keys and values of every token first, then the last one's query
+        // alone, if anything.
+        let stored = rows != Rows::All;
+        if stored {
+            self.store_keys(si, kv_state, a, n, cfg)?;
+            if rows == Rows::None {
+                return Ok(());
+            }
+            last_row_first(&st.xb, n, cfg.n_embd, stream)?;
+            last_row_first(&st.positions, n, 1, stream)?;
+        }
+        let n = if stored { 1 } else { n };
+
         // Decode runs q, k and v as one launch (same f32 kernel, same result).
         // matvec3 writes q, k and v with no epilogue, so a global scale
         // (NVFP4 sidecar) sends them through matvec, which applies it.
-        let fused_qkv = n == 1 && !cfg.attn_output_gate && !on_cpu(&a.q) && same_shape(&[&a.q, &a.k, &a.v])
+        let fused_qkv = n == 1 && !stored && !cfg.attn_output_gate && !on_cpu(&a.q) && same_shape(&[&a.q, &a.k, &a.v])
             && !q8_decode(&a.q) && [&a.q, &a.k, &a.v].iter().all(|t| t.global_scale == 1.0);
+        let window = attention_window(cfg);
+        // QSA: the cells each query attends to, as a list for decode and for
+        // qsa::attention, else a mask; None attends densely. Batches take
+        // lists below QSA_LIST_MIN_TOKENS, and from it once the context before
+        // them outgrows the budget.
+        let index = match (kv_state, &a.indexer, &st.qsa, &cfg.indexer) {
+            (LayerState::Kv { qsa: Some(qc), .. }, Some(iw), Some(qs), Some(ix)) if self.mixed.is_none() =>
+                Some((qc, iw, qs, ix, n > 1 && (n < QSA_LIST_MIN_TOKENS || self.n_past >= 2 * ix.width(qc.ratio))
+                    && window == 0 && qsa::attention_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.kv_type))),
+            _ => None,
+        };
+        // For a few tokens it is found beside the queries' product, which is
+        // as long: the context's index keys, 15 MB 231k tokens in, take ~60 us
+        // to score and rank on an RTX 5060 Ti.
+        let float = |w: &GpuTensor| !on_cpu(w) && !takes_q8(w, n);
+        let beside = index.as_ref().is_some_and(|(_, iw, qs, ..)| n <= 8 && n <= qs.rows
+            && float(&iw.q) && (stored || float(&iw.k)));
+        if let (true, Some((qc, iw, qs, ix, lists))) = (beside, &index) {
+            st.fork.record(stream)?;
+            st.ahead.wait_for(&st.fork)?;
+            self.qsa_find(st, qc, iw, qs, ix, layer, n, cfg, *lists, stored, &st.ahead)?;
+            st.join.record(&st.ahead)?;
+        }
+        // The q projection's own layout, each head's gate behind its query,
+        // when the kernels after it read them from there: (query, gate).
+        let mut wide: Option<(*const std::ffi::c_void, *const std::ffi::c_void)> = None;
         if cfg.attn_output_gate {
             // The q projection packs a gate next to each head's queries; they
             // interleave per head rather than sitting in two blocks.
             let h = st.hybrid.as_ref().ok_or_else(|| {
                 CoreError::Other("gated attention needs the hybrid scratch buffers".into())
             })?;
-            // k and v read the same xb: one launch where the types allow.
-            matvec_group(&[(&a.q, &h.q_wide), (&a.k, &st.k), (&a.v, &st.v)], &st.xb, n, &st.q8act, stream)?;
-            // AIRUN_ATTN_GATE_BLOCKED=1 selects the [all q][all gate] layout,
-            // for files whose converter reordered the projection.
-            let interleaved = std::env::var("AIRUN_ATTN_GATE_BLOCKED").is_err();
-            // Which half of each head's slice is the query and which is the
-            // gate is pure convention -- both halves are head_dim wide, so a
-            // converter that emitted them the other way round looks identical.
-            // AIRUN_ATTN_GATE_FIRST=1 reads the gate out of the first half.
-            let (q_dst, gate_dst) = if std::env::var("AIRUN_ATTN_GATE_FIRST").is_ok() {
-                (h.attn_gate.as_mut_ptr(), st.q.as_mut_ptr())
+            st.q8act.start_block();
+            if !stored && gated_queries(a, n, &st.q8act) {
+                // One launch for the queries, k, v and the gate.
+                let run = cfg.head_dim;
+                let rows = a.q.rows / 2;
+                // SAFETY: the gate's first run, inside the matrix.
+                let gate = unsafe { a.q.ptr().cast::<u8>().add(run * a.q.row_bytes) };
+                let parts = [(a.q.ptr(), st.q.as_mut_ptr(), rows, run), (a.k.ptr(), st.k.as_mut_ptr(), a.k.rows, 0),
+                    (a.v.ptr(), st.v.as_mut_ptr(), a.v.rows, 0), (gate.cast(), h.attn_gate.as_mut_ptr(), rows, run)];
+                if !st.q8act.valid.get() {
+                    ops::quantize_act(st.xb.as_ptr(), st.q8act.buf.as_mut_ptr(), n * a.q.k, stream)?;
+                    st.q8act.valid.set(true);
+                }
+                ops::matvec_q6k_group(&parts.iter().map(|p| p.0).collect::<Vec<_>>(),
+                    &parts.iter().map(|p| p.1).collect::<Vec<_>>(), &parts.iter().map(|p| p.2).collect::<Vec<_>>(),
+                    &parts.iter().map(|p| p.3).collect::<Vec<_>>(), 0, st.q8act.buf.as_ptr().cast(), a.q.k, n, a.q.row_bytes,
+                    stream)?;
             } else {
-                (st.q.as_mut_ptr(), h.attn_gate.as_mut_ptr())
-            };
-            hybrid::split_head_gate(
-                h.q_wide.as_ptr(),
-                q_dst,
-                gate_dst,
-                n,
-                cfg.n_head,
-                cfg.head_dim,
-                interleaved,
-                stream,
-            )?;
+                // k and v read the same xb: one launch where the types allow.
+                let qkv = [(&a.q, &h.q_wide), (&a.k, &st.k), (&a.v, &st.v)];
+                matvec_group_reuse(if stored { &qkv[..1] } else { &qkv }, &st.xb, n, &st.q8act, stream)?;
+                // AIRUN_ATTN_GATE_BLOCKED=1 selects the [all q][all gate] layout,
+                // for files whose converter reordered the projection.
+                let interleaved = std::env::var("AIRUN_ATTN_GATE_BLOCKED").is_err();
+                // Which half of each head's slice is the query and which is the
+                // gate is pure convention -- both halves are head_dim wide, so a
+                // converter that emitted them the other way round looks identical.
+                // AIRUN_ATTN_GATE_FIRST=1 reads the gate out of the first half.
+                let gate_first = std::env::var("AIRUN_ATTN_GATE_FIRST").is_ok();
+                let (q_dst, gate_dst) = if gate_first {
+                    (h.attn_gate.as_mut_ptr(), st.q.as_mut_ptr())
+                } else {
+                    (st.q.as_mut_ptr(), h.attn_gate.as_mut_ptr())
+                };
+                if interleaved && !gate_first && !stored && self.mixed.is_none() && !fused_prologue_disabled()
+                    && gated_q8(a, n, cfg, &st.q8act) {
+                    wide = Some((h.q_wide.as_ptr(), h.q_wide.offset_ptr(cfg.head_dim)));
+                } else {
+                    hybrid::split_head_gate(
+                        h.q_wide.as_ptr(),
+                        q_dst,
+                        gate_dst,
+                        n,
+                        cfg.n_head,
+                        cfg.head_dim,
+                        interleaved,
+                        stream,
+                    )?;
+                }
+            }
         } else if fused_qkv {
             // Decode: q, k and v in one launch. k and v alone are grids too
             // small to keep DRAM busy (see matvec3_kernel).
@@ -5921,9 +6227,9 @@ impl Runtime {
                 stream,
             )?;
         } else {
-            matvec_group(&[(&a.q, &st.q), (&a.k, &st.k), (&a.v, &st.v)], &st.xb, n, &st.q8act, stream)?;
+            let qkv = [(&a.q, &st.q), (&a.k, &st.k), (&a.v, &st.v)];
+            matvec_group(if stored { &qkv[..1] } else { &qkv }, &st.xb, n, &st.q8act, stream)?;
         }
-
 
         // Partial rotary: `rope_dim` may be a fraction of `head_dim`, leaving the
         // tail of each head unrotated. AIRUN_ROPE_FULL=1 rotates the whole head
@@ -5964,16 +6270,16 @@ impl Runtime {
             // cache and select that row's cells, so the attention runs row by
             // row from the cell list. The projections are batched here, while
             // the activations quantized for q, k and v are still in q8act.
+            let mut any = false;
+            for &s in rows.iter() {
+                let state = if self.mixed_head { self.head_kv(s)? } else { self.slot_state(s, si, local) };
+                any |= matches!(state, LayerState::Kv { qsa: Some(_), .. });
+            }
             let indexer = match (&a.indexer, &st.qsa, &cfg.indexer) {
-                (Some(iw), Some(qs), Some(ix)) if rows.iter().any(|&s| matches!(self.slot_state(s, si, local),
-                    LayerState::Kv { qsa: Some(_), .. })) => Some((iw, qs, ix)),
+                (Some(iw), Some(qs), Some(ix)) if any && rows.len() * t <= qs.rows => Some((iw, qs, ix)),
                 _ => None,
             };
             if let Some((iw, qs, ix)) = indexer {
-                if self.mixed_head {
-                    return Err(CoreError::Other(
-                        "the MTP head has no sparse (QSA) attention; this is a bug".into()));
-                }
                 let n = rows.len() * t;
                 matvec_reuse(&iw.q, &st.xb, &qs.q, n, &st.q8act, stream)?;
                 matvec_reuse(&iw.k, &st.xb, &qs.k, n, &st.q8act, stream)?;
@@ -6003,7 +6309,7 @@ impl Runtime {
                 // axes equal: text), so each slot keeps its own image shift.
                 let rope = cfg.rope.positioned(0, Some((st.mpos.as_ptr() as u64 + 4 * at as u64, rows.len() * t)));
                 ops::qk_norm_rope_store(
-                    st.q.offset_ptr(at * qw), st.k.offset_ptr(at * kw), st.v.offset_ptr(at * kw),
+                    st.q.offset_ptr(at * qw), None, st.k.offset_ptr(at * kw), st.v.offset_ptr(at * kw),
                     a.q_norm.as_ref().map_or(null, |w| w.as_ptr()),
                     a.k_norm.as_ref().map_or(null, |w| w.as_ptr()),
                     kp, vp, pos,
@@ -6024,13 +6330,13 @@ impl Runtime {
                             stream)?;
                         qsa::pool(qc.pooled.as_mut_ptr(), qc.ring.as_ptr(), iw.k_norm.as_ptr(), pos, t, ix.dim,
                             qc.ratio, qc.ring_len, self.ctx / qc.ratio, cfg.rms_eps, cfg.rope_dim, cfg.rope, stream)?;
-                        qsa::score(qs.scores.as_mut_ptr(), qs.max_blocks, qs.q.as_ptr(), qc.pooled.as_ptr(),
+                        qsa::score(qs.scores.as_mut_ptr(), qs.stride, qs.q.as_ptr(), qc.pooled.as_ptr(),
                             st.positions.as_ptr(), at, t, ix.heads, ix.dim, qc.ratio, width, self.ctx / qc.ratio,
-                            stream)?;
+                            false, stream)?;
                         let sparse_ok = window == 0
                             && qsa::attention_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.kv_type);
                         if t == 1 {
-                            qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, 1, qc.ratio,
+                            qsa::select(qs.scores.as_ptr(), qs.stride, st.positions.as_ptr(), at, 1, qc.ratio,
                                 width, qs.list.as_mut_ptr(), 0, std::ptr::null_mut(), qs.words, stream)?;
                             if sparse_ok {
                                 qsa::attention(st.attn.offset_ptr(at * qw), st.q.offset_ptr(at * qw), kp, vp,
@@ -6041,14 +6347,14 @@ impl Runtime {
                             qs.list.as_ptr()
                         } else if sparse_ok {
                             let lists = qs.mask.offset_ptr(at * qs.words);
-                            qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, t, qc.ratio,
+                            qsa::select(qs.scores.as_ptr(), qs.stride, st.positions.as_ptr(), at, t, qc.ratio,
                                 width, lists, qs.words, std::ptr::null_mut(), qs.words, stream)?;
                             qsa::attention(st.attn.offset_ptr(at * qw), st.q.offset_ptr(at * qw), kp, vp, lists,
                                 qs.words, t, cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(),
                                 cfg.kv_type, Some(&st.attn_partial), stream)?;
                             continue;
                         } else {
-                            qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), at, t, qc.ratio,
+                            qsa::select(qs.scores.as_ptr(), qs.stride, st.positions.as_ptr(), at, t, qc.ratio,
                                 width, std::ptr::null_mut(), 0, qs.mask.as_mut_ptr(), qs.words, stream)?;
                             ops::attention_masked(st.attn.offset_ptr(at * qw), st.q.offset_ptr(at * qw), kp, vp, pos,
                                 t, cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.attn_scale(), window,
@@ -6090,16 +6396,16 @@ impl Runtime {
             }
         } else {
             let (kp, vp) = self.kv_stage_in(st, kc, vc, st.positions.as_ptr(), n)?;
-            if !fused_prologue_disabled() {
+            if !fused_prologue_disabled() || stored {
                 // q/k norms, RoPE and the cache write in one launch (see
                 // qk_norm_rope_store_kernel); the same arithmetic as the steps below.
                 let null = std::ptr::null::<std::ffi::c_void>();
                 ops::qk_norm_rope_store(
-                    st.q.as_mut_ptr(), st.k.as_ptr(), st.v.as_ptr(),
+                    st.q.as_mut_ptr(), wide.map(|(q, _)| (q, 2 * cfg.head_dim)), st.k.as_ptr(), st.v.as_ptr(),
                     a.q_norm.as_ref().map_or(null, |w| w.as_ptr()),
                     a.k_norm.as_ref().map_or(null, |w| w.as_ptr()),
                     kp, vp, st.positions.as_ptr(),
-                    n, cfg.n_head, cfg.n_head_kv, cfg.head_dim, self.ctx, cfg.rms_eps,
+                    n, cfg.n_head, if stored { 0 } else { cfg.n_head_kv }, cfg.head_dim, self.ctx, cfg.rms_eps,
                     (!rope_off).then_some((rope_dim, self.rope_for(si, cfg), rope_interleaved)),
                     cfg.kv_type, stream,
                 )?;
@@ -6169,22 +6475,27 @@ impl Runtime {
                 )?;
             }
 
-            self.kv_stage_out(st, kc, vc, st.positions.as_ptr(), n)?;
+            if !stored {
+                self.kv_stage_out(st, kc, vc, st.positions.as_ptr(), n)?;
+            }
 
-            let window = std::env::var("AIRUN_ATTN_WINDOW").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(cfg.sliding_window);
-            // QSA: the cells each query attends to, as a list for decode and
-            // for qsa::attention, else a mask; None attends densely. Batches
-            // take lists below QSA_LIST_MIN_TOKENS, and from it once the
-            // context before them outgrows the budget.
-            let sparse = match (qsa_cache, &a.indexer, &st.qsa, &cfg.indexer) {
-                (Some(qc), Some(iw), Some(qs), Some(ix)) => {
-                    let lists = n > 1 && (n < QSA_LIST_MIN_TOKENS || self.n_past >= 2 * ix.width(qc.ratio))
-                        && window == 0 && qsa::attention_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.kv_type);
-                    self.qsa_select(st, qc, iw, qs, ix, n, cfg.rope_dim, cfg, lists)?;
+            let sparse = match index {
+                Some((_, _, qs, _, lists)) if beside => {
+                    stream.wait_for(&st.join)?;
                     Some((qs, lists))
                 }
-                _ => None,
+                Some((qc, iw, qs, ix, lists)) => {
+                    if !stored {
+                        self.qsa_store(st, qc, iw, qs, ix, n, cfg, stream)?;
+                    }
+                    if n <= qs.rows {
+                        self.qsa_select(st, qc, iw, qs, ix, layer, n, cfg.rope_dim, cfg, lists, stream)?;
+                        Some((qs, lists))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
             };
             let one_sparse = sparse.filter(|_| n == 1 && window == 0
                 && qsa::attention_ok(cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.kv_type));
@@ -6212,7 +6523,7 @@ impl Runtime {
                 // A single query without the split kernel reads the mask too.
                 if n == 1 {
                     if let (Some((qs, _)), Some(qc)) = (sparse, qsa_cache) {
-                        qsa::select(qs.scores.as_ptr(), qs.max_blocks, st.positions.as_ptr(), 0, 1, qc.ratio,
+                        qsa::select(qs.scores.as_ptr(), qs.stride, st.positions.as_ptr(), 0, 1, qc.ratio,
                             cfg.indexer.as_ref().map_or(0, |ix| ix.width(qc.ratio)), std::ptr::null_mut(), 0,
                             qs.mask.as_mut_ptr(), qs.words, stream)?;
                     }
@@ -6225,6 +6536,16 @@ impl Runtime {
         }
         // AIRUN_ATTN_NO_GATE=1 drops the gate entirely, which says whether the
         // gate is the thing going wrong or merely riding along.
+        if gated_q8(a, n, cfg, &st.q8act) {
+            // The output projection's quantized input in the gate's launch.
+            let h = st.hybrid.as_ref().expect("a gated attention has it");
+            let (gate, step) = wide.map_or((h.attn_gate.as_ptr(), cfg.head_dim), |(_, g)| (g, 2 * cfg.head_dim));
+            st.q8act.forget();
+            hybrid::sigmoid_gate_q8(st.attn.as_ptr(), gate, st.q8act.buf.as_mut_ptr().cast(), cfg.head_dim, step,
+                n * cfg.n_head, stream)?;
+            st.q8act.valid.set(true);
+            return matvec_reuse(&a.output, &st.attn, &st.xb2, n, &st.q8act, stream);
+        }
         if cfg.attn_output_gate && std::env::var("AIRUN_ATTN_NO_GATE").is_err() {
             let h = st.hybrid.as_ref().unwrap();
             hybrid::sigmoid_gate(
@@ -6237,6 +6558,96 @@ impl Runtime {
 
         matvec(&a.output, &st.attn, &st.xb2, n, &st.q8act, stream)?;
         Ok(())
+    }
+
+    /// Whether a verify of `n` tokens of one conversation takes
+    /// [`Self::run_linear_verify`] in delta-net layer `layer`.
+    fn linear_verify(&self, layer: usize, n: usize) -> bool {
+        n > 1 && delta_fused() && !trace_ssm(layer)
+            && self.model.config.ssm.as_ref().is_some_and(|s| s.head_k_dim() == s.head_v_dim()
+                && s.head_k_dim() % 32 == 0 && s.head_k_dim() <= 1024)
+    }
+
+    /// [`Self::run_linear_attention`] for the few tokens of a speculative
+    /// verify of one conversation, whose recurrence leaves the state as it was.
+    ///
+    /// The recurrence's inputs go straight into the stash, in one launch, and
+    /// they and the recurrence run beside the gate's product: only the norm
+    /// after them needs it, and it leaves slots of the GPU free. One after
+    /// the other, the ~20 launches of these small steps took ~30 us of a
+    /// Qwen4 Flash-Next layer's 170 on an RTX 5060 Ti.
+    #[allow(clippy::too_many_arguments)]
+    fn run_linear_verify(&self, si: usize, layer: usize, ssm: &crate::config::SsmConfig, h: &HybridScratch,
+        state: &DeviceBuffer<f32>, conv: &DeviceBuffer<f32>, sh: &DeltaStash,
+        l: &crate::model::LinearAttentionWeights, n: usize, cfg: &Config) -> Result<()> {
+        let st = &self.states[si];
+        let (stream, ahead, q8) = (&st.stream, &st.ahead, &st.q8act);
+        // Products of the queries' type go in their launch. The coefficients'
+        // small ones on floats run beside it; what is left of the quantized
+        // ones reads the activations it quantized.
+        let float = |w: &GpuTensor| !on_cpu(w) && !takes_q8(w, n) && !fp4_prefill(w, n, q8);
+        let (mut joint, mut beside, mut after) = (vec![(&l.qkv, &sh.raw)], Vec::new(), Vec::new());
+        for (w, out) in [(&l.alpha, &h.a), (&l.beta, &h.b)] {
+            if w.kernel_type() == l.qkv.kernel_type() { joint.push((w, out)) }
+            else if float(w) { beside.push((w, out)) }
+            else { after.push((w, out)) }
+        }
+        let gate_joint = l.gate.kernel_type() == l.qkv.kernel_type();
+        if gate_joint {
+            joint.push((&l.gate, &h.z));
+        }
+        let early = beside.len() == 2;
+        let gates = || hybrid::delta_gates(h.a.as_ptr(), h.b.as_ptr(), l.a_log.as_ptr(), l.dt_bias.as_ptr(),
+            sh.decay.as_mut_ptr(), sh.beta.as_mut_ptr(), n, ssm.n_v_heads, ahead);
+        q8.start_block();
+        st.fork.record(stream)?;
+        ahead.wait_for(&st.fork)?;
+        for (w, out) in beside {
+            // Never quantizes: `float` checked it.
+            matvec_reuse(w, &st.xb, out, n, q8, ahead)?;
+        }
+        if early {
+            gates()?;
+        }
+        matvec_group_reuse(&joint, &st.xb, n, q8, stream)?;
+        for (w, out) in after {
+            matvec_reuse(w, &st.xb, out, n, q8, stream)?;
+        }
+        st.fork.record(stream)?;
+        ahead.wait_for(&st.fork)?;
+        if !early {
+            gates()?;
+        }
+        let (at, q_scale) = (qkv_offsets(ssm)?, 1.0 / (ssm.head_k_dim() as f32).sqrt());
+        if hybrid::delta_verify_takes(n, ssm.n_k_heads, ssm.n_v_heads, ssm.head_k_dim(), ssm.head_v_dim(), ssm.conv_kernel) {
+            hybrid::delta_verify(state.as_ptr(), sh.raw.as_ptr(), l.conv1d.as_ptr(), conv.as_ptr(),
+                [sh.decay.as_ptr(), sh.beta.as_ptr()], [&sh.q, &sh.k, &sh.v].map(|b| b.as_mut_ptr()), st.attn.as_mut_ptr(),
+                self.late(si, layer).as_ref(), at, n, ssm.n_k_heads, ssm.n_v_heads, 1e-6, q_scale, ahead)?;
+        } else {
+            hybrid::delta_inputs(sh.raw.as_ptr(), l.conv1d.as_ptr(), conv.as_ptr(), sh.q.as_mut_ptr(), sh.k.as_mut_ptr(),
+                sh.v.as_mut_ptr(), at, n, ssm.n_k_heads, ssm.n_v_heads, ssm.head_k_dim(), ssm.conv_kernel, 1e-6, q_scale,
+                ahead)?;
+            hybrid::delta_rule_ex(state.as_mut_ptr(), sh.q.as_ptr(), sh.k.as_ptr(), sh.v.as_ptr(), sh.decay.as_ptr(),
+                sh.beta.as_ptr(), st.attn.as_mut_ptr(), n, ssm.n_k_heads, ssm.n_v_heads, ssm.head_k_dim(),
+                ssm.head_v_dim(), false, ahead)?;
+        }
+        st.join.record(ahead)?;
+        if !gate_joint {
+            matvec_reuse(&l.gate, &st.xb, &h.z, n, q8, stream)?;
+        }
+        stream.wait_for(&st.join)?;
+        // The norm's kernel takes these widths (linear_verify).
+        q8.forget();
+        let quantized = takes_q8(&l.out, n) && !fp4_prefill(&l.out, n, q8);
+        if quantized {
+            hybrid::rmsnorm_gated_q8(st.attn.as_mut_ptr(), q8.buf.as_mut_ptr().cast(), l.norm.as_ptr(), h.z.as_ptr(),
+                ssm.head_v_dim(), n * ssm.n_v_heads, cfg.rms_eps, cfg.ssm_gate_sigmoid, stream)?;
+            q8.valid.set(true);
+        } else {
+            hybrid::rmsnorm_gated(st.attn.as_mut_ptr(), l.norm.as_ptr(), h.z.as_ptr(), ssm.head_v_dim(),
+                n * ssm.n_v_heads, cfg.rms_eps, false, cfg.ssm_gate_sigmoid, stream)?;
+        }
+        matvec_reuse(&l.out, &st.attn, &st.xb2, n, q8, stream)
     }
 
     /// Gated delta-net linear attention.
@@ -6274,6 +6685,10 @@ impl Runtime {
             _ => None,
         };
 
+        if let Some(sh) = stash.filter(|_| self.mixed.is_none() && self.linear_verify(layer, n)) {
+            return self.run_linear_verify(si, layer, ssm, h, state, conv, sh, l, n, cfg);
+        }
+
         // Projections.
         // `ssm_alpha` feeds the decay and `ssm_beta` the update strength. The
         // upstream reference splits this projection as (b, a) in that order, so
@@ -6291,7 +6706,8 @@ impl Runtime {
         for (w, out) in [(&l.gate, &h.z), (&l.alpha, a_dst), (&l.beta, b_dst)] {
             if w.kernel_type() == l.qkv.kernel_type() { joint.push((w, out)) } else { alone.push((w, out)) }
         }
-        matvec_group(&joint, &st.xb, n, &st.q8act, stream)?;
+        st.q8act.start_block();
+        matvec_group_reuse(&joint, &st.xb, n, &st.q8act, stream)?;
         for (w, out) in alone {
             matvec_reuse(w, &st.xb, out, n, &st.q8act, stream)?;
         }
@@ -6579,13 +6995,11 @@ impl Runtime {
         ops::rmsnorm(p.x.as_mut_ptr(), st.x.as_ptr(), w.ffn_norm.as_ptr(), cfg.n_embd, n, cfg.rms_eps, stream)?;
         matvec(router, &p.x, &p.logits, n, &st.q8act, stream)?;
         // The token mixing quantizes xb afresh, not this.
-        st.q8act.valid.set(false);
-        st.q8act.fp4_valid.set(false);
-        st.q8act.host_valid.set(false);
+        st.q8act.forget();
         hybrid::moe_router(p.logits.as_ptr(), p.ids.as_mut_ptr(), p.weights.as_mut_ptr(), n, moe.n_experts, k,
             moe.norm_topk, stream)?;
         hybrid::moe_stage_plan(p.ids.as_ptr(), n * k, gm.resident.as_ptr(), moe.n_experts, p.sidx.as_mut_ptr(),
-            p.list.as_mut_ptr(), p.n_list.as_mut_ptr(), stream)?;
+            p.list.as_mut_ptr(), p.n_list.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), stream)?;
         // The area's last reader, the previous layer's feed-forward, is
         // already queued on this stream.
         st.fork.record(stream)?;
@@ -6628,6 +7042,11 @@ impl Runtime {
         n: usize,
         cfg: &Config,
     ) -> Result<()> {
+        if self.takes_few(si, layer, n) {
+            let more = self.run_moe_few(si, layer, router, [gate_exps, up_exps, down_exps], shared, n, cfg)?;
+            let st = &self.states[si];
+            return Ok(hybrid::moe_sum(st.xb2.as_mut_ptr(), more, n * cfg.n_embd, &st.stream)?);
+        }
         let st = &self.states[si];
         let stream = &st.stream;
         let moe = cfg
@@ -6696,6 +7115,30 @@ impl Runtime {
         // so the CPU starts as early as it can. A GPU share stays within the
         // staging area.
         let k = moe.n_experts_used;
+        // The part of the layer another GPU computes meanwhile: its rows and
+        // routing leave here, as early as they can (expert_pool.rs). From then
+        // on `q8` holds the rows as the first launch of the integer kernels
+        // would quantize them.
+        let pooled = if gate_exps.mapped.is_some() { self.pooled(si, layer) } else { None };
+        let quantized = std::cell::Cell::new(false);
+        if let Some((p, pl)) = pooled {
+            if grouped {
+                let Some((_, offsets, perm, ypair, xh)) = &m.grouped else { unreachable!("grouped needs them") };
+                hybrid::moe_grouped_phase(g, u, d, st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(),
+                    m.h.as_mut_ptr(), ypair.as_mut_ptr(), st.xb2.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
+                    moe.n_experts, xh.as_mut_ptr(), None, hybrid::GROUPED_PREPARE, stream)?;
+                self.pool_send(p, pl, si, layer, n)?;
+            } else {
+                hybrid::moe_quantize_rows(st.xb.as_ptr(), m.q8.as_mut_ptr().cast(), n, cfg.n_embd, stream)?;
+                self.pool_post(p, st, m, n, k, cfg.n_embd)?;
+                quantized.set(true);
+            }
+        }
+        // The layer's routing counts, and the moves its plan may find landed.
+        let local = if gate_exps.mapped.is_some() { st.layers.iter().position(|&l| l == layer) } else { None };
+        let counts = local.and_then(|i| m.counts.as_ref().map(|c| c.offset_ptr(i * moe.n_experts)));
+        let moves = local.and_then(|i| m.moves.as_ref().map(|mv| mv.borrow().layer_ptr(i)))
+            .unwrap_or(std::ptr::null_mut());
         let cpu_cx = match (&gate_exps.mapped, m.cpu.as_ref(), m.stage.as_ref()) {
             (Some(gm), Some(cx), Some((_, sidx, list, n_list))) if !grouped
                 && crate::moe_cpu::CpuExperts::takes(n, k) && (cx.keep == 0 || n * k <= STAGE_CAP)
@@ -6705,7 +7148,8 @@ impl Runtime {
                         "a layer's expert tensors disagree on where their experts live; reload the model".into()));
                 };
                 hybrid::moe_stage_plan(m.ids.as_ptr(), n * k, gm.resident.as_ptr(), moe.n_experts,
-                    sidx.as_mut_ptr(), list.as_mut_ptr(), n_list.as_mut_ptr(), stream)?;
+                    sidx.as_mut_ptr(), list.as_mut_ptr(), n_list.as_mut_ptr(), moves,
+                    counts.unwrap_or(std::ptr::null_mut()), stream)?;
                 hybrid::moe_cpu_post(m.ids.as_ptr(), m.weights.as_ptr(), sidx.as_mut_ptr(), n_list.as_ptr(),
                     cx.n_copy.as_mut_ptr(), cx.keep, k, n, gm.table.as_ptr(), um.table.as_ptr(), dm.table.as_ptr(),
                     st.xb.as_ptr(), cfg.n_embd, cx.seq.as_mut_ptr(), layer, cx.mbox_dev(), gate_exps.escale_ptr(), stream)?;
@@ -6747,37 +7191,31 @@ impl Runtime {
 
         // The shared expert writes the output first; the routed experts then
         // accumulate on top, which avoids a separate buffer and a second add.
-        if let Some(s) = shared.filter(|s| shared_fused(st, s, n)) {
-            // Few tokens, BF16 shared expert: its gate logit rides in the
-            // gate/up/SwiGLU launch and the sigmoid in the down's epilogue
-            // (the logit, gate, up, SwiGLU, down and sigmoid were six).
-            ops::matvec_half_glu(s.gate.kernel_type(), s.gate.ptr(), s.up.ptr(), st.xb.as_ptr(),
-                st.gate.as_mut_ptr(), s.gate.k, s.gate.rows, n, s.gate.row_bytes,
-                Some((s.router.ptr(), m.shared_logit.as_mut_ptr())), stream)?;
-            ops::matvec_half_sigmoid(s.down.kernel_type(), s.down.ptr(), st.gate.as_ptr(), st.xb2.as_mut_ptr(),
-                s.down.k, s.down.rows, n, s.down.row_bytes, m.shared_logit.as_ptr(), stream)?;
-        } else if let Some(s) = shared {
-            matvec_reuse(&s.router, &st.xb, &m.shared_logit, n, &st.q8act, stream)?;
-            // As a dense feed-forward: gate, up and the SwiGLU in one launch
-            // where the integer kernels take them (three launches before).
-            dense_ffn(st, &s.gate, &s.up, &s.down, &st.xb2, n, stream)?;
-            hybrid::sigmoid_scale_rows(
-                st.xb2.as_mut_ptr(),
-                m.shared_logit.as_ptr(),
-                n,
-                cfg.n_embd,
-                stream,
-            )?;
+        // When the CPU has some of them, it runs beside this GPU's own on the
+        // side stream instead, into rows the wait for the CPU adds: its small
+        // launches (~50 us of them in a verify of Qwen4 Flash-Next) kept the
+        // experts waiting while leaving most of the GPU idle.
+        let beside = match (shared, cpu_cx, m.shared_out.as_ref()) {
+            (Some(_), Some(cx), Some(out)) if cx.keep == 0 && moe_overlap() => {
+                st.fork.record(stream)?;
+                st.side.wait_for(&st.fork)?;
+                Some(out)
+            }
+            _ => None,
+        };
+        let (out, on) = beside.map_or((&st.xb2, stream), |b| (b, &st.side));
+        if let Some(s) = shared {
+            run_shared(st, m, s, out, n, cfg.n_embd, on)?;
         } else {
             st.xb2.fill_zero(stream)?;
         }
+        if beside.is_some() {
+            st.join.record(&st.side)?;
+        }
 
-        if gate_exps.mapped.is_some() {
-            if let Some(counts) = &m.counts {
-                let local = st.layers.iter().position(|&l| l == layer).unwrap_or(0);
-                hybrid::moe_count(m.ids.as_ptr(), counts.offset_ptr(local * moe.n_experts),
-                    n * moe.n_experts_used, stream)?;
-            }
+        // The plan above counts too.
+        if let Some(counts) = counts.filter(|_| cpu_cx.is_none()) {
+            hybrid::moe_count(m.ids.as_ptr(), counts, n * moe.n_experts_used, stream)?;
         }
         if let (Some((scratch, offsets, perm, ypair, xh)), true) = (&m.grouped, grouped) {
             if let Some(pf) = prompt_cx {
@@ -6791,17 +7229,25 @@ impl Runtime {
                     st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(), m.h.as_mut_ptr(),
                     ypair.as_mut_ptr(), st.xb2.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k, moe.n_experts,
                     xh.as_mut_ptr(), moe_overlap().then_some((&st.side, &st.fork, &st.join)),
-                    hybrid::GROUPED_PREPARE | hybrid::GROUPED_EXPERTS, stream)?;
+                    if pooled.is_some() { hybrid::GROUPED_EXPERTS } else {
+                        hybrid::GROUPED_PREPARE | hybrid::GROUPED_EXPERTS
+                    }, stream)?;
                 hybrid::moe_cpu_pf_wait(m.ids.as_ptr(), m.weights.as_mut_ptr(), n, k, moe.n_experts, &pf, stream)?;
                 hybrid::moe_grouped_phase(with(gate_exps, pf.fb), with(up_exps, pf.fb), with(down_exps, pf.fb),
                     st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(), m.h.as_mut_ptr(),
                     ypair.as_mut_ptr(), st.xb2.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k, moe.n_experts,
                     xh.as_mut_ptr(), None, hybrid::GROUPED_EXPERTS, stream)?;
+                if let Some((p, _)) = pooled {
+                    self.pool_mask(p, si, g.resident, n)?;
+                }
                 hybrid::moe_grouped_phase(ew(gate_exps), ew(up_exps), ew(down_exps), st.xb.as_ptr(), perm.as_ptr(),
                     offsets.as_ptr(), m.weights.as_ptr(), m.h.as_mut_ptr(), ypair.as_mut_ptr(), st.xb2.as_mut_ptr(),
                     cfg.n_embd, moe.expert_ff, n, k, moe.n_experts, xh.as_mut_ptr(), None, hybrid::GROUPED_COMBINE,
                     stream)?;
                 hybrid::moe_cpu_pf_add(st.xb2.as_mut_ptr(), n, cfg.n_embd, &pf, stream)?;
+                if let Some((p, _)) = pooled {
+                    self.pool_receive(p, si, n)?;
+                }
                 return Ok(());
             }
             hybrid::moe_sort(m.ids.as_ptr(), n * k, moe.n_experts, scratch.as_mut_ptr(), offsets.as_mut_ptr(),
@@ -6816,10 +7262,20 @@ impl Runtime {
                     moe.expert_ff, n, k, moe.n_experts, xh.as_mut_ptr(), None, hybrid::GROUPED_COMBINE, stream)?;
                 return Ok(());
             }
+            let side = moe_overlap().then_some((&st.side, &st.fork, &st.join));
+            if let Some((p, _)) = pooled {
+                hybrid::moe_grouped_phase(g, u, d, st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(),
+                    m.h.as_mut_ptr(), ypair.as_mut_ptr(), st.xb2.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
+                    moe.n_experts, xh.as_mut_ptr(), side, hybrid::GROUPED_EXPERTS, stream)?;
+                self.pool_mask(p, si, g.resident, n)?;
+                hybrid::moe_grouped_phase(g, u, d, st.xb.as_ptr(), perm.as_ptr(), offsets.as_ptr(), m.weights.as_ptr(),
+                    m.h.as_mut_ptr(), ypair.as_mut_ptr(), st.xb2.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
+                    moe.n_experts, xh.as_mut_ptr(), None, hybrid::GROUPED_COMBINE, stream)?;
+                return self.pool_receive(p, si, n);
+            }
             hybrid::moe_grouped(ew(gate_exps), ew(up_exps), ew(down_exps), st.xb.as_ptr(), perm.as_ptr(),
                 offsets.as_ptr(), m.weights.as_ptr(), m.h.as_mut_ptr(), ypair.as_mut_ptr(), st.xb2.as_mut_ptr(),
-                cfg.n_embd, moe.expert_ff, n, k, moe.n_experts, xh.as_mut_ptr(),
-                moe_overlap().then_some((&st.side, &st.fork, &st.join)), stream)?;
+                cfg.n_embd, moe.expert_ff, n, k, moe.n_experts, xh.as_mut_ptr(), side, stream)?;
             return Ok(());
         }
         if let (Some(gm), Some(um), Some(dm)) = (&gate_exps.mapped, &up_exps.mapped, &down_exps.mapped) {
@@ -6854,23 +7310,34 @@ impl Runtime {
                         stream.wait_for(&st.join)?;
                     }
                     if only == 3 {
-                        hybrid::moe_cpu_wait(cx.seq.as_ptr(), cx.mbox_dev(), st.xb2.as_mut_ptr(), cfg.n_embd,
-                            sidx.as_mut_ptr(), k, n, stream)?;
+                        if beside.is_some() {
+                            stream.wait_for(&st.join)?;
+                        }
+                        hybrid::moe_cpu_wait(cx.seq.as_ptr(), cx.mbox_dev(), st.xb2.as_mut_ptr(),
+                            beside.map_or(std::ptr::null(), |b| b.as_ptr()), cfg.n_embd, sidx.as_mut_ptr(), k, n,
+                            stream)?;
                     }
                     // The fallback pass goes on the float kernels: it
                     // computes nothing unless the CPU was late, and the
                     // integer ones would quantize both inputs first anyway
                     // (two launches, ~2 us of every layer).
                     let q8 = if only == 3 { std::ptr::null_mut() } else { m.q8.as_mut_ptr().cast() };
+                    // Nothing is in xb2 yet when the shared expert runs beside.
+                    let first = only == 1 && beside.is_some();
                     let only = if only == 3 { 1 } else { only };
-                    let pass = |t: &GpuTensor| hybrid::Staged { sidx: sidx.as_ptr(), stride: t.expert_stride, only };
+                    let pass = |t: &GpuTensor| hybrid::Staged {
+                        sidx: sidx.as_ptr(), stride: t.expert_stride, only, first };
+                    let x = if quantized.take() { std::ptr::null() } else { st.xb.as_ptr() };
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
-                        st.xb.as_ptr(), m.ids.as_ptr(), m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
+                        x, m.ids.as_ptr(), m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, n, k,
                         gate_exps.row_bytes, Some((pass(gate_exps), areas[0].as_ptr(), areas[1].as_ptr())),
                         q8, (gate_exps.global_scale, up_exps.global_scale), gate_exps.escale_ptr(), stream)?;
                     hybrid::moe_down_tab(down_exps.kernel_type(), dm.table.as_ptr(), m.h.as_ptr(), m.ids.as_ptr(),
                         m.weights.as_ptr(), st.xb2.as_mut_ptr(), moe.expert_ff, cfg.n_embd, n, k, down_exps.row_bytes,
                         Some((pass(down_exps), areas[2].as_ptr())), q8, stream)?;
+                }
+                if let Some((p, _)) = pooled {
+                    self.pool_add(p, st, n, cfg.n_embd)?;
                 }
                 return Ok(());
             }
@@ -6890,7 +7357,7 @@ impl Runtime {
                     }
                     None => {
                         hybrid::moe_stage_plan(ids, cnt * k, gm.resident.as_ptr(), moe.n_experts, sidx.as_mut_ptr(),
-                            list.as_mut_ptr(), n_list.as_mut_ptr(), stream)?;
+                            list.as_mut_ptr(), n_list.as_mut_ptr(), moves, std::ptr::null_mut(), stream)?;
                         std::ptr::null()
                     }
                 };
@@ -6910,15 +7377,17 @@ impl Runtime {
                     hybrid::moe_stage_copy(tm.table.as_ptr(), list.as_ptr(), n_list.as_ptr(), first.cast(),
                         area.as_mut_ptr(), t.expert_stride, cnt * k, copy_on)?;
                 }
-                let staged = |t: &GpuTensor, only: i32| hybrid::Staged { sidx: sidx.as_ptr(), stride: t.expert_stride, only };
+                let staged = |t: &GpuTensor, only: i32| hybrid::Staged {
+                    sidx: sidx.as_ptr(), stride: t.expert_stride, only, first: false };
                 let passes: &[i32] = if overlap { &[1, 2] } else { &[0] };
                 for &only in passes {
                     if only == 2 {
                         st.join.record(&st.side)?;
                         stream.wait_for(&st.join)?;
                     }
+                    let x = if quantized.take() { std::ptr::null() } else { st.xb.offset_ptr(t0 * cfg.n_embd) as *const _ };
                     hybrid::moe_gate_up_tab(gate_exps.kernel_type(), gm.table.as_ptr(), um.table.as_ptr(),
-                        st.xb.offset_ptr(t0 * cfg.n_embd), ids, m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, cnt, k,
+                        x, ids, m.h.as_mut_ptr(), cfg.n_embd, moe.expert_ff, cnt, k,
                         gate_exps.row_bytes, Some((staged(gate_exps, only), areas[0].as_ptr(), areas[1].as_ptr())),
                         m.q8.as_mut_ptr().cast(), (gate_exps.global_scale, up_exps.global_scale),
                         gate_exps.escale_ptr(), stream)?;
@@ -6927,6 +7396,9 @@ impl Runtime {
                         cnt, k, down_exps.row_bytes, Some((staged(down_exps, only), areas[2].as_ptr())),
                         m.q8.as_mut_ptr().cast(), stream)?;
                 }
+            }
+            if let Some((p, _)) = pooled {
+                self.pool_add(p, st, n, cfg.n_embd)?;
             }
             return Ok(());
         }
@@ -7181,6 +7653,22 @@ impl Runtime {
     /// cut at the end stay in `decoder`. The token `on_token` refuses is handed
     /// out but not in the caches: what continues the generation feeds it.
     pub fn generate_with(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        sampler: &mut Sampler,
+        decoder: &mut crate::tokenizer::StreamDecoder,
+        flush: bool,
+        on_token: &mut dyn FnMut(u32, &str) -> bool,
+    ) -> Result<GenerationStats> {
+        let end = self.generate_from(prompt, max_tokens, sampler, decoder, flush, on_token);
+        if end.is_err() {
+            self.forget_slot(self.active_slot);
+        }
+        end
+    }
+
+    fn generate_from(
         &mut self,
         prompt: &[u32],
         max_tokens: usize,
@@ -7538,6 +8026,22 @@ fn ablated(kind: &str) -> bool {
     }
 }
 
+/// The sliding window of `cfg`'s attention, 0 for none; AIRUN_ATTN_WINDOW sets
+/// another.
+fn attention_window(cfg: &Config) -> usize {
+    std::env::var("AIRUN_ATTN_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(cfg.sliding_window)
+}
+
+/// Whether a verify's delta-net layers take run_linear_verify, which knows
+/// none of the variables that change their steps. AIRUN_NO_DELTA_FUSED=1: no.
+fn delta_fused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("AIRUN_NO_DELTA_FUSED").is_ok_and(|v| v.trim() != "0")
+        && ["AIRUN_SSM_SWAP_AB", "AIRUN_SSM_NO_CONV_SILU", "AIRUN_SSM_CONV_REVERSE", "AIRUN_SSM_QKV_GROUPED",
+            "AIRUN_SSM_NO_L2NORM", "AIRUN_SSM_NO_QSCALE", "AIRUN_SSM_GATE_BEFORE_NORM", "AIRUN_SSM_GATE_SIGMOID"]
+            .iter().all(|k| std::env::var_os(k).is_none()))
+}
+
 /// Whether AIRUN_TRACE_SSM names this layer, e.g. AIRUN_TRACE_SSM=0.
 fn trace_ssm(layer: usize) -> bool {
     match std::env::var("AIRUN_TRACE_SSM") {
@@ -7644,6 +8148,9 @@ fn fp4_glu_disabled() -> bool {
 /// Batches up to this many tokens take the fused hyper-connection mix.
 const HC_FUSED_MAX: usize = 64;
 
+/// Batches up to this many tokens take it in three launches (hc::mix).
+const HC_MIX_MAX: usize = 8;
+
 /// AIRUN_NO_HC_FUSED=1: a hyper-connection mix of a few tokens goes back to
 /// a launch per step (norm, quantize, down, inject, scale, quantize, up, pre).
 fn hc_fused_disabled() -> bool {
@@ -7651,16 +8158,13 @@ fn hc_fused_disabled() -> bool {
     *OFF.get_or_init(|| std::env::var("AIRUN_NO_HC_FUSED").is_ok_and(|v| v.trim() != "0"))
 }
 
-/// The combine after a block: the block's output in xb2 added into every
-/// stream of x under the inject weights, which a fused mix left as per-stream
-/// parts (`parts`).
-fn hc_combine(st: &DeviceState, h: &HcScratch, parts: bool, n: usize, streams: usize, d: usize) -> Result<()> {
-    if parts {
-        hc::hc_post_parts(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, d, &st.stream)?;
-    } else {
-        hc::hc_post(st.x.as_mut_ptr(), st.xb2.as_ptr(), h.inject.as_ptr(), n, streams, d, &st.stream)?;
+/// Copies the last of `buf`'s `n` rows of `width` values over the first.
+fn last_row_first<T: Copy + Default>(buf: &DeviceBuffer<T>, n: usize, width: usize, stream: &Stream) -> Result<()> {
+    if n < 2 {
+        return Ok(());
     }
-    Ok(())
+    let row = width * std::mem::size_of::<T>();
+    Ok(ops::copy_2d(buf.as_mut_ptr(), row, buf.offset_ptr((n - 1) * width), row, row, 1, stream)?)
 }
 
 /// Whether the shared expert `s` runs as two launches for `n` tokens: gate,
@@ -7716,6 +8220,25 @@ fn matvec_f32_forced() -> bool {
     *FORCED.get_or_init(|| std::env::var("AIRUN_MATVEC_F32").is_ok_and(|v| v.trim() != "0"))
 }
 
+/// The shared expert `s` of the rows in xb, into `out`.
+fn run_shared(st: &DeviceState, m: &MoeScratch, s: &crate::model::SharedExpert, out: &DeviceBuffer<f32>, n: usize,
+    n_embd: usize, on: &Stream) -> Result<()> {
+    if shared_fused(st, s, n) {
+        // Few tokens, BF16 shared expert: its gate logit rides in the
+        // gate/up/SwiGLU launch and the sigmoid in the down's epilogue
+        // (the logit, gate, up, SwiGLU, down and sigmoid were six).
+        ops::matvec_half_glu(s.gate.kernel_type(), s.gate.ptr(), s.up.ptr(), st.xb.as_ptr(), st.gate.as_mut_ptr(),
+            s.gate.k, s.gate.rows, n, s.gate.row_bytes, Some((s.router.ptr(), m.shared_logit.as_mut_ptr())), on)?;
+        return Ok(ops::matvec_half_sigmoid(s.down.kernel_type(), s.down.ptr(), st.gate.as_ptr(), out.as_mut_ptr(),
+            s.down.k, s.down.rows, n, s.down.row_bytes, m.shared_logit.as_ptr(), on)?);
+    }
+    matvec_reuse(&s.router, &st.xb, &m.shared_logit, n, &st.q8act, on)?;
+    // As a dense feed-forward: gate, up and the SwiGLU in one launch where the
+    // integer kernels take them (three launches before).
+    dense_ffn(st, &s.gate, &s.up, &s.down, out, n, on)?;
+    Ok(hybrid::sigmoid_scale_rows(out.as_mut_ptr(), m.shared_logit.as_ptr(), n, n_embd, on)?)
+}
+
 /// Batches at least this big run the experts expert-major (see run_moe).
 const GROUPED_MIN: usize = 16;
 /// Tokens from which experts in VRAM take the grouped integer kernels
@@ -7741,64 +8264,14 @@ fn stream_grouped() -> bool {
     *ON.get_or_init(|| !std::env::var("AIRUN_NO_STREAM_GROUPED").is_ok_and(|v| v.trim() != "0"))
 }
 
-/// Swaps per layer and rebalance at most: AIRUN_MAX_SWAPS, default 16.
-fn max_swaps() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("AIRUN_MAX_SWAPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16))
-}
-
-/// Forward passes between expert rebalances (AIRUN_REBALANCE_EVERY, default
-/// 8), and the decay of the routing scores at each one.
-fn rebalance_every() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("AIRUN_REBALANCE_EVERY").ok().and_then(|v| v.trim().parse().ok())
-        .filter(|&n: &usize| n > 0).unwrap_or(8))
-}
-const REBALANCE_DECAY: f32 = 0.9;
-/// Whether prompt passes' routing stays out of the swap scores (see
-/// `CountFlush`); AIRUN_PROMPT_SCORES=1 counts it again.
-fn prompts_off_board() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("AIRUN_PROMPT_SCORES").is_ok_and(|v| v.trim() != "0"))
-}
-
-/// Whether a swap must also win back its time in misses (`rebalance_experts`);
-/// AIRUN_NO_SWAP_COST=1 leaves only the margins.
-fn swap_cost() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("AIRUN_NO_SWAP_COST").is_ok_and(|v| v.trim() != "0"))
-}
-
-/// A swap's time per byte of the expert it moves in on `m`'s GPU: what
-/// `run_swaps` measured, else the link's pinned copy speed (a swap moves the
-/// evicted expert out at the same time; on a PCIe x1 link the swaps ran at
-/// ~3/4 of it).
-fn swap_ns_per_byte(m: &MoeScratch, dev: i32) -> Option<f64> {
-    if let Some((ns, _)) = m.link_ns.get() {
-        return Some(ns);
-    }
-    let ns = crate::loader::h2d_gbps(dev).filter(|&g| g > 0.0).map(|g| 1.0 / g)?;
-    m.link_ns.set(Some((ns, false)));
-    Some(ns)
-}
-/// Routings a swapped-in expert must be ahead of the one it evicts by, at
-/// least; the measured cost of a swap against a miss may ask for more
-/// (`rebalance_experts`). Layers whose misses the CPU computes once asked for
-/// 16: with 512 experts and 10 active a score averages ~1.6, so almost
-/// nothing moved and Qwen4 Flash-Next found ~55% of its routings in VRAM
-/// where 4 gives ~72%. On Qwen4-35B-A3B on one GPU both run level.
-const SWAP_MARGIN: f32 = 4.0;
-/// Rebalances between saves of the routing profile (also saved on drop).
-const PROFILE_SAVE_EVERY: usize = 64;
-
 /// Experts a mapped MoE layer stages into VRAM per pass (see run_moe).
 const STAGE_CAP: usize = 64;
 
 /// VRAM a GPU with mapped MoE layers takes for staging their experts, the
-/// widest of them `stride` bytes: one staging copy and three stage buffers
-/// (Runtime::new). The plan counts it (loader::load).
+/// widest of them `stride` bytes: three stage buffers (Runtime::new). The plan
+/// counts it (loader::load).
 pub fn expert_stage_bytes(stride: u64) -> u64 {
-    crate::config::vram_alloc_bytes(stride) + 3 * crate::config::vram_alloc_bytes(STAGE_CAP as u64 * stride)
+    3 * crate::config::vram_alloc_bytes(STAGE_CAP as u64 * stride)
 }
 
 /// Concurrent reads when streaming experts. An NVMe drive only reaches its
@@ -7938,9 +8411,7 @@ fn matvec(
     // A fresh input invalidates whatever quantization is sitting in the
     // scratch; it is rebuilt lazily by the first call that can use it, so a
     // group whose weights are all float types never pays for quantization.
-    q8.valid.set(false);
-    q8.fp4_valid.set(false);
-    q8.host_valid.set(false);
+    q8.forget();
     matvec_reuse(w, x, out, n, q8, stream)
 }
 
@@ -7950,9 +8421,34 @@ fn matvec(
 /// matvec_reuse would.
 fn matvec_group(ws: &[(&GpuTensor, &DeviceBuffer<f32>)], x: &DeviceBuffer<f32>, n: usize, q8: &QAct,
     stream: &Stream) -> Result<()> {
-    q8.valid.set(false);
-    q8.fp4_valid.set(false);
-    q8.host_valid.set(false);
+    q8.forget();
+    matvec_group_reuse(ws, x, n, q8, stream)
+}
+
+/// Whether an attention layer whose query matrix has each head's output gate
+/// behind its query computes the two apart, with k and v, in one launch.
+fn gated_queries(a: &crate::model::AttentionWeights, n: usize, q8: &QAct) -> bool {
+    let q6k = |w: &GpuTensor| w.kernel_type().0 == 14 && w.k == a.q.k && w.row_bytes == a.q.row_bytes
+        && w.global_scale == 1.0 && !on_cpu(w) && takes_q8(w, n);
+    // The variables that name another layout.
+    let plain = ["AIRUN_ATTN_GATE_BLOCKED", "AIRUN_ATTN_GATE_FIRST"].iter().all(|k| std::env::var_os(k).is_none());
+    // SAFETY: the gate's first run starts inside the matrix (half of its rows).
+    plain && n <= 8 && [&a.q, &a.k, &a.v].into_iter().all(q6k)
+        && ops::matvec_q6k_group_takes(&[a.q.ptr(), a.q.ptr(), a.k.ptr(), a.v.ptr()],
+            &[a.q.rows / 2, a.q.rows / 2, a.k.rows, a.v.rows], q8.buf.as_ptr().cast(), a.q.k, n, a.q.row_bytes)
+}
+
+/// Whether an attention layer's output gate and the quantized input of its
+/// output projection are one launch for `n` tokens (hybrid::sigmoid_gate_q8).
+fn gated_q8(a: &crate::model::AttentionWeights, n: usize, cfg: &Config, q8: &QAct) -> bool {
+    cfg.attn_output_gate && n <= 8 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 1024 && !on_cpu(&a.output)
+        && takes_q8(&a.output, n) && !fp4_prefill(&a.output, n, q8) && a.output.k == cfg.n_head * cfg.head_dim
+        && std::env::var_os("AIRUN_ATTN_NO_GATE").is_none()
+}
+
+/// [`matvec_group`] whose `x` may be quantized in `q8` already.
+fn matvec_group_reuse(ws: &[(&GpuTensor, &DeviceBuffer<f32>)], x: &DeviceBuffer<f32>, n: usize, q8: &QAct,
+    stream: &Stream) -> Result<()> {
     let Some(&(w0, _)) = ws.first() else { return Ok(()) };
     let q6k = |w: &GpuTensor| w.kernel_type().0 == 14;   // Q6_K
     let same = ws.len() >= 2 && ws.len() <= ops::Q6K_GROUP_MAX
@@ -7962,11 +8458,13 @@ fn matvec_group(ws: &[(&GpuTensor, &DeviceBuffer<f32>)], x: &DeviceBuffer<f32>, 
         let ptrs: Vec<*const std::ffi::c_void> = ws.iter().map(|(w, _)| w.ptr()).collect();
         let rows: Vec<usize> = ws.iter().map(|(w, _)| w.rows).collect();
         if ops::matvec_q6k_group_takes(&ptrs, &rows, q8.buf.as_ptr().cast(), w0.k, n, w0.row_bytes) {
-            ops::quantize_act(x.as_ptr(), q8.buf.as_mut_ptr(), n * w0.k, stream)?;
-            q8.valid.set(true);
+            if !q8.valid.get() {
+                ops::quantize_act(x.as_ptr(), q8.buf.as_mut_ptr(), n * w0.k, stream)?;
+                q8.valid.set(true);
+            }
             let outs: Vec<*mut std::ffi::c_void> = ws.iter().map(|(_, o)| o.as_mut_ptr().cast()).collect();
-            return Ok(ops::matvec_q6k_group(&ptrs, &outs, &rows, q8.buf.as_ptr().cast(), w0.k, n, w0.row_bytes,
-                stream)?);
+            return Ok(ops::matvec_q6k_group(&ptrs, &outs, &rows, &vec![0; ws.len()], 0, q8.buf.as_ptr().cast(), w0.k, n,
+                w0.row_bytes, stream)?);
         }
     }
     for &(w, out) in ws {
@@ -8003,6 +8501,12 @@ fn matvec_reuse(
     q8: &QAct,
     stream: &Stream,
 ) -> Result<()> {
+    matvec_prefix(w, w.rows, x, out, n, q8, stream)
+}
+
+/// [`matvec_reuse`] of a matrix's first `rows` rows.
+fn matvec_prefix(w: &GpuTensor, rows: usize, x: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>, n: usize, q8: &QAct,
+    stream: &Stream) -> Result<()> {
     // Which kernel serves which batch size, all of it measured:
     //   n == 1     exact f32 -- decode is bandwidth-bound on the weights, the
     //              same bytes move either way, and skipping the quantize
@@ -8023,10 +8527,15 @@ fn matvec_reuse(
             ops::quantize_act_nvfp4(x.as_ptr(), buf.as_mut_ptr(), n, w.k, stream)?;
             q8.fp4_valid.set(true);
         }
-        ops::matmul_nvfp4(w.ptr(), w.row_bytes, buf.as_ptr(), out.as_mut_ptr(), w.k, w.rows, n, stream)?;
-        apply_global_scale(w, out, n, stream)?;
-        return Ok(());
+        ops::matmul_nvfp4(w.ptr(), w.row_bytes, buf.as_ptr(), out.as_mut_ptr(), w.k, rows, n, stream)?;
+        return apply_global_scale(w, rows, out.as_mut_ptr(), n, stream);
     }
+    matvec_at(w, rows, x, out.as_mut_ptr(), n, q8, stream)
+}
+
+/// [`matvec_prefix`] of a matrix in VRAM, on the kernels for any batch size, to an address.
+fn matvec_at(w: &GpuTensor, rows: usize, x: &DeviceBuffer<f32>, out: *mut std::ffi::c_void, n: usize, q8: &QAct,
+    stream: &Stream) -> Result<()> {
     if takes_q8(w, n) {
         if !q8.valid.get() {
             ops::quantize_act(x.as_ptr(), q8.buf.as_mut_ptr(), n * w.k, stream)?;
@@ -8036,29 +8545,27 @@ fn matvec_reuse(
             w.kernel_type(),
             w.ptr(),
             q8.buf.as_ptr(),
-            out.as_mut_ptr(),
+            out,
             w.k,
-            w.rows,
+            rows,
             n,
             w.row_bytes,
             stream,
         )?;
-        apply_global_scale(w, out, n, stream)?;
-        return Ok(());
+        return apply_global_scale(w, rows, out, n, stream);
     }
     ops::matvec(
         w.kernel_type(),
         w.ptr(),
         x.as_ptr(),
-        out.as_mut_ptr(),
+        out,
         w.k,
-        w.rows,
+        rows,
         n,
         w.row_bytes,
         stream,
     )?;
-    apply_global_scale(w, out, n, stream)?;
-    Ok(())
+    apply_global_scale(w, rows, out, n, stream)
 }
 
 /// NVFP4 weights are stored ~1e-4 of their true magnitude; the per-tensor
@@ -8066,9 +8573,9 @@ fn matvec_reuse(
 /// `<base>.scale` sidecar) restores it. Without it the dequant is thousands
 /// of times too large and the hidden states overflow to NaN. A no-op for every
 /// non-NVFP4 weight, whose scale is 1.0.
-fn apply_global_scale(w: &GpuTensor, out: &DeviceBuffer<f32>, n: usize, stream: &Stream) -> Result<()> {
+fn apply_global_scale(w: &GpuTensor, rows: usize, out: *mut std::ffi::c_void, n: usize, stream: &Stream) -> Result<()> {
     if w.global_scale != 1.0 {
-        ops::scale(out.as_mut_ptr(), w.global_scale, n * w.rows, stream)?;
+        ops::scale(out, w.global_scale, n * rows, stream)?;
     }
     Ok(())
 }

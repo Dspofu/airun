@@ -28,8 +28,8 @@ inspect model.gguf` shows it):
 | Architecture | Models | Status |
 |---|---|---|
 | **`qwen35`** | **Dense Qwen3.5 and Qwen3.8** (e.g. Qwen3.8-27B) | **Main focus.** Everything works: MTP, vision, `--parallel`, NVFP4 |
-| **`qwen35moe`** | **Qwen3.5 and Qwen3.8 MoE** (e.g. Qwen3.8-35B-A3B) | Complete. MTP exists but is off by default (it is slower on MoE) |
-| `qwen4exp` | Qwen4 Flash-Next and Qwen4-35B-A3B | Complete, except MTP (`--draft` is ignored) |
+| **`qwen35moe`** | **Qwen3.5 and Qwen3.8 MoE** (e.g. Qwen3.8-35B-A3B) | Complete, MTP included |
+| `qwen4exp` | Qwen4 Flash-Next and Qwen4-35B-A3B | Complete, MTP included (Flash-Next's head comes in a file of its own, `--mtp`) |
 | `qwen3next`, `qwen3nextmoe` | Qwen3-Next | Same block as `qwen35` |
 | `qwen3` | Dense Qwen3 (0.6B to 32B) | Complete (these models have no MTP or vision) |
 | `qwen2`, `llama` | Models with the same block layout | Work, but lightly tested |
@@ -56,8 +56,8 @@ generating wrong text.
 - **MTP: the model drafts the next tokens with the extra head it already
   ships,** and the main model checks several at once. On the 27B generation
   almost doubles (26 → 68 tok/s), with or without temperature. `--draft N`
-  is a ceiling: airun times its steps and drafts as many tokens as pay on the
-  text at hand. The head can come in a separate file (`mtp-*.gguf`, as
+  is a ceiling: airun drafts on only while the head is sure enough of the text
+  at hand for one more token to pay. The head can come in a separate file (`mtp-*.gguf`, as
   llama.cpp produces).
 - **Vision:** with the model's `mmproj`, it reads images (photos, screenshots,
   pages of text). Works in `run` and in the API.
@@ -68,8 +68,10 @@ generating wrong text.
   its own cache, and the ones generating advance together. With 4 concurrent
   requests the server delivers 2.2 times more tokens.
 - **Models larger than VRAM:** fills the main GPU, then the others, and only
-  then uses RAM. In a MoE, the least used experts stay in RAM, and the unused
-  part of a long KV cache holds more experts until the context reaches it.
+  then uses RAM. In a MoE, the least used experts stay in RAM, where the CPU
+  computes them beside the GPU, and the unused part of a long KV cache holds
+  more experts until the context reaches it. A second GPU in a slow PCIe slot
+  computes experts of every layer instead of taking turns with the first.
 - **Same API as `llama-server`:** OpenAI (chat, completions, responses),
   Anthropic (messages), llama.cpp native routes, tool calls, reasoning,
   grammars, JSON schema, embeddings, slots and stream replay. Clients built
@@ -298,7 +300,7 @@ into a conversation it still generates 37.5 tok/s.
 |---|---:|---:|
 | prompt / generation | **418 / 40.7** | 36 / 9.9 |
 
-Experts that do not fit in VRAM stay in RAM; airun brings them over PCIe
+Experts that do not fit in VRAM stay in RAM; the CPU computes them there
 while the GPU computes the others.
 
 ### When airun loses
@@ -392,9 +394,9 @@ time would double the bytes read per token, and decode is bandwidth-bound.
 - **MTP**, with or without temperature.
 - **Several GPUs working at once on the prompt:** the first card already
   starts the next chunk while the second finishes the current one.
-- **MoE experts outside VRAM** are computed in int8 on the GPU, copied with
-  few blocks so they do not stall the resident ones, and the hottest migrate
-  into VRAM, including into the KV cache's still-unused rows.
+- **MoE experts outside VRAM** are computed in int8 by the CPU, next to the
+  RAM that holds them, while the GPU computes the resident ones, and the
+  hottest migrate into VRAM, including into the KV cache's still-unused rows.
 - **A VRAM planner** that reads the exact size of each tensor:
   - if the model fits one GPU, it uses only one (crossing PCIe without P2P is
     expensive);

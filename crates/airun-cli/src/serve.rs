@@ -92,8 +92,9 @@ pub struct ServeArgs {
     pub batch_size: Option<usize>,
 
     /// Speculative decoding with the model's own MTP head: the most tokens
-    /// drafted per step; airun times each length on the running text and
-    /// drafts as many as pay (AIRUN_DRAFT_FIXED=1 always drafts this many).
+    /// drafted per step. A step stops earlier where one more is not worth its
+    /// time, by how sure the head is and what a draft costs here
+    /// (AIRUN_DRAFT_FIXED=1 always drafts this many).
     /// Off unless given; the load says when the model has a head and
     /// how many drafts suit it. The drafts are verified by the model, and
     /// sampling keeps its distribution, but the verify runs in a small
@@ -140,9 +141,10 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub alloc: crate::run::AllocArgs,
 
-    /// VRAM left free on each GPU, in MiB.
-    #[arg(long, default_value_t = 384)]
-    pub vram_reserve: u64,
+    /// VRAM left free on each GPU, in MiB. Unset: 384, of which experts of a
+    /// MoE model may take 256 on a GPU that no desktop draws on.
+    #[arg(long)]
+    pub vram_reserve: Option<u64>,
 
     /// Default maximum tokens when an OpenAI request does not specify one
     /// (llama.cpp's native /completion generates until the end or the

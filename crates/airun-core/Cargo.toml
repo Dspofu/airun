@@ -14,3 +14,6 @@ thiserror.workspace = true
 half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+memmap2.workspace = true

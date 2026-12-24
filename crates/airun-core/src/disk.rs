@@ -95,11 +95,88 @@ fn memory_status() -> Option<(u64, u64)> {
     })
 }
 
+/// RAM nothing uses, not even as file cache: taking it makes the system
+/// reclaim nothing. None where it cannot be read.
+#[cfg(target_os = "linux")]
+pub fn untouched_ram() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("MemFree:"))?;
+    let free = line.trim().trim_end_matches("kB").trim().parse::<u64>().ok()? * 1024;
+    Some(cgroup_limits(|limit, current, _| limit.saturating_sub(current)).map_or(free, |(_, room)| free.min(room)))
+}
+
+/// Of `map`, part of a file's mapping: the bytes on pages the system's file cache
+/// does not hold. 0 also where it does not say, as for files of other users.
+#[cfg(target_os = "linux")]
+pub fn uncached_bytes(map: &[u8]) -> u64 {
+    let start = map.as_ptr() as usize / PAGE * PAGE;
+    let len = map.as_ptr() as usize + map.len() - start;
+    let mut there = vec![1u8; len.div_ceil(PAGE)];
+    cached_pages(start, &mut there);
+    (there.iter().filter(|&&p| p & 1 == 0).count() * PAGE) as u64
+}
+
+/// Whether one of a few pages spread over `map` is not in the file cache;
+/// others for each `turn`.
+#[cfg(target_os = "linux")]
+pub fn lacks_pages(map: &[u8], turn: usize) -> bool {
+    const PROBES: usize = 1024;
+    let step = map.len() / PROBES;
+    let from = map.as_ptr() as usize + (turn as f64 * 0.618_033_99).fract().mul_add(step as f64, 0.0) as usize;
+    (0..PROBES).any(|i| {
+        let mut there = [1u8];
+        cached_pages((from + i * step) / PAGE * PAGE, &mut there);
+        there[0] & 1 == 0
+    })
+}
+
+#[cfg(target_os = "linux")]
+const PAGE: usize = 4096;
+
+/// Which of the pages from `start` on, inside a live mapping, are in RAM (bit 0).
+/// Unchanged when the system refuses.
+#[cfg(target_os = "linux")]
+fn cached_pages(start: usize, there: &mut [u8]) {
+    unsafe extern "C" {
+        fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+    }
+    // SAFETY: page-aligned; the call only writes one byte a page of the range.
+    unsafe { mincore(start as *mut _, there.len() * PAGE, there.as_mut_ptr()) };
+}
+
+/// Has the system forget what it cached of `len` bytes of `f` from `at` on (0:
+/// to the end). Pages some process has mapped stay.
+#[cfg(target_os = "linux")]
+pub fn drop_cached(f: &std::fs::File, at: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    // SAFETY: a hint on an open descriptor; a failure changes nothing.
+    unsafe { posix_fadvise(f.as_raw_fd(), at as i64, len as i64, POSIX_FADV_DONTNEED) };
+}
+
 /// The tightest cgroup v2 memory limit over this process and its ancestors:
 /// (limit, limit less what is in use and not reclaimable page cache). None
 /// without cgroup v2 or without a limit.
 #[cfg(not(windows))]
 fn cgroup_memory() -> Option<(u64, u64)> {
+    // Page cache can be dropped, but `file` also counts shmem, and that cannot:
+    // CUDA's pinned host memory (experts kept in RAM) is shmem, and counting it
+    // as free let the n-gram table copy run the cgroup out of memory.
+    cgroup_limits(|limit, current, stat| {
+        let field = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)
+            .and_then(|v| v.strip_prefix(' ')).and_then(|v| v.trim().parse::<u64>().ok())).unwrap_or(0);
+        let reclaimable = field("file").saturating_sub(field("shmem"));
+        limit.saturating_sub(current.saturating_sub(reclaimable))
+    })
+}
+
+/// Of the cgroup v2 memory limits over this process, the one with the least
+/// `room` (of its limit, its use and its memory.stat), and that room.
+#[cfg(not(windows))]
+fn cgroup_limits(room: impl Fn(u64, u64, &str) -> u64) -> Option<(u64, u64)> {
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
     let read = |dir: &std::path::Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
@@ -109,15 +186,7 @@ fn cgroup_memory() -> Option<(u64, u64)> {
         let limit = read(&dir, "memory.max").and_then(|v| v.trim().parse::<u64>().ok());
         let current = read(&dir, "memory.current").and_then(|v| v.trim().parse::<u64>().ok());
         if let (Some(limit), Some(current)) = (limit, current) {
-            // Page cache can be dropped, but `file` also counts shmem, and
-            // that cannot: CUDA's pinned host memory (experts kept in RAM)
-            // is shmem, and counting it as free let the n-gram table copy
-            // run the cgroup out of memory.
-            let stat = read(&dir, "memory.stat").unwrap_or_default();
-            let field = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)
-                .and_then(|v| v.strip_prefix(' ')).and_then(|v| v.trim().parse::<u64>().ok())).unwrap_or(0);
-            let reclaimable = field("file").saturating_sub(field("shmem"));
-            let headroom = limit.saturating_sub(current.saturating_sub(reclaimable));
+            let headroom = room(limit, current, &read(&dir, "memory.stat").unwrap_or_default());
             if best.is_none_or(|(_, h)| headroom < h) {
                 best = Some((limit, headroom));
             }
@@ -403,3 +472,33 @@ fn hint(addr: usize, len: usize) {
 
 #[cfg(not(any(windows, unix)))]
 fn hint(_addr: usize, _len: usize) {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_the_file_cache_lost_are_seen() {
+        use std::os::unix::fs::FileExt;
+        // Beside the test's binary: a directory for temporary files may be in RAM.
+        let path = std::env::current_exe().unwrap().with_extension("pages");
+        std::fs::write(&path, vec![7u8; 4 << 20]).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        f.sync_all().unwrap();
+        let map = unsafe { memmap2::Mmap::map(&f).unwrap() };
+        drop_cached(&f, 0, 0);
+        // Some file systems keep them all the same.
+        if uncached_bytes(&map) == map.len() as u64 {
+            assert!(lacks_pages(&map, 1));
+            let mut part = vec![0u8; 1 << 20];
+            f.read_exact_at(&mut part, 1 << 20).unwrap();
+            assert_eq!(uncached_bytes(&map[1 << 20..2 << 20]), 0);
+            assert!(uncached_bytes(&map) > 0);
+            f.read_exact_at(&mut vec![0u8; 4 << 20], 0).unwrap();
+        }
+        assert_eq!(uncached_bytes(&map), 0);
+        assert!((0..9).all(|turn| !lacks_pages(&map, turn)));
+        drop(map);
+        std::fs::remove_file(&path).unwrap();
+    }
+}

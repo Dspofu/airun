@@ -144,6 +144,8 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_swiglu(args.device, &stream, &mut report)?;
     test_rope(args.device, &stream, &mut report)?;
     test_copy_to_mapped(args.device, &stream, &mut report)?;
+    test_copy_rows(args.device, &stream, &mut report)?;
+    test_relay(args.device, &stream, &mut report)?;
 
     println!("\n== attention ==");
     test_attention(args.device, &stream, &mut report)?;
@@ -168,13 +170,18 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_rmsnorm_gated(args.device, &stream, &mut report)?;
     test_rmsnorm_grouped(args.device, &stream, &mut report)?;
     test_hc_fused(args.device, &stream, &mut report)?;
+    test_hc_mix(args.device, &stream, &mut report)?;
+    test_delta_verify(args.device, &stream, &mut report)?;
+    test_delta_late(args.device, &stream, &mut report)?;
     test_split_head_gate(args.device, &stream, &mut report)?;
+    test_sigmoid_gate_q8(args.device, &stream, &mut report)?;
 
     println!("\n== mixture of experts ==");
     test_moe_router(args.device, &stream, &mut report)?;
     test_moe_ffn(args.device, &stream, &mut report)?;
     test_moe_mmq(args.device, &stream, &mut report)?;
     test_moe_decode_types(args.device, &stream, &mut report)?;
+    test_moe_few(args.device, &stream, &mut report)?;
 
     println!(
         "\n{} passed, {} failed",
@@ -498,6 +505,206 @@ fn test_matvec_batch(device: i32, stream: &Stream, report: &mut Report) -> Resul
             format!("max_abs {worst_abs:.3e}  error/bound {worst_ulps:.2}x  (fp16 tensor-core path)"),
             worst_ulps <= 1.0,
         );
+    }
+    Ok(())
+}
+
+/// The MoE step of a few tokens whose experts are in several places
+/// (kernels/moe_few.cu), against the f32 reference: this GPU's part, most
+/// times with a shared expert, on one stream, the pool's on another as on a
+/// second GPU, and a CPU that never answers, so that its experts are computed
+/// by the kernel that gave up on it, and on the next pass, with the CPU left
+/// to rest, among this GPU's own.
+fn test_moe_few(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::{PinnedBuffer, hybrid, pool};
+    const N_EXPERTS: usize = 12;
+    const TOP_K: usize = 5;
+    let mut rng = Rng::new(0x0F_E300);
+    // (gate/up type, down type, n_embd, expert ff, the rows' size: small enough
+    // for the products to fit the halves the quantized rows' scales are)
+    let cases = [
+        (GgmlType::IQ3_XXS, GgmlType::IQ4_NL, 512, 640, 0.1f32),
+        (GgmlType::IQ2_S, GgmlType::Q2_0, 768, 320, 0.1),
+        (GgmlType::IQ3_S, GgmlType::Q4_K, 256, 256, 0.01),
+    ];
+    // Gate, up and down of the shared expert, and whether its router is BF16.
+    let shared_types = [
+        Some(([GgmlType::Q4_K, GgmlType::IQ4_XS, GgmlType::IQ4_NL], true)),
+        Some(([GgmlType::Q6_K, GgmlType::Q5_K, GgmlType::Q8_0], false)),
+        None,
+        Some(([GgmlType::IQ4_XS, GgmlType::Q6_K, GgmlType::IQ4_NL], true)),
+        Some(([GgmlType::IQ3_S, GgmlType::Q8_0, GgmlType::Q2_0], false)),
+    ];
+    let mut turn = 0;
+    let (home, side, away) = (Stream::new(device)?, Stream::new(device)?, Stream::new(device)?);
+    let event = airun_cuda::Event::new;
+    let (forked, rows_out, routed, answered) = (event()?, event()?, event()?, event()?);
+    for (gty, dty, n_embd, ff, size) in cases {
+        let kt = |t: GgmlType| ops::KernelType(t.id() as i32);
+        let (gl, dl) = (gty.layout().unwrap(), dty.layout().unwrap());
+        let (ge, de) = (gl.elements as usize, dl.elements as usize);
+        let (g_row, d_row) = (n_embd / ge * gl.bytes as usize, ff / de * dl.bytes as usize);
+        let (g_stride, d_stride) = (ff * g_row, n_embd * d_row);
+        let gate_w = random_blocks(&mut rng, gty, N_EXPERTS * ff * n_embd / ge);
+        let up_w = random_blocks(&mut rng, gty, N_EXPERTS * ff * n_embd / ge);
+        let down_w = random_blocks(&mut rng, dty, N_EXPERTS * n_embd * ff / de);
+        let row = |ty: GgmlType, packed: &[u8], base: usize, k: usize| -> Vec<f32> {
+            let mut out = vec![0f32; k];
+            dequant::dequantize(ty, &packed[base..], k, &mut out).unwrap();
+            out
+        };
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let [d_gate, d_up, d_down] = [&gate_w, &up_w, &down_w].map(|w| DeviceBuffer::<u8>::from_slice(device, w, stream));
+        let (d_gate, d_up, d_down) = (d_gate?, d_up?, d_down?);
+        let table = |w: &DeviceBuffer<u8>, stride: usize| DeviceBuffer::<u64>::from_slice(device,
+            &(0..N_EXPERTS).map(|e| w.offset_ptr(e * stride) as u64).collect::<Vec<_>>(), stream);
+        let tabs = [table(&d_gate, g_stride)?, table(&d_up, g_stride)?, table(&d_down, d_stride)?];
+        let tab = tabs.each_ref().map(|t| t.as_ptr());
+        // (tokens, experts here, on the pool; the CPU has the others)
+        for (n, here, pooled) in [(1usize, 6usize, 6usize), (2, 12, 0), (3, 0, 12), (4, 7, 5), (4, 5, 4), (5, 6, 6), (8, 4, 5)] {
+            let x: Vec<f32> = rng.floats(n * n_embd).iter().map(|v| v * size).collect();
+            let ids: Vec<i32> = (0..n * TOP_K).map(|i| ((i * 7 + i / TOP_K * 3) % N_EXPERTS) as i32).collect();
+            let weights: Vec<f32> = (0..n * TOP_K).map(|i| 0.1 + 0.05 * (i % TOP_K) as f32).collect();
+            // Logits these come out of, the rest of the softmax on the others.
+            let mut logits = vec![0f32; n * N_EXPERTS];
+            for t in 0..n {
+                let of = t * TOP_K..(t + 1) * TOP_K;
+                let left = 1.0 - weights[of.clone()].iter().sum::<f32>();
+                logits[t * N_EXPERTS..(t + 1) * N_EXPERTS].fill((left / (N_EXPERTS - TOP_K) as f32).ln());
+                for i in of { logits[t * N_EXPERTS + ids[i] as usize] = weights[i].ln(); }
+            }
+            let mut cpu = vec![0f32; n * n_embd];
+            for (i, (&e, &w)) in ids.iter().zip(&weights).enumerate() {
+                let (e, t) = (e as usize, i / TOP_K);
+                let xt = &x[t * n_embd..(t + 1) * n_embd];
+                let h: Vec<f32> = (0..ff).map(|r| {
+                    let g = dot(&row(gty, &gate_w, e * g_stride + r * g_row, n_embd), xt);
+                    g / (1.0 + (-g).exp()) * dot(&row(gty, &up_w, e * g_stride + r * g_row, n_embd), xt)
+                }).collect();
+                for r in 0..n_embd {
+                    cpu[t * n_embd + r] += w * dot(&row(dty, &down_w, e * d_stride + r * d_row, ff), &h);
+                }
+            }
+            turn += 1;
+            let along = shared_types[turn % shared_types.len()].map(|(types, bf16)| {
+                let bytes_of = |ty: GgmlType, k: usize| {
+                    let l = ty.layout().unwrap();
+                    k / l.elements as usize * l.bytes as usize
+                };
+                let shapes = [(types[0], ff, n_embd), (types[1], ff, n_embd), (types[2], n_embd, ff)];
+                let packed = shapes.map(|(ty, rows, k)| random_blocks(&mut rng, ty, rows * k / ty.layout().unwrap().elements as usize));
+                let row_bytes = shapes.map(|(ty, _, k)| bytes_of(ty, k));
+                // Cut to what a BF16 holds.
+                let router: Vec<f32> = rng.floats(n_embd).iter()
+                    .map(|v| f32::from_bits((v * 0.1 / size).to_bits() & 0xffff_0000)).collect();
+                for t in 0..n {
+                    let xt = &x[t * n_embd..(t + 1) * n_embd];
+                    let w = 1.0 / (1.0 + (-dot(&router, xt)).exp());
+                    let part = |m: usize, r: usize, v: &[f32]| dot(&row(types[m], &packed[m], r * row_bytes[m], shapes[m].2), v);
+                    let h: Vec<f32> = (0..ff).map(|r| {
+                        let g = part(0, r, xt);
+                        g / (1.0 + (-g).exp()) * part(1, r, xt)
+                    }).collect();
+                    for r in 0..n_embd {
+                        cpu[t * n_embd + r] += w * part(2, r, &h);
+                    }
+                }
+                let raw: Vec<u8> = router.iter().flat_map(|v| {
+                    let b = v.to_bits();
+                    if bf16 { ((b >> 16) as u16).to_le_bytes().to_vec() } else { b.to_le_bytes().to_vec() }
+                }).collect();
+                (types, packed, row_bytes, raw, bf16)
+            });
+            let on_gpu = match &along {
+                Some((_, [g, u, d], _, router, _)) => Some([DeviceBuffer::<u8>::from_slice(device, g, stream)?,
+                    DeviceBuffer::<u8>::from_slice(device, u, stream)?, DeviceBuffer::<u8>::from_slice(device, d, stream)?,
+                    DeviceBuffer::<u8>::from_slice(device, router, stream)?]),
+                None => None,
+            };
+            let shared = along.as_ref().zip(on_gpu.as_ref()).map(|((types, _, row_bytes, _, bf16), at)| hybrid::MoeShared {
+                at: [at[0].as_ptr(), at[1].as_ptr(), at[2].as_ptr()],
+                row_bytes: row_bytes.map(|b| b as u64),
+                router: at[3].as_ptr(),
+                ty: types.map(|t| kt(t).0),
+                router_bf16: i32::from(*bf16),
+            });
+            // Read, not computed with; its size has the reads end everywhere.
+            let next = (turn % 3 != 0).then(|| hybrid::MoeNext {
+                at: [d_gate.as_ptr(), d_down.as_ptr(), std::ptr::null()],
+                bytes: [32 + 8 * turn as u64, (d_down.len() / 2) as u64, 0],
+                answers: 2,
+                pad: 50 | 2 << 16,
+            });
+            let kind = |e: usize, at: [u8; 3]| if e < here { at[0] } else if e < here + pooled { at[1] } else { at[2] };
+            let res = |at: [u8; 3]| DeviceBuffer::<u8>::from_slice(device, &(0..N_EXPERTS).map(|e| kind(e, at))
+                .collect::<Vec<_>>(), stream);
+            let (res_home, res_pool) = (res([1, 3, 0])?, res([2, 1, 2])?);
+            let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+            let d_ids = DeviceBuffer::<i32>::from_slice(device, &ids, stream)?;
+            let d_w = DeviceBuffer::<f32>::from_slice(device, &weights, stream)?;
+            let d_logits = DeviceBuffer::<f32>::from_slice(device, &logits, stream)?;
+            let scratch = || -> Result<_> { Ok((DeviceBuffer::<u8>::zeroed(device, hybrid::moe_work_bytes(), stream)?,
+                DeviceBuffer::<u8>::new(device, hybrid::moe_q8_scratch_bytes(n_embd, TOP_K, ff) + 16)?,
+                DeviceBuffer::<f32>::new(device, n * (TOP_K + 1) * ff)?,
+                DeviceBuffer::<u8>::new(device, n * (TOP_K + 1) * ff / 32 * 36)?,
+                DeviceBuffer::<u32>::zeroed(device, hybrid::MOE_CPU_WORDS, stream)?)) };
+            let (work, xq, h, hq, cpu_seq) = scratch()?;
+            let (p_work, p_xq, p_h, p_hq, p_seq) = scratch()?;
+            let pool_seq = DeviceBuffer::<u32>::zeroed(device, pool::HOME_WORDS, stream)?;
+            let p_w = DeviceBuffer::<f32>::new(device, n * TOP_K)?;
+            let far = DeviceBuffer::<f32>::new(device, 2 * n * n_embd)?;
+            let y = DeviceBuffer::<f32>::new(device, n * n_embd)?;
+            stream.synchronize()?;
+            let mut mail = PinnedBuffer::<u8>::new(pool::mailbox_bytes(n_embd))?;
+            let mut cpu_mail = PinnedBuffer::<u8>::new(8192 + 2 * 16 * n_embd * 4)?;
+            mail.as_mut_slice().fill(0);
+            cpu_mail.as_mut_slice().fill(0);
+            let (mbox, cpu_mbox) = (mail.device_ptr(device)?.cast_mut(), cpu_mail.device_ptr(device)?.cast_mut());
+            let post = hybrid::MoePost { ids: d_ids.as_ptr(), weights: d_w.as_ptr(), resident: res_home.as_ptr(), tab,
+                moves: std::ptr::null_mut(), counts: std::ptr::null_mut(), gse: std::ptr::null(), here: work.as_mut_ptr(),
+                cpu_seq: cpu_seq.as_mut_ptr(), cpu_mbox, pool_seq: pool_seq.as_mut_ptr(), pool_mbox: mbox,
+                layer: 0, n_tokens: n as i32, top_k: TOP_K as i32, pad: 0 };
+            let peak = scale_of(&cpu);
+            // First with the ids and weights given, then with the logits.
+            for (pass, scores) in [("", std::ptr::null()), (", from the logits", d_logits.as_ptr())] {
+                forked.record(&home)?;
+                side.wait_for(&forked)?;
+                hybrid::moe_quantize_rows(d_x.as_ptr(), xq.as_mut_ptr(), n, n_embd, &side)?;
+                hybrid::moe_ahead(&post, d_x.as_ptr(), xq.as_ptr(), n_embd, &side)?;
+                rows_out.record(&side)?;
+                home.wait_for(&rows_out)?;
+                hybrid::moe_route_few(&post, scores, N_EXPERTS, false, &home)?;
+                routed.record(&home)?;
+                side.wait_for(&routed)?;
+                hybrid::moe_answers(&hybrid::MoeAsk { post, far: far.as_mut_ptr(), xq: xq.as_ptr(), row_bytes: g_row as u64,
+                    down_bytes: d_row as u64, scales: [1.0, 1.0], n_embd: n_embd as i32, ff: ff as i32, gate: kt(gty).0,
+                    down: kt(dty).0 }, &side)?;
+                answered.record(&side)?;
+                pool::take_few(p_seq.as_mut_ptr(), mbox, res_pool.as_ptr(), tab, p_work.as_mut_ptr(), p_xq.as_mut_ptr(),
+                    p_w.as_mut_ptr(), n, TOP_K, n_embd, &away)?;
+                hybrid::moe_gate_up_few(kt(gty), p_work.as_mut_ptr(), p_xq.as_ptr(), p_h.as_mut_ptr(), n_embd, ff, n, TOP_K,
+                    g_row, (1.0, 1.0), std::ptr::null(), None, &away)?;
+                hybrid::moe_down_send(kt(dty), p_work.as_mut_ptr(), p_h.as_ptr(), p_hq.as_mut_ptr(), mbox, ff,
+                    n_embd, n, TOP_K, d_row, &away)?;
+                hybrid::moe_gate_up_few(kt(gty), work.as_mut_ptr(), xq.as_ptr(), h.as_mut_ptr(), n_embd, ff, n, TOP_K, g_row,
+                    (1.0, 1.0), std::ptr::null(), shared.as_ref().map(|s| (s, d_x.as_ptr())), &home)?;
+                hybrid::moe_down_few(kt(dty), work.as_ptr(), h.as_ptr(), hq.as_mut_ptr(), y.as_mut_ptr(), ff, n_embd, n,
+                    TOP_K, d_row, true, shared.as_ref(), next.as_ref(), &home)?;
+                home.wait_for(&answered)?;
+                hybrid::moe_sum(y.as_mut_ptr(), [far.as_ptr(), far.offset_ptr(n * n_embd) as *const _, std::ptr::null()],
+                    n * n_embd, &home)?;
+                let gpu = y.to_vec(&home)?;
+                away.synchronize()?;
+                let (abs, _) = compare(&cpu, &gpu);
+                report.case(
+                    &format!("moe {gty}/{dty} of {n} tokens, {here} experts here, {pooled} on the pool, {} in RAM{}{pass}",
+                        N_EXPERTS - here - pooled, along.as_ref().map_or(String::new(), |(t, ..)| format!(", shared {}/{}/{}",
+                            t[0], t[1], t[2]))),
+                    format!("max_abs {abs:.3e} ({:.3}% of the output peak {peak:.3e})", 100.0 * abs / peak),
+                    abs <= 0.02 * peak && peak > 1e-3,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -893,13 +1100,41 @@ fn test_q6k_group(device: i32, stream: &Stream, report: &mut Report) -> Result<(
                 ops::matvec_q8(kty, d_w[i].as_ptr(), d_xq.as_ptr(), d_one[i].as_mut_ptr(), k, r, n_tokens, row_bytes, stream)?;
             }
             let outs: Vec<*mut std::ffi::c_void> = d_all.iter().map(|b| b.as_mut_ptr().cast()).collect();
-            ops::matvec_q6k_group(&ptrs, &outs, &rows, d_xq.as_ptr().cast(), k, n_tokens, row_bytes, stream)?;
+            ops::matvec_q6k_group(&ptrs, &outs, &rows, &vec![0; rows.len()], 0, d_xq.as_ptr().cast(), k, n_tokens, row_bytes,
+                stream)?;
             let mut differ = 0usize;
             for i in 0..rows.len() {
                 let (a, b) = (d_one[i].to_vec(stream)?, d_all[i].to_vec(stream)?);
                 differ += a.iter().zip(&b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
             }
             report.case(&name, format!("{differ} values differ from one launch a matrix"), differ == 0);
+            // Each token's results of all the matrices in one row.
+            let width: usize = rows.iter().sum();
+            let joined = DeviceBuffer::<f32>::new(device, n_tokens * width)?;
+            let starts: Vec<usize> = rows.iter().scan(0, |at, &r| { *at += r; Some(*at - r) }).collect();
+            ops::matvec_q6k_group(&ptrs, &starts.iter().map(|&at| joined.offset_ptr(at)).collect::<Vec<_>>(), &rows,
+                &vec![0; rows.len()], width, d_xq.as_ptr().cast(), k, n_tokens, row_bytes, stream)?;
+            let all = joined.to_vec(stream)?;
+            let mut differ = 0usize;
+            for (i, &r) in rows.iter().enumerate() {
+                let one = d_one[i].to_vec(stream)?;
+                differ += (0..n_tokens * r).filter(|j| one[*j].to_bits() != all[j / r * width + starts[i] + j % r].to_bits()).count();
+            }
+            report.case(&format!("{name}, joined"), format!("{differ} values differ from one launch a matrix"), differ == 0);
+            // The first matrix as two that take turns in it, 16 rows at a time.
+            const RUN: usize = 16;
+            let half = rows[0] / 2;
+            let parts: Vec<_> = (0..2).map(|i| d_w[0].offset_ptr(i * RUN * row_bytes) as *const std::ffi::c_void).collect();
+            ops::matvec_q6k_group(&parts, &outs[..1].iter().copied().chain([d_all[0].offset_ptr(n_tokens * half)]).collect::<Vec<_>>(),
+                &[half; 2], &[RUN; 2], 0, d_xq.as_ptr().cast(), k, n_tokens, row_bytes, stream)?;
+            let (a, b) = (d_one[0].to_vec(stream)?, d_all[0].to_vec(stream)?);
+            let differ = (0..n_tokens * rows[0]).filter(|i| {
+                let (t, r) = (i / rows[0], i % rows[0]);
+                let (part, at) = (r / RUN % 2, r / (2 * RUN) * RUN + r % RUN);
+                a[*i].to_bits() != b[(part * n_tokens + t) * half + at].to_bits()
+            }).count();
+            report.case(&format!("Q6_K interleaved matrices, k {k}, {} rows, {n_tokens} tokens", rows[0]),
+                format!("{differ} values differ from the whole matrix's"), differ == 0);
         }
     }
     Ok(())
@@ -1388,6 +1623,212 @@ fn test_conv_oop(device: i32, stream: &Stream, report: &mut Report) -> Result<()
 /// the state, history and outputs of running only those m -- bit for bit,
 /// since an accepted draft is meant to be indistinguishable from plain decode.
 /// Head width 128 takes the register kernel the Qwen hybrids use.
+/// A hyper-connection mix of a few tokens (hc::mix) against the launches it
+/// stands for: the combine before it, the fused norm, the two Q8_0 products
+/// with the scale between them, the gated mean and the quantized result.
+fn test_hc_mix(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::hc;
+    const HC: usize = 4;
+    const EPS: f32 = 1e-6;
+    let null = std::ptr::null_mut::<std::ffi::c_void>();
+    let q8_0 = ops::KernelType(8);
+    let mut rng = Rng::new(0x317_C0DE);
+    for (d, rank, n, inject, more) in [(2560usize, 320usize, 4usize, true, 2usize), (2560, 320, 1, true, 0),
+        (2560, 320, 3, false, 1), (2048, 256, 2, true, 3), (2048, 320, 7, true, 1), (2560, 256, 8, false, 0)] {
+        let blocks = |rng: &mut Rng, rows: usize, k: usize| -> Vec<u8> {
+            (0..rows * k / 32).flat_map(|_| {
+                let scale = half::f16::from_f32(1e-4 * (1.0 + rng.unit().abs())).to_le_bytes();
+                let codes = rng.floats(32).into_iter().map(|v| (v.clamp(-1.0, 1.0) * 127.0) as i8 as u8).collect::<Vec<_>>();
+                scale.into_iter().chain(codes)
+            }).collect()
+        };
+        let up = |v: &[f32]| DeviceBuffer::<f32>::from_slice(device, v, stream);
+        let down = DeviceBuffer::<u8>::from_slice(device, &blocks(&mut rng, rank, HC * d), stream)?;
+        let upw = DeviceBuffer::<u8>::from_slice(device, &blocks(&mut rng, HC * d, rank), stream)?;
+        let inj: Vec<u16> = rng.floats(HC * HC * d).iter().map(|v| ((v * 0.01).to_bits() >> 16) as u16).collect();
+        let inj = DeviceBuffer::<u16>::from_slice(device, &inj, stream)?;
+        let gamma = up(&rng.floats(HC * d))?;
+        let x0 = rng.floats(n * HC * d);
+        let was = up(&rng.floats(n * HC * HC))?;
+        let b = up(&rng.floats(n * d))?;
+        let extra = (0..more).map(|_| up(&rng.floats(n * d))).collect::<Result<Vec<_>, _>>()?;
+        let more = [0, 1, 2].map(|i| extra.get(i).map_or(null.cast_const(), |e| e.as_ptr()));
+        if !hc::mix_takes(d, rank, n, [gamma.as_ptr(), inj.as_ptr()]) {
+            bail!("the hyper-connection mix refused {n} tokens of {HC} streams of {d}");
+        }
+        let run = |fused: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<u8>, Vec<u8>)> {
+            let x = up(&x0)?;
+            let new = |len: usize| DeviceBuffer::<f32>::zeroed(device, len, stream);
+            let (xn, lo, gate, out, parts) = (new(n * HC * d)?, new(n * rank)?, new(n * HC * d)?, new(n * d)?, new(n * HC * HC)?);
+            let q8 = DeviceBuffer::<u8>::zeroed(device, n * HC * d / 32 * 36, stream)?;
+            let (to, from) = if inject { (parts.as_mut_ptr(), inj.as_ptr()) } else { (null, null.cast_const()) };
+            if fused {
+                hc::mix(&hc::Mix { x: x.as_mut_ptr(), b: b.as_ptr(), more, was: was.as_ptr(), parts: to, xn: xn.as_mut_ptr(),
+                    lo: lo.as_mut_ptr(), q8: q8.as_mut_ptr().cast(), out: out.as_mut_ptr(), gamma: gamma.as_ptr(),
+                    inject: inj.as_ptr(), down: down.as_ptr().cast(), up: upw.as_ptr().cast() }, d, rank, n, EPS, stream)?;
+            } else {
+                hc::hc_post_parts(x.as_mut_ptr(), b.as_ptr(), was.as_ptr(), n, HC, d, more, stream)?;
+                hc::rmsnorm_grouped_fused(xn.as_mut_ptr(), q8.as_mut_ptr().cast(), to, x.as_ptr(), gamma.as_ptr(), from,
+                    d, n * HC, HC, EPS, stream)?;
+                ops::matvec_q8(q8_0, down.as_ptr(), q8.as_ptr(), lo.as_mut_ptr(), HC * d, rank, n, HC * d / 32 * 34, stream)?;
+                hc::silu_scale_q8(lo.as_mut_ptr(), q8.as_mut_ptr().cast(), n * rank, 1.0 / HC as f32, stream)?;
+                ops::matvec_q8(q8_0, upw.as_ptr(), q8.as_ptr(), gate.as_mut_ptr(), rank, HC * d, n, rank / 32 * 34, stream)?;
+                hc::hc_pre(out.as_mut_ptr(), xn.as_ptr(), gate.as_ptr(), n, HC, d, stream)?;
+            }
+            // Its blocks are those of its own output.
+            let own = DeviceBuffer::<u8>::zeroed(device, n * d / 32 * 36, stream)?;
+            ops::quantize_act(out.as_ptr(), own.as_mut_ptr(), n * d, stream)?;
+            let mut left = q8.to_vec(stream)?;
+            left.truncate(n * d / 32 * 36);
+            Ok((x.to_vec(stream)?, parts.to_vec(stream)?, out.to_vec(stream)?, left, own.to_vec(stream)?))
+        };
+        let (want, got) = (run(false)?, run(true)?);
+        let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        let (same_x, same_parts, same_q8) = (bits(&want.0, &got.0), bits(&want.1, &got.1), got.3 == got.4);
+        let top = want.2.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let off = want.2.iter().zip(&got.2).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top;
+        report.case(&format!("hc mix in three launches, {n} tokens x {HC} streams of {d}, rank {rank}"),
+            format!("streams bit-equal {same_x}, inject parts {same_parts}, q8 {same_q8}, mix off by {off:.1e} of its largest"),
+            same_x && same_parts && same_q8 && off < 1e-6);
+    }
+    Ok(())
+}
+
+/// The gated delta rule of a verify in one launch (hybrid::delta_verify)
+/// against its inputs' and its own, and the norm, gate and quantization after
+/// it against theirs.
+fn test_delta_verify(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::hybrid;
+    const H: usize = 128;
+    let mut rng = Rng::new(0xDE17A);
+    for (n, nk, nv) in [(4usize, 16usize, 48usize), (3, 16, 48), (2, 2, 4), (1, 4, 4), (8, 4, 12)] {
+        let ch = (2 * nk + nv) * H;
+        let up = |v: Vec<f32>| DeviceBuffer::<f32>::from_slice(device, &v, stream);
+        let state = up(rng.floats(nv * H * H).iter().map(|v| v * 0.05).collect())?;
+        let (x, w, hist) = (up(rng.floats(n * ch))?, up(rng.floats(ch * 4))?, up(rng.floats(ch * 3))?);
+        let decay = up((0..n * nv).map(|_| 0.8 + 0.19 * rng.unit().abs()).collect())?;
+        let beta = up((0..n * nv).map(|_| rng.unit().abs()).collect())?;
+        let (norm, gate) = (up(rng.floats(H))?, up(rng.floats(n * nv * H))?);
+        let at = [0, nk * H, 2 * nk * H];
+        if !hybrid::delta_verify_takes(n, nk, nv, H, H, 4) {
+            bail!("the verify's delta rule refused {n} tokens of {nv} heads");
+        }
+        let run = |fused: bool| -> Result<([Vec<f32>; 4], Vec<f32>, Vec<u8>)> {
+            let new = |len: usize| DeviceBuffer::<f32>::zeroed(device, len, stream);
+            let (q, k, v, out) = (new(n * nk * H)?, new(n * nk * H)?, new(n * nv * H)?, new(n * nv * H)?);
+            let q_scale = 1.0 / (H as f32).sqrt();
+            if fused {
+                hybrid::delta_verify(state.as_ptr(), x.as_ptr(), w.as_ptr(), hist.as_ptr(), [decay.as_ptr(), beta.as_ptr()],
+                    [&q, &k, &v].map(|b| b.as_mut_ptr()), out.as_mut_ptr(), None, at, n, nk, nv, 1e-6, q_scale, stream)?;
+            } else {
+                hybrid::delta_inputs(x.as_ptr(), w.as_ptr(), hist.as_ptr(), q.as_mut_ptr(), k.as_mut_ptr(), v.as_mut_ptr(), at,
+                    n, nk, nv, H, 4, 1e-6, q_scale, stream)?;
+                hybrid::delta_rule_ex(state.as_mut_ptr(), q.as_ptr(), k.as_ptr(), v.as_ptr(), decay.as_ptr(), beta.as_ptr(),
+                    out.as_mut_ptr(), n, nk, nv, H, H, false, stream)?;
+            }
+            // The norm on the same rows either way.
+            let rows = up(rng_rows(n * nv * H))?;
+            let q8 = DeviceBuffer::<u8>::zeroed(device, n * nv * H / 32 * 36, stream)?;
+            if fused {
+                hybrid::rmsnorm_gated_q8(rows.as_mut_ptr(), q8.as_mut_ptr().cast(), norm.as_ptr(), gate.as_ptr(), H, n * nv,
+                    1e-6, true, stream)?;
+            } else {
+                hybrid::rmsnorm_gated(rows.as_mut_ptr(), norm.as_ptr(), gate.as_ptr(), H, n * nv, 1e-6, false, true, stream)?;
+                ops::quantize_act(rows.as_ptr(), q8.as_mut_ptr(), n * nv * H, stream)?;
+            }
+            Ok(([q.to_vec(stream)?, k.to_vec(stream)?, v.to_vec(stream)?, out.to_vec(stream)?], rows.to_vec(stream)?,
+                q8.to_vec(stream)?))
+        };
+        let (want, got) = (run(false)?, run(true)?);
+        let off = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+            / a.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+        let worst = want.0.iter().zip(&got.0).map(|(a, b)| off(a, b)).fold(0f32, f32::max);
+        let (norm_off, same_q8) = (off(&want.1, &got.1), want.2.iter().zip(&got.2).filter(|(a, b)| a != b).count());
+        report.case(&format!("delta rule of a verify in one launch, {n} tokens, {nv} heads"),
+            format!("off by {worst:.1e} of the largest; norm and gate {norm_off:.1e}, {same_q8} q8 bytes"),
+            worst < 1e-5 && norm_off < 1e-6 && same_q8 * 1000 <= want.2.len());
+    }
+    Ok(())
+}
+
+/// Verifies whose accepted tokens' updates wait outside the states
+/// (hybrid::delta_accept, delta_settle) against ones that write them at once:
+/// the outputs of every verify, and the states and histories in the end.
+fn test_delta_late(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::hybrid::{self, DeltaLate, DeltaLayer};
+    const H: usize = 128;
+    const LAYERS: usize = 3;
+    let (most, room) = hybrid::delta_late();
+    let mut rng = Rng::new(0x1A7E);
+    for (nk, nv) in [(16usize, 48usize), (2, 4)] {
+        let ch = (2 * nk + nv) * H;
+        let (at, q_scale) = ([0, nk * H, 2 * nk * H], 1.0 / (H as f32).sqrt());
+        let up = |v: Vec<f32>| DeviceBuffer::<f32>::from_slice(device, &v, stream);
+        let new = |len: usize| DeviceBuffer::<f32>::zeroed(device, len, stream);
+        let w = up(rng.floats(ch * 4))?;
+        // [reference, late] of every layer's state and history.
+        let mut layers = Vec::new();
+        for _ in 0..LAYERS {
+            let (s, h) = (rng.floats(nv * H * H).iter().map(|v| v * 0.05).collect::<Vec<_>>(), rng.floats(ch * 3));
+            layers.push(([up(s.clone())?, up(s)?], [up(h.clone())?, up(h)?], new(8 * ch)?));
+        }
+        let held = DeviceBuffer::<u32>::zeroed(device, 1, stream)?;
+        let ring = (new(LAYERS * room * nk * H)?, new(LAYERS * room * nv * H)?, new(LAYERS * room * nv)?);
+        let late = |l: usize| DeltaLate { held: held.as_ptr(), k: ring.0.offset_ptr(l * room * nk * H),
+            delta: ring.1.offset_ptr(l * room * nv * H), decay: ring.2.offset_ptr(l * room * nv) };
+        let table: Vec<DeltaLayer> = layers.iter().enumerate().map(|(l, (s, h, raw))| DeltaLayer {
+            state: s[1].as_mut_ptr(), hist: h[1].as_mut_ptr(), raw: raw.as_ptr(), late: late(l) }).collect();
+        let table = DeviceBuffer::from_slice(device, &table, stream)?;
+        let (q, k, v) = (new(8 * nk * H)?, new(8 * nk * H)?, new(8 * nv * H)?);
+        let (mut waiting, mut settled, mut worst) = (0usize, 0usize, 0f32);
+        let off = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+            / a.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+        for (n, m) in [(3usize, 2usize), (4, 4), (2, 1), (7, 5), (3, 3), (8, 8), (2, 2), (1, 1), (5, 1), (8, 8), (4, 2), (3, 1)] {
+            for (l, (s, h, raw)) in layers.iter().enumerate() {
+                raw.copy_from_host_at(0, &rng.floats(n * ch), stream)?;
+                let decay = up((0..n * nv).map(|_| 0.8 + 0.19 * rng.unit().abs()).collect())?;
+                let beta = up((0..n * nv).map(|_| rng.unit().abs()).collect())?;
+                let out = [new(n * nv * H)?, new(n * nv * H)?];
+                for (i, o) in out.iter().enumerate() {
+                    hybrid::delta_verify(s[i].as_ptr(), raw.as_ptr(), w.as_ptr(), h[i].as_ptr(), [decay.as_ptr(), beta.as_ptr()],
+                        [&q, &k, &v].map(|b| b.as_mut_ptr()), o.as_mut_ptr(), Some(&late(l)).filter(|_| i == 1), at, n, nk, nv,
+                        1e-6, q_scale, stream)?;
+                }
+                let spare = new(m * nv * H)?;
+                hybrid::conv_state_push(raw.as_ptr(), h[0].as_mut_ptr(), m, ch, 4, stream)?;
+                // The first verify left its q, k and v.
+                hybrid::delta_rule_ex(s[0].as_mut_ptr(), q.as_ptr(), k.as_ptr(), v.as_ptr(), decay.as_ptr(), beta.as_ptr(),
+                    spare.as_mut_ptr(), m, nk, nv, H, H, true, stream)?;
+                worst = worst.max(off(&out[0].to_vec(stream)?, &out[1].to_vec(stream)?));
+            }
+            hybrid::delta_accept(&table, held.as_mut_ptr(), m, ch, stream)?;
+            waiting += m;
+            if waiting > most {
+                hybrid::delta_settle(&table, held.as_mut_ptr(), nk, nv, stream)?;
+                waiting = 0;
+                settled += 1;
+            }
+        }
+        let count = held.to_vec(stream)?[0] as usize;
+        hybrid::delta_settle(&table, held.as_mut_ptr(), nk, nv, stream)?;
+        let (mut states, mut hists) = (0f32, 0f32);
+        for (s, h, _) in &layers {
+            states = states.max(off(&s[0].to_vec(stream)?, &s[1].to_vec(stream)?));
+            hists = hists.max(off(&h[0].to_vec(stream)?, &h[1].to_vec(stream)?));
+        }
+        report.case(&format!("delta-net states that take their updates late, {nv} heads"),
+            format!("outputs off by {worst:.1e} of the largest, states {states:.1e}, histories {hists:.1e}; {settled} settled, \
+                {count} left"),
+            worst < 1e-5 && states < 1e-5 && hists == 0.0 && settled >= 1 && count == waiting && held.to_vec(stream)?[0] == 0);
+    }
+    Ok(())
+}
+
+/// The same rows at every call.
+fn rng_rows(len: usize) -> Vec<f32> {
+    Rng::new(0x0_40A5).floats(len)
+}
+
 fn test_delta_defer(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     const N: usize = 4;
     const M: usize = 2;
@@ -1593,7 +2034,7 @@ fn test_half_glu(device: i32, stream: &Stream, report: &mut Report) -> Result<()
         // its sigmoid on a down projection against the unfused pair.
         let wl = rng.floats(K);
         let d_wl = DeviceBuffer::<f32>::from_slice(device, &wl, stream)?;
-        let (mut worst_l, mut same_sig) = (0f64, true);
+        let (mut worst_l, mut worst_s) = (0f64, 0f64);
         for n_tok in [1usize, 3, 8] {
             let x = rng.floats(n_tok * K);
             let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
@@ -1612,22 +2053,25 @@ fn test_half_glu(device: i32, stream: &Stream, report: &mut Report) -> Result<()
                 let allowed = mag * K as f64 * f64::from(f32::EPSILON) + 1e-30;
                 worst_l = worst_l.max((f64::from(l[t]) - acc).abs() / allowed);
             }
-            // The gate matrix as a down projection: n_rows rows of K. Under
-            // 512 rows the plain matvec takes the tall-K kernel, another order.
-            if n_rows < 512 {
-                continue;
-            }
+            // The gate matrix as a down projection: n_rows rows of K. The
+            // plain matvec adds the products in another order.
             let (d_a, d_b) = (DeviceBuffer::<f32>::new(device, n_tok * n_rows)?,
                               DeviceBuffer::<f32>::new(device, n_tok * n_rows)?);
             ops::matvec_half_sigmoid(kty, d_g.as_ptr(), d_x.as_ptr(), d_a.as_mut_ptr(), K, n_rows, n_tok,
                 row_bytes, d_l.as_ptr(), stream)?;
             ops::matvec(kty, d_g.as_ptr(), d_x.as_ptr(), d_b.as_mut_ptr(), K, n_rows, n_tok, row_bytes, stream)?;
             airun_cuda::hybrid::sigmoid_scale_rows(d_b.as_mut_ptr(), d_l.as_ptr(), n_tok, n_rows, stream)?;
-            same_sig &= d_a.to_vec(stream)?.iter().zip(&d_b.to_vec(stream)?).all(|(a, b)| a.to_bits() == b.to_bits());
+            for (i, (a, b)) in d_a.to_vec(stream)?.iter().zip(&d_b.to_vec(stream)?).enumerate() {
+                let (t, r) = (i / n_rows, i % n_rows);
+                let mag: f64 = (0..K).map(|j| (f64::from(wg[r * K + j]) * f64::from(x[t * K + j])).abs()).sum();
+                let gate = 1.0 / (1.0 + (-f64::from(l[t])).exp());
+                let allowed = 2.0 * mag * gate * K as f64 * f64::from(f32::EPSILON) + 1e-30;
+                worst_s = worst_s.max((f64::from(*a) - f64::from(*b)).abs() / allowed);
+            }
         }
         report.case(&format!("half GLU gate logit and gated down {ty} ({n_rows} rows of {K})"),
-            format!("logit error/bound {worst_l:.3}x, gated down bit-equal {same_sig}"),
-            worst_l <= 1.0 && same_sig);
+            format!("logit error/bound {worst_l:.3}x, gated down {worst_s:.3}x"),
+            worst_l <= 1.0 && worst_s <= 1.0);
     }
     Ok(())
 }
@@ -2035,6 +2479,115 @@ fn test_copy_to_mapped(device: i32, stream: &Stream, report: &mut Report) -> Res
     Ok(())
 }
 
+/// Rows of one matrix into rows of another, with the map of which is where.
+fn test_copy_rows(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    let mut rng = Rng::new(0x15_9100);
+    // 2100: a 2560-wide Q6_K row; 1051: no whole words.
+    for row_bytes in [2100usize, 1051] {
+        let bytes = |rng: &mut Rng, rows: usize| -> Vec<u8> {
+            rng.floats(rows * row_bytes).iter().map(|v| v.to_bits() as u8).collect()
+        };
+        let (src, mut dst) = (bytes(&mut rng, 100), bytes(&mut rng, 40));
+        let mut map = vec![-1i32; 40];
+        let (d_src, d_dst) = (DeviceBuffer::from_slice(device, &src, stream)?, DeviceBuffer::from_slice(device, &dst, stream)?);
+        let d_map = DeviceBuffer::from_slice(device, &map, stream)?;
+        let pairs: Vec<(u32, u32)> = (0..ops::ROW_COPIES as u32).map(|i| (39 - i, i * 3 + 2)).collect();
+        ops::copy_rows(d_dst.as_mut_ptr(), d_src.as_ptr(), row_bytes, d_map.as_mut_ptr(), &pairs, stream)?;
+        for &(to, from) in &pairs {
+            let (t, f) = (to as usize, from as usize);
+            dst[t * row_bytes..(t + 1) * row_bytes].copy_from_slice(&src[f * row_bytes..(f + 1) * row_bytes]);
+            map[t] = from as i32;
+        }
+        let same = d_dst.to_vec(stream)? == dst && d_map.to_vec(stream)? == map;
+        report.case(&format!("copy of listed rows, {row_bytes} bytes each"),
+            if same { "exact" } else { "differs" }.to_string(), same);
+    }
+    Ok(())
+}
+
+/// Rows from one stream to another through host memory, the taker first.
+fn test_relay(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::relay;
+    let mut rng = Rng::new(0x15_9200);
+    let (sender, side) = (Stream::new(device)?, Stream::new(device)?);
+    let words = |n: usize| DeviceBuffer::<u32>::zeroed(device, n, stream);
+    let (sent, taken, mut marks) = (words(3)?, words(2)?, airun_cuda::PinnedBuffer::<u32>::new(3)?);
+    marks.as_mut_slice().fill(0);
+    let at = |i: usize| -> Result<*mut std::ffi::c_void> {
+        // SAFETY: one of the three words.
+        Ok(unsafe { marks.device_ptr(device)?.cast::<u32>().add(i) }.cast_mut().cast())
+    };
+    let (d, mut exact, mut worst) = (2560usize, true, 0f32);
+    for (round, rows) in [12usize, 4, 28, 12].into_iter().enumerate() {
+        let x: Vec<f32> = rng.floats(rows * d).iter().enumerate().map(|(i, v)| v * 10f32.powi((i / d) as i32 % 7 - 1)).collect();
+        let d_x = DeviceBuffer::<f32>::from_slice(device, &x, stream)?;
+        let bytes = relay::packed_bytes(rows, d);
+        let (whole, halves) = (airun_cuda::PinnedBuffer::<f32>::new(rows * d)?, airun_cuda::PinnedBuffer::<u8>::new(bytes)?);
+        let (got, packed) = (DeviceBuffer::<f32>::zeroed(device, rows * d, stream)?, DeviceBuffer::<u8>::zeroed(device, bytes, stream)?);
+        let back = DeviceBuffer::<f32>::zeroed(device, rows * d, stream)?;
+        stream.synchronize()?;
+        relay::take(got.as_mut_ptr(), whole.device_ptr(device)?, 4 * rows * d, taken.as_mut_ptr(), at(0)?, at(2)?, stream)?;
+        relay::take(packed.as_mut_ptr(), halves.device_ptr(device)?, bytes, taken.offset_ptr(1), at(1)?, at(2)?, &side)?;
+        relay::unpack(back.as_mut_ptr(), packed.as_ptr(), rows, d, &side)?;
+        std::thread::sleep(std::time::Duration::from_millis(round as u64));
+        relay::pack(halves.device_ptr(device)?.cast_mut(), d_x.as_ptr(), rows, d, sent.offset_ptr(1), at(1)?, &sender)?;
+        relay::post(whole.device_ptr(device)?.cast_mut(), d_x.as_ptr(), 4 * rows * d, sent.as_mut_ptr(), at(0)?, &sender)?;
+        side.synchronize()?;
+        exact &= got.to_vec(stream)? == x;
+        for (a, b) in x.chunks_exact(d).zip(back.to_vec(&side)?.chunks_exact(d)) {
+            let top = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+            worst = a.iter().zip(b).fold(worst, |m, (p, q)| m.max((p - q).abs() / top));
+        }
+    }
+    let ok = marks.as_slice() == [4, 4, 0];
+    report.case("rows relayed as they are", if exact && ok { "exact" } else { "differs" }.to_string(), exact && ok);
+    report.case("rows relayed as halves", format!("off by {worst:.2e} of a row's largest"), ok && worst < 3e-4);
+
+    // Rows the host numbers: sent there and back, some of them twice.
+    let (rows, bytes) = (6usize, relay::packed_bytes(6, d));
+    let (host, halves) = (airun_cuda::PinnedBuffer::<f32>::new(rows * d)?, airun_cuda::PinnedBuffer::<u8>::new(bytes)?);
+    let (there, packed) = (DeviceBuffer::<f32>::new(device, rows * d)?, DeviceBuffer::<u8>::new(device, bytes)?);
+    let (seq, back) = (words(2)?, DeviceBuffer::<f32>::zeroed(device, rows * d, stream)?);
+    stream.synchronize()?;
+    let mut marks = airun_cuda::PinnedBuffer::<u32>::new(4)?;
+    marks.as_mut_slice().fill(0);
+    let at = |i: usize| -> Result<*mut std::ffi::c_void> {
+        // SAFETY: one of the four words.
+        Ok(unsafe { marks.device_ptr(device)?.cast::<u32>().add(i) }.cast_mut().cast())
+    };
+    let say = |i: usize, v: u32| {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        // SAFETY: a word of the live marks, which only the host writes.
+        unsafe { marks.as_raw().cast::<u32>().add(i).write_volatile(v) };
+    };
+    let mut worst = 0f32;
+    for (round, number) in [1u32, 2, 3, 5, 6, 9].into_iter().enumerate() {
+        say(0, number);
+        let answer = |s: &Stream| -> Result<()> {
+            relay::fetch(there.as_mut_ptr(), host.device_ptr(device)?, 4 * rows * d, seq.as_mut_ptr(), at(0)?, at(3)?, at(2)?, s)?;
+            Ok(relay::pack(halves.device_ptr(device)?.cast_mut(), there.as_ptr(), rows, d, seq.as_mut_ptr(), at(1)?, s)?)
+        };
+        // The rows come before the kernels or while they wait.
+        if round % 2 == 0 { answer(&sender)?; }
+        let x = rng.floats(rows * d);
+        // SAFETY: the live buffer, as long as `x`; the kernels read it once
+        // word 3 has the number.
+        unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), host.as_raw().cast::<f32>(), x.len()) };
+        say(3, number);
+        relay::take_numbered(packed.as_mut_ptr(), halves.device_ptr(device)?, bytes, at(0)?, at(1)?, at(2)?, &side)?;
+        relay::unpack(back.as_mut_ptr(), packed.as_ptr(), rows, d, &side)?;
+        if round % 2 == 1 { answer(&sender)?; }
+        if round == 2 { answer(&sender)?; }
+        side.synchronize()?;
+        sender.synchronize()?;
+        let (abs, _) = compare(&x, &back.to_vec(&side)?);
+        worst = worst.max(abs);
+    }
+    let ok = marks.as_slice() == [9, 9, 0, 9];
+    report.case("numbered rows, there and back", format!("max_abs {worst:.2e}"), ok && worst < 3e-3);
+    Ok(())
+}
+
 fn test_rmsnorm_grouped(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     const GROUP: usize = 4;
     const EPS: f32 = 1e-6;
@@ -2078,7 +2631,7 @@ fn test_hc_fused(device: i32, stream: &Stream, report: &mut Report) -> Result<()
     const EPS: f32 = 1e-6;
     let null = std::ptr::null_mut::<std::ffi::c_void>();
     let mut rng = Rng::new(0x6C_F00D);
-    for (d, group, n) in [(2048usize, 4usize, 3usize), (2048, 4, 1), (1024, 2, 5), (3072, 3, 2)] {
+    for (d, group, n) in [(2048usize, 4usize, 3usize), (2048, 4, 1), (1024, 2, 5), (3072, 3, 2), (2560, 4, 4), (1280, 4, 1)] {
         let rows = n * group;
         let x: Vec<f32> = rng.floats(rows * d).iter().enumerate()
             .map(|(i, v)| v * (1.0 + (i / d) as f32)).collect();
@@ -2132,7 +2685,7 @@ fn test_hc_fused(device: i32, stream: &Stream, report: &mut Report) -> Result<()
         let d_logits = DeviceBuffer::<f32>::from_slice(device, &logits, stream)?;
         let (d_x1, d_x2) = (DeviceBuffer::<f32>::from_slice(device, &x, stream)?,
                             DeviceBuffer::<f32>::from_slice(device, &x, stream)?);
-        hc::hc_post_parts(d_x1.as_mut_ptr(), d_b.as_ptr(), d_parts.as_ptr(), n, group, d, stream)?;
+        hc::hc_post_parts(d_x1.as_mut_ptr(), d_b.as_ptr(), d_parts.as_ptr(), n, group, d, [null; 3], stream)?;
         hc::hc_post(d_x2.as_mut_ptr(), d_b.as_ptr(), d_logits.as_ptr(), n, group, d, stream)?;
         let same_post = d_x1.to_vec(stream)?.iter().zip(&d_x2.to_vec(stream)?).all(|(a, c)| a.to_bits() == c.to_bits());
         report.case(&format!("hc combine from parts, {n} tokens x {group} streams"),
@@ -2230,6 +2783,29 @@ fn test_rmsnorm_gated(device: i32, stream: &Stream, report: &mut Report) -> Resu
         format!("max_abs {spread:.3e}"),
         spread > 1e-3,
     );
+    Ok(())
+}
+
+/// An attention layer's output gate and the quantized rows its projection reads,
+/// in one launch from the query projection's own layout, against the split, the
+/// gate and the quantization.
+fn test_sigmoid_gate_q8(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::hybrid;
+    const ROWS: usize = 3 * 24;
+    const DIM: usize = 256;
+    let mut rng = Rng::new(0x6A7E);
+    let wide = DeviceBuffer::from_slice(device, &rng.floats(ROWS * 2 * DIM), stream)?;
+    let x = DeviceBuffer::from_slice(device, &rng.floats(ROWS * DIM), stream)?;
+    let q8 = || DeviceBuffer::<u8>::zeroed(device, ROWS * DIM / 32 * 36, stream);
+    let (want, got) = (q8()?, q8()?);
+    hybrid::sigmoid_gate_q8(x.as_ptr(), wide.offset_ptr(DIM), got.as_mut_ptr().cast(), DIM, 2 * DIM, ROWS, stream)?;
+    let (query, gate) = (DeviceBuffer::<f32>::new(device, ROWS * DIM)?, DeviceBuffer::<f32>::new(device, ROWS * DIM)?);
+    hybrid::split_head_gate(wide.as_ptr(), query.as_mut_ptr(), gate.as_mut_ptr(), ROWS, 1, DIM, true, stream)?;
+    hybrid::sigmoid_gate(x.as_mut_ptr(), gate.as_ptr(), ROWS * DIM, stream)?;
+    ops::quantize_act(x.as_ptr(), want.as_mut_ptr(), ROWS * DIM, stream)?;
+    let (want, got) = (want.to_vec(stream)?, got.to_vec(stream)?);
+    let off = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+    report.case("output gate with its rows quantized", format!("{off} of {} bytes differ", want.len()), off == 0);
     Ok(())
 }
 
@@ -3075,7 +3651,11 @@ fn test_fused_prologue(device: i32, stream: &Stream, report: &mut Report) -> Res
                 let vc = DeviceBuffer::<u8>::zeroed(device, KV_HEADS * MAX_SEQ * row, stream)?;
                 let rope = Some((rope_dim, ops::RopeParams::plain(1_000_000.0, 1.0), inter));
                 if fused {
-                    ops::qk_norm_rope_store(d_q.as_mut_ptr(), d_k.as_ptr(), d_v.as_ptr(),
+                    // The heads behind one another, or each with its gate behind it.
+                    let apart = DeviceBuffer::from_slice(device, &q.chunks(DIM).flat_map(|h| h.iter().copied()
+                        .chain(std::iter::repeat_n(9.0, DIM))).collect::<Vec<f32>>(), stream)?;
+                    let from = (rope_dim == 64).then(|| (apart.as_ptr(), 2 * DIM));
+                    ops::qk_norm_rope_store(d_q.as_mut_ptr(), from, d_k.as_ptr(), d_v.as_ptr(),
                         d_qn.as_ptr(), d_kn.as_ptr(), kc.as_mut_ptr(), vc.as_mut_ptr(), d_pos.as_ptr(),
                         TOKENS, HEADS, KV_HEADS, DIM, MAX_SEQ, 1e-6, rope, kv, stream)?;
                 } else {
@@ -3245,7 +3825,7 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     let calls = [(0usize, 300usize), (300, 120)];
     let ring_len = 300 + 64;
     let d_ring = DeviceBuffer::<half::f16>::zeroed(device, ring_len * DIM, stream)?;
-    let d_pooled = DeviceBuffer::<f32>::zeroed(device, CTX / R * DIM, stream)?;
+    let d_pooled = DeviceBuffer::<half::f16>::zeroed(device, qsa::pooled_len(CTX / R, DIM), stream)?;
     let d_norm = DeviceBuffer::from_slice(device, &norm, stream)?;
     for &(p0, n) in &calls {
         let pos: Vec<i32> = (p0 as i32..(p0 + n) as i32).collect();
@@ -3272,39 +3852,42 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
             out[p + ROPE / 2] = x[p] * sn + x[p + ROPE / 2] * c;
         }
     }
-    let pooled = d_pooled.to_vec(stream)?;
-    let (pabs, _) = compare(&want_pooled, &pooled[..blocks * DIM]);
-    report.case("qsa pooled block keys across two calls", format!("max_abs {pabs:.3e}"), pabs <= 5e-4);
+    let lying = d_pooled.to_vec(stream)?;
+    let pooled: Vec<f32> = (0..blocks * DIM).map(|i| lying[qsa::pooled_at(i / DIM, DIM, i % DIM)].to_f32()).collect();
+    let (pabs, _) = compare(&want_pooled, &pooled);
+    report.case("qsa pooled block keys across two calls", format!("max_abs {pabs:.3e}"), pabs <= 2e-3);
 
     // Scores and selection for the second call's 120 queries, 64 per launch.
     // Every other query is zero, so all its blocks tie at a score of 0.
     let n = 120;
     let pos: Vec<i32> = (300..420).collect();
     let d_pos = DeviceBuffer::from_slice(device, &pos, stream)?;
-    let mut q = rng.floats(n * HEADS * DIM);
+    // Values fp16 holds exactly: the tensor cores take the queries in fp16.
+    let mut q: Vec<f32> = rng.floats(n * HEADS * DIM).iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
     for t in (0..n).step_by(2) {
         for x in &mut q[t * HEADS * DIM..][..HEADS * DIM] { *x = 0.0; }
     }
     let d_q = DeviceBuffer::from_slice(device, &q, stream)?;
     let max_blocks = CTX / R;
+    let row_len = qsa::score_stride(max_blocks);
     let words = CTX / 32;
-    let d_scores = DeviceBuffer::<f32>::new(device, 64 * max_blocks)?;
+    let d_scores = DeviceBuffer::<f32>::new(device, 64 * row_len)?;
     let d_mask = DeviceBuffer::<u32>::zeroed(device, n * words, stream)?;
     let mut score_err = 0f32;
     let mut sel_ok = true;
     let mut selected: Vec<Vec<usize>> = Vec::new();
     for t0 in (0..n).step_by(64) {
         let g = 64.min(n - t0);
-        qsa::score(d_scores.as_mut_ptr(), max_blocks, d_q.as_ptr(), d_pooled.as_ptr(), d_pos.as_ptr(), t0, g,
-            HEADS, DIM, R, WIDTH, max_blocks, stream)?;
-        qsa::select(d_scores.as_ptr(), max_blocks, d_pos.as_ptr(), t0, g, R, WIDTH, std::ptr::null_mut(), 0,
+        qsa::score(d_scores.as_mut_ptr(), row_len, d_q.as_ptr(), d_pooled.as_ptr(), d_pos.as_ptr(), t0, g,
+            HEADS, DIM, R, WIDTH, max_blocks, false, stream)?;
+        qsa::select(d_scores.as_ptr(), row_len, d_pos.as_ptr(), t0, g, R, WIDTH, std::ptr::null_mut(), 0,
             d_mask.as_mut_ptr(), words, stream)?;
         let sc = d_scores.to_vec(stream)?;
         for qi in 0..g {
             let t = t0 + qi;
             let p = pos[t] as usize;
             let nb = (p + 1) / R;
-            let s = |b: usize| sc[qi * max_blocks + b];
+            let s = |b: usize| sc[qi * row_len + b];
             for b in 0..nb {
                 let mut want = 0f32;
                 for h in 0..HEADS {
@@ -3399,9 +3982,9 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     let mut list_ok = true;
     for (t, p) in [(119usize, 419i32), (118, 418), (5, 50)] {
         let d_p1 = DeviceBuffer::from_slice(device, &[p], stream)?;
-        qsa::score(d_scores.as_mut_ptr(), max_blocks, d_q.offset_ptr(t * HEADS * DIM), d_pooled.as_ptr(),
-            d_p1.as_ptr(), 0, 1, HEADS, DIM, R, WIDTH, max_blocks, stream)?;
-        qsa::select(d_scores.as_ptr(), max_blocks, d_p1.as_ptr(), 0, 1, R, WIDTH, d_list.as_mut_ptr(), 0,
+        qsa::score(d_scores.as_mut_ptr(), row_len, d_q.offset_ptr(t * HEADS * DIM), d_pooled.as_ptr(),
+            d_p1.as_ptr(), 0, 1, HEADS, DIM, R, WIDTH, max_blocks, false, stream)?;
+        qsa::select(d_scores.as_ptr(), row_len, d_p1.as_ptr(), 0, 1, R, WIDTH, d_list.as_mut_ptr(), 0,
             std::ptr::null_mut(), words, stream)?;
         ops::attention_split_sel(d_o.as_mut_ptr(), &partial, d_qa.offset_ptr(t * NH * HD), d_k.as_ptr(),
             d_v.as_ptr(), d_p1.as_ptr(), NH, NKV, HD, CTX, scale, 0, 16, ops::KvType::F16, d_list.as_ptr(), stream)?;
@@ -3420,19 +4003,22 @@ fn test_qsa(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
         format!("max_abs {dec_err:.3e}"), dec_err <= 1e-3 && list_ok);
     test_qsa_select_long(device, stream, report)?;
     test_qsa_score_long(device, stream, report)?;
-    test_qsa_attention(device, stream, report)
+    test_qsa_inputs(device, stream, report)?;
+    test_qsa_shared(device, stream, report)?;
+    test_qsa_attention::<16>(device, stream, report)?;
+    test_qsa_attention::<24>(device, stream, report)
 }
 
 /// qsa::attention (each query's own cells) against the CPU over an f16 cache
-/// and against the masked flash kernel over q8_0 and q4_0 caches: 16 heads on
-/// 2 KV heads at head_dim 256 (qwen4exp), lists of `WIDTH` scattered cells
-/// ending in a tail, a query inside the budget and one with a single cell;
-/// whole, the first 7 queries (a verify's size) and one deep query (decode)
-/// split among warps.
-fn test_qsa_attention(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+/// and against the masked flash kernel over q8_0 and q4_0 caches: 16 and 24
+/// heads (Qwen4 Flash-Next: twelve a KV head, one warp and a half) on 2 KV
+/// heads at head_dim 256 (qwen4exp), lists of `WIDTH` scattered cells ending
+/// in a tail, a query inside the budget and one with a single cell; whole, the
+/// first 7 queries (a verify's size) and one deep query (decode) split among
+/// warps.
+fn test_qsa_attention<const NH: usize>(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     use airun_cuda::qsa;
     use ops::KvType;
-    const NH: usize = 16;
     const NKV: usize = 2;
     const HD: usize = 256;
     const CTX: usize = 6144;
@@ -3482,7 +4068,7 @@ fn test_qsa_attention(device: i32, stream: &Stream, report: &mut Report) -> Resu
     let d_out = DeviceBuffer::<f32>::new(device, n * NH * HD)?;
     let d_ref = DeviceBuffer::<f32>::new(device, n * NH * HD)?;
     const FEW: usize = 7;
-    let d_few = DeviceBuffer::<f32>::new(device, FEW * NH * HD)?;
+    let d_few = DeviceBuffer::<f32>::from_slice(device, &vec![7.0f32; FEW * NH * HD], stream)?;
     let d_partial = DeviceBuffer::<f32>::new(device, FEW * NH * qsa::MAX_SPLITS * (HD + 2))?;
     let scale = 1.0 / (HD as f32).sqrt();
     for kv in [KvType::F16, KvType::Q8_0, KvType::Q4_0] {
@@ -3531,13 +4117,13 @@ fn test_qsa_attention(device: i32, stream: &Stream, report: &mut Report) -> Resu
             (d_ref.to_vec(stream)?, "the masked flash kernel")
         };
         let (abs, _) = compare(&want, &got);
-        report.case(&format!("qsa attention through cell lists, {} cache, against {against}", kv.name()),
+        report.case(&format!("qsa attention of {NH} heads through cell lists, {} cache, against {against}", kv.name()),
             format!("max_abs {abs:.3e}"), abs <= 3e-3);
         let (abs, _) = compare(&want[..FEW * NH * HD], &few);
-        report.case(&format!("qsa attention, {FEW} queries split among warps, {} cache", kv.name()),
+        report.case(&format!("qsa attention of {NH} heads, {FEW} queries split among warps, {} cache", kv.name()),
             format!("max_abs {abs:.3e}"), abs <= 3e-3);
         let (abs, _) = compare(&want[deep * NH * HD..(deep + 1) * NH * HD], &one[..NH * HD]);
-        report.case(&format!("qsa attention, one query split among warps, {} cache", kv.name()),
+        report.case(&format!("qsa attention of {NH} heads, one query split among warps, {} cache", kv.name()),
             format!("max_abs {abs:.3e}"), abs <= 3e-3);
     }
     Ok(())
@@ -3545,33 +4131,54 @@ fn test_qsa_attention(device: i32, stream: &Stream, report: &mut Report) -> Resu
 
 /// Block scores of a prefill group deep in a long context (the tiled kernel,
 /// several tiles per CTA): 40 queries whose last ones fall short of their
-/// tile, one whose context fits the budget, against sums in f64.
+/// tile, one whose context fits the budget, against sums in f64; the best of
+/// each run of blocks behind them; and the same rows, bit for bit, from the
+/// kernels of a verify and of one token. An odd head count takes the kernel
+/// for any shape.
 fn test_qsa_score_long(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     use airun_cuda::qsa;
     const R: usize = 4;
     const WIDTH: usize = 2048 + R - 1;
     const DIM: usize = 128;
     let mut rng = Rng::new(0x05A_0003);
-    for heads in [4usize, 2, 8] {
+    for heads in [4usize, 2, 8, 3] {
         let max_blocks = 180_000 / R;
         // Queries 1..40 at the end of a 180k context, query 0 inside the budget.
         let mut pos: Vec<i32> = vec![1000];
         pos.extend((0..39).map(|i| 179_961 + i));
         let n = pos.len();
-        let q = rng.floats(n * heads * DIM);
-        let pooled = rng.floats(max_blocks * DIM);
+        // Values fp16 holds exactly: the kernels take both sides in fp16.
+        let halves = |v: Vec<f32>| -> Vec<f32> { v.into_iter().map(|x| half::f16::from_f32(x).to_f32()).collect() };
+        let q = halves(rng.floats(n * heads * DIM));
+        let pooled = halves(rng.floats(max_blocks * DIM));
+        let mut lying = vec![half::f16::ZERO; qsa::pooled_len(max_blocks, DIM)];
+        for b in 0..max_blocks {
+            for i in 0..DIM {
+                lying[qsa::pooled_at(b, DIM, i)] = half::f16::from_f32(pooled[b * DIM + i]);
+            }
+        }
+        let row_len = qsa::score_stride(max_blocks);
+        let peaks_at = row_len / (qsa::RUN + 1) * qsa::RUN;
         let d_q = DeviceBuffer::from_slice(device, &q, stream)?;
-        let d_pooled = DeviceBuffer::from_slice(device, &pooled, stream)?;
+        let d_pooled = DeviceBuffer::from_slice(device, &lying, stream)?;
         let d_pos = DeviceBuffer::from_slice(device, &pos, stream)?;
-        let d_scores = DeviceBuffer::<f32>::from_slice(device, &vec![-1f32; n * max_blocks], stream)?;
-        qsa::score(d_scores.as_mut_ptr(), max_blocks, d_q.as_ptr(), d_pooled.as_ptr(), d_pos.as_ptr(), 0, n,
-            heads, DIM, R, WIDTH, max_blocks, stream)?;
-        let got = d_scores.to_vec(stream)?;
+        let score = |t0: usize, g: usize| -> Result<Vec<f32>> {
+            let d_scores = DeviceBuffer::<f32>::from_slice(device, &vec![-1f32; g * row_len], stream)?;
+            qsa::score(d_scores.as_mut_ptr(), row_len, d_q.as_ptr(), d_pooled.as_ptr(), d_pos.as_ptr(), t0, g,
+                heads, DIM, R, WIDTH, max_blocks, false, stream)?;
+            Ok(d_scores.to_vec(stream)?)
+        };
+        let got = score(0, n)?;
         let mut rel = 0f64;
-        let mut untouched = got[..max_blocks].iter().all(|&x| x == -1.0);
+        let mut untouched = got[..row_len].iter().all(|&x| x == -1.0);
+        let mut peaks_ok = true;
         for qi in [1usize, 2, 20, 38, 39] {
             let nb = (pos[qi] as usize + 1) / R;
-            untouched &= got[qi * max_blocks + nb..(qi + 1) * max_blocks].iter().all(|&x| x == -1.0);
+            let row = &got[qi * row_len..][..row_len];
+            untouched &= row[nb..peaks_at].iter().all(|&x| x == -1.0)
+                && row[peaks_at + nb.div_ceil(qsa::RUN)..].iter().all(|&x| x == -1.0);
+            peaks_ok &= row[..nb].chunks(qsa::RUN).zip(&row[peaks_at..])
+                .all(|(run, &p)| run.iter().copied().fold(0f32, f32::max) == p);
             for b in 0..nb {
                 let mut want = 0f64;
                 let mut mag = 0f64;
@@ -3581,12 +4188,206 @@ fn test_qsa_score_long(device: i32, stream: &Stream, report: &mut Report) -> Res
                     want += d.max(0.0);
                     mag += row.iter().zip(&pooled[b * DIM..][..DIM]).map(|(&a, &k)| f64::from(a * k).abs()).sum::<f64>();
                 }
-                rel = rel.max((f64::from(got[qi * max_blocks + b]) - want).abs() / mag.max(1e-30));
+                rel = rel.max((f64::from(row[b]) - want).abs() / mag.max(1e-30));
             }
         }
         report.case(&format!("qsa block scores at 180k tokens, {heads} indexer heads"),
-            format!("max err {rel:.2e} of |q|.|k|, past-the-end untouched {untouched}"), rel <= 1e-6 && untouched);
+            format!("max err {rel:.2e} of |q|.|k|, past-the-end untouched {untouched}, best of runs {peaks_ok}"),
+            rel <= 1e-6 && untouched && peaks_ok);
+        let mut same = true;
+        for (t0, g) in [(39usize, 1usize), (17, 3), (5, 7), (0, 2), (20, 16)] {
+            let few = score(t0, g)?;
+            same &= few.iter().zip(&got[t0 * row_len..]).all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+        report.case(&format!("qsa block scores of 1 to 16 queries, {heads} indexer heads"),
+            format!("the group's bits {same}"), same);
     }
+    Ok(())
+}
+
+/// What a pass of few tokens gives the index in one launch, against the kernels
+/// for each step: the queries, the ring and the pooled keys over a conversation
+/// whose passes begin again at tokens an earlier one held, and the request for
+/// another GPU.
+fn test_qsa_inputs(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::qsa;
+    const K: usize = 768;
+    const DIM: usize = 128;
+    const RING: usize = 70;
+    const BLOCKS: usize = 5000;
+    let bf16 = ops::KernelType(GgmlType::BF16.id() as i32);
+    let mut rng = Rng::new(0x05A_0006);
+    let mut half_bits = |n: usize| -> Vec<u16> { rng.floats(n).iter().map(|x| half::bf16::from_f32(*x).to_bits()).collect() };
+    for (heads, ratio, rope_dim) in [(4usize, 4usize, 64usize), (4, 4, 128), (3, 1, 128), (1, 3, 0)] {
+        let shape = qsa::Shared { heads, dim: DIM, ratio, width: 512 + ratio - 1, max_blocks: BLOCKS };
+        let wq = DeviceBuffer::from_slice(device, &half_bits(heads * DIM * K), stream)?;
+        let wk = DeviceBuffer::from_slice(device, &half_bits(DIM * K), stream)?;
+        let norms: Vec<f32> = half_bits(2 * DIM).iter().map(|&b| 1.0 + half::bf16::from_bits(b).to_f32()).collect();
+        let norms = DeviceBuffer::from_slice(device, &norms, stream)?;
+        let rope = ops::RopeParams::plain(10_000_000.0, 1.0);
+        let len = qsa::pooled_len(BLOCKS, DIM);
+        let side = || -> Result<_> {
+            let mut mbox = airun_cuda::PinnedBuffer::<u8>::new(shape.bytes())?;
+            mbox.as_mut_slice().fill(0);
+            Ok((DeviceBuffer::<u16>::zeroed(device, RING * DIM, stream)?, DeviceBuffer::<u16>::zeroed(device, len, stream)?,
+                DeviceBuffer::<u32>::zeroed(device, qsa::SHARED_COUNTS, stream)?,
+                DeviceBuffer::<f32>::zeroed(device, qsa::SHARED_TOKENS * heads * DIM, stream)?, mbox))
+        };
+        let (one, all) = (side()?, side()?);
+        let keys = DeviceBuffer::<f32>::new(device, qsa::SHARED_TOKENS * DIM)?;
+        let (mut worst, mut passes, mut told) = (0f32, 0, true);
+        // Accepted tokens, some passes' last ones not; the last block of all.
+        for (p0, n) in [(0usize, 3usize), (2, 5), (7, 8), (12, 1), (13, 4), (13, 8), (21, 2), (4_001, 7), (4_003, 8), (BLOCKS * ratio - 5, 5)] {
+            let pos: Vec<i32> = (p0..p0 + n).map(|p| p as i32).collect();
+            let x: Vec<f32> = half_bits(n * K).iter().map(|&b| half::bf16::from_bits(b).to_f32()).collect();
+            let (x, pos) = (DeviceBuffer::from_slice(device, &x, stream)?, DeviceBuffer::from_slice(device, &pos, stream)?);
+            // With and without the request, whose rows stay out of `q`.
+            for asks in [false, true] {
+                let (ring, pooled, counts, q, mbox) = &one;
+                let area = mbox.device_ptr(device)?.cast_mut();
+                ops::matvec(bf16, wk.as_ptr(), x.as_ptr(), keys.as_mut_ptr(), K, DIM, n, 2 * K, stream)?;
+                qsa::store(ring.as_mut_ptr(), keys.as_ptr(), pos.as_ptr(), n, DIM, RING, stream)?;
+                qsa::pool(pooled.as_mut_ptr(), ring.as_ptr(), norms.offset_ptr(DIM), pos.as_ptr(), n, DIM, ratio, RING, BLOCKS,
+                    1e-6, rope_dim, rope, stream)?;
+                ops::matvec(bf16, wq.as_ptr(), x.as_ptr(), q.as_mut_ptr(), K, heads * DIM, n, 2 * K, stream)?;
+                ops::rmsnorm(q.as_mut_ptr(), q.as_ptr(), norms.as_ptr(), DIM, n * heads, 1e-6, stream)?;
+                if rope_dim > 0 {
+                    ops::rope(q.as_mut_ptr(), pos.as_ptr(), n, heads, DIM, rope_dim, rope, false, stream)?;
+                }
+                if asks {
+                    shape.ask(q.as_ptr(), pooled.as_ptr(), pos.as_ptr(), n, counts.as_mut_ptr(), area, stream)?;
+                }
+                let (ring, pooled, counts, q, mbox) = &all;
+                qsa::Inputs {
+                    wq: wq.as_ptr(),
+                    wk: wk.as_ptr(),
+                    q_norm: norms.as_ptr(),
+                    k_norm: norms.offset_ptr(DIM),
+                    x: x.as_ptr(),
+                    pos: pos.as_ptr(),
+                    q: if asks { std::ptr::null_mut() } else { q.as_mut_ptr() },
+                    ring: ring.as_mut_ptr(),
+                    pooled: pooled.as_mut_ptr(),
+                    counts: counts.as_mut_ptr(),
+                    ask: if asks { mbox.device_ptr(device)?.cast_mut() } else { std::ptr::null_mut() },
+                    n: n as i32,
+                    heads: heads as i32,
+                    k: K as i32,
+                    ratio: ratio as i32,
+                    ring_len: RING as i32,
+                    max_blocks: BLOCKS as i32,
+                    rope_dim: rope_dim as i32,
+                    eps: 1e-6,
+                    rope,
+                }.run(stream)?;
+                stream.synchronize()?;
+                let floats = |b: &[u16]| -> Vec<f32> { b.iter().map(|&h| half::f16::from_bits(h).to_f32()).collect() };
+                let mut near = |a: &[f32], b: &[f32]| {
+                    let most = a.iter().fold(1e-3f32, |m, x| m.max(x.abs()));
+                    worst = worst.max(compare(a, b).0 / most);
+                };
+                near(&floats(&one.0.to_vec(stream)?), &floats(&all.0.to_vec(stream)?));
+                near(&floats(&one.1.to_vec(stream)?), &floats(&all.1.to_vec(stream)?));
+                if !asks {
+                    let rows = n * heads * DIM;
+                    near(&one.3.to_vec(stream)?[..rows], &all.3.to_vec(stream)?[..rows]);
+                    continue;
+                }
+                told &= one.2.to_vec(stream)? == all.2.to_vec(stream)? && one.4.as_slice()[..16] == all.4.as_slice()[..16];
+                let rows = 2 * DIM * (n * heads + (p0 + n) / ratio - p0 / ratio);
+                let sent = |m: &airun_cuda::PinnedBuffer<u8>| -> Vec<f32> {
+                    floats(&m.as_slice()[64..64 + rows].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>())
+                };
+                near(&sent(&one.4), &sent(&all.4));
+            }
+            passes += 1;
+        }
+        report.case(&format!("qsa index inputs in one launch, {heads} heads, blocks of {ratio}, {rope_dim} rotated"),
+            format!("{passes} passes, worst {worst:.1e} of the largest, requests alike {told}"), worst <= 2e-3 && told);
+    }
+    Ok(())
+}
+
+/// The search another GPU does for a pass of few tokens, both sides here on a
+/// stream each: the cells it sends back are those of the search at home. The
+/// copy of the keys lacks the blocks the pass completes, which come along.
+fn test_qsa_shared(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::qsa;
+    const SHAPE: qsa::Shared = qsa::Shared { heads: 4, dim: 128, ratio: 4, width: 512 + 3, max_blocks: 5000 };
+    let qsa::Shared { heads, dim, ratio, width, max_blocks } = SHAPE;
+    let mut rng = Rng::new(0x05A_0005);
+    let (home, other) = (Stream::new(device)?, Stream::new(device)?);
+    let stride = qsa::score_stride(max_blocks);
+    let len = qsa::pooled_len(max_blocks, dim);
+    // Few distinct keys, so that blocks tie at the edge of the choice too.
+    let some: Vec<half::f16> = rng.floats(700 * dim).iter().map(|&x| half::f16::from_f32(x)).collect();
+    let mut keys = vec![half::f16::ZERO; len];
+    let mut from = vec![0usize; max_blocks];
+    for (b, f) in from.iter_mut().enumerate() {
+        *f = if b % 5 == 0 { b % 7 } else { rng.next_u64() as usize % 700 };
+        for i in 0..dim {
+            keys[qsa::pooled_at(b, dim, i)] = some[*f * dim + i];
+        }
+    }
+    let d_keys = DeviceBuffer::from_slice(device, &keys, stream)?;
+    let counts = [DeviceBuffer::<u32>::zeroed(device, qsa::SHARED_COUNTS, stream)?,
+        DeviceBuffer::<u32>::zeroed(device, qsa::SHARED_COUNTS, stream)?];
+    // The mailbox's own words come first (mailbox.cuh), then the search's.
+    let area = 4096;
+    let mut mbox = airun_cuda::PinnedBuffer::<u8>::new(area + SHAPE.bytes())?;
+    mbox.as_mut_slice().fill(0);
+    let mbox = mbox.device_ptr(device)?.cast_mut();
+    let there = mbox.wrapping_byte_add(area);
+    let row = width + 5;
+    let (mut ok, mut asked) = (SHAPE.bytes() > 0, 0);
+    // Contexts around the budget, every length of the short block, the end.
+    for (round, p0) in [510usize, 513, 514, 515, 700, 9_001, 9_002, 9_003, 12_344, 19_992, 516, 19_000].into_iter().enumerate() {
+        let n = [3usize, 2, 8, 1, 4, 3, 5, 6, 7, 8, 3, 3][round];
+        let pos: Vec<i32> = (p0..p0 + n).map(|p| p as i32).collect();
+        let mut q: Vec<f32> = rng.floats(n * heads * dim).iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+        if round % 4 == 3 {
+            q[..heads * dim].fill(0.0);
+        }
+        let (d_q, d_pos) = (DeviceBuffer::from_slice(device, &q, stream)?, DeviceBuffer::from_slice(device, &pos, stream)?);
+        let scores = DeviceBuffer::<f32>::new(device, n * stride)?;
+        let want = DeviceBuffer::<i32>::zeroed(device, n * row, stream)?;
+        qsa::score(scores.as_mut_ptr(), stride, d_q.as_ptr(), d_keys.as_ptr(), d_pos.as_ptr(), 0, n, heads, dim, ratio,
+            width, max_blocks, false, stream)?;
+        qsa::select(scores.as_ptr(), stride, d_pos.as_ptr(), 0, n, ratio, width, want.as_mut_ptr(), row,
+            std::ptr::null_mut(), 0, stream)?;
+        let mut before = keys.clone();
+        for b in p0 / ratio..max_blocks {
+            for i in 0..dim {
+                before[qsa::pooled_at(b, dim, i)] = half::f16::from_f32(9.0);
+            }
+        }
+        let copy = DeviceBuffer::from_slice(device, &before, stream)?;
+        let (o_q, o_pos) = (DeviceBuffer::<f32>::new(device, n * heads * dim)?, DeviceBuffer::<i32>::zeroed(device, n, stream)?);
+        let (o_scores, o_lists) = (DeviceBuffer::<f32>::new(device, n * stride)?,
+            DeviceBuffer::<i32>::zeroed(device, n * (width + 1), stream)?);
+        let got = DeviceBuffer::<i32>::zeroed(device, n * row, stream)?;
+        stream.synchronize()?;
+        SHAPE.asked(o_q.as_mut_ptr(), o_pos.as_mut_ptr(), copy.as_mut_ptr(), n, counts[1].as_mut_ptr(), there, mbox, &other)?;
+        qsa::score(o_scores.as_mut_ptr(), stride, o_q.as_ptr(), copy.as_ptr(), o_pos.as_ptr(), 0, n, heads, dim, ratio,
+            width, max_blocks, true, &other)?;
+        qsa::select(o_scores.as_ptr(), stride, o_pos.as_ptr(), 0, n, ratio, width, o_lists.as_mut_ptr(), width + 1,
+            std::ptr::null_mut(), 0, &other)?;
+        SHAPE.tell(o_lists.as_ptr(), width + 1, o_pos.as_ptr(), n, counts[1].as_ptr(), there, &other)?;
+        SHAPE.ask(d_q.as_ptr(), d_keys.as_ptr(), d_pos.as_ptr(), n, counts[0].as_mut_ptr(), there, &home)?;
+        SHAPE.told(got.as_mut_ptr(), row, d_pos.as_ptr(), n, counts[0].as_ptr(), there, mbox, &home)?;
+        home.synchronize()?;
+        other.synchronize()?;
+        let (want, got) = (want.to_vec(stream)?, got.to_vec(stream)?);
+        for (w, g) in want.chunks_exact(row).zip(got.chunks_exact(row)) {
+            ok &= w[..w[0] as usize + 2] == g[..w[0] as usize + 2] && w[0] > 500;
+            asked += 1;
+        }
+        // The keys that came along lie where the next request finds them.
+        let done = (p0 + n) / ratio;
+        let after = copy.to_vec(stream)?;
+        ok &= (0..done).all(|b| (0..dim).all(|i| after[qsa::pooled_at(b, dim, i)] == keys[qsa::pooled_at(b, dim, i)]));
+    }
+    report.case("qsa search asked of another GPU", format!("{asked} queries"), ok);
     Ok(())
 }
 
@@ -3600,18 +4401,27 @@ fn test_qsa_select_long(device: i32, stream: &Stream, report: &mut Report) -> Re
     let mut rng = Rng::new(0x05A_0002);
     let pos: Vec<i32> = vec![131_071, 131_074, 262_145, 1_000_003, 524_288, 9_000];
     let n = pos.len();
-    let stride = (*pos.iter().max().unwrap() as usize + 1) / R;
+    let blocks = (*pos.iter().max().unwrap() as usize + 1) / R;
+    let stride = qsa::score_stride(blocks);
+    let peaks_at = stride / (qsa::RUN + 1) * qsa::RUN;
     let mut scores = vec![0f32; n * stride];
     for (qi, &p) in pos.iter().enumerate() {
         let row = &mut scores[qi * stride..][..(p as usize + 1) / R];
-        match qi % 4 {
+        match qi % 5 {
             0 => for x in row.iter_mut() { *x = (rng.next_u64() % 7) as f32; },   // ties in bulk
             1 => for x in row.iter_mut() { *x = 1.0 + (rng.next_u64() % 4096) as f32 * 1e-6; },
             2 => {}   // all zero
-            _ => for x in row.iter_mut() { *x = rng.unit().max(0.0) * 50.0; },
+            3 => for x in row.iter_mut() { *x = rng.unit().max(0.0) * 50.0; },
+            // Fewer blocks above zero than the budget takes: ties at zero fill it.
+            _ => for x in row.iter_mut() { *x = if rng.next_u64() % 400 == 0 { rng.unit().abs() } else { 0.0 }; },
+        }
+        for g in 0..row.len().div_ceil(qsa::RUN) {
+            let at = qi * stride;
+            let end = ((p as usize + 1) / R).min((g + 1) * qsa::RUN);
+            scores[at + peaks_at + g] = scores[at + g * qsa::RUN..at + end].iter().copied().fold(0f32, f32::max);
         }
     }
-    let words = stride * R / 32 + 1;
+    let words = blocks * R / 32 + 1;
     let d_scores = DeviceBuffer::from_slice(device, &scores, stream)?;
     let d_pos = DeviceBuffer::from_slice(device, &pos, stream)?;
     let d_mask = DeviceBuffer::<u32>::zeroed(device, n * words, stream)?;

@@ -202,6 +202,13 @@ pub fn devices() -> Result<Vec<Device>> {
     (0..count).map(device).collect()
 }
 
+/// Whether the system ends a kernel that runs for some seconds on this GPU, as
+/// Windows does and Linux on one that draws a desktop.
+pub fn has_watchdog(ordinal: i32) -> bool {
+    // SAFETY: takes a number and only asks the driver.
+    unsafe { ffi::airun_device_watchdog(ordinal) != 0 }
+}
+
 pub fn mem_info(ordinal: i32) -> Result<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
     // SAFETY: both out-parameters are valid and initialized.

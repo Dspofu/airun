@@ -113,6 +113,7 @@ fn main() -> Result<()> {
     // (see airun_core::cpu::keep_full_speed); every command here is one.
     airun_core::cpu::keep_full_speed();
     hide::apply(&cli.hide_gpu)?;
+    cuda_settings();
     match cli.command {
         Command::Run(args) => run::run(args),
         Command::Inspect(args) => inspect::run(args),
@@ -124,5 +125,25 @@ fn main() -> Result<()> {
         Command::Tokenize(args) => tokenize::run(args),
         Command::Gpu(args) => gpu::run(args),
         Command::Selftest(args) => selftest::run(args),
+    }
+}
+
+/// What CUDA reads from the environment when it starts, unless the user set it.
+/// Must run before any CUDA call.
+///
+/// Every kernel is loaded when a GPU is opened, not each at its first launch.
+/// That first launch waits for the GPU to go idle, and a kernel that is itself
+/// waiting for another GPU's rows (airun_core's expert pool) never lets it: the
+/// first request after a load ran into the wait's time limit and failed.
+///
+/// A GPU gets as many hardware queues as there can be, not 8: the streams
+/// beyond them share one with another, and wait behind whatever waits there.
+fn cuda_settings() {
+    for (name, value) in [("CUDA_MODULE_LOADING", "EAGER"), ("CUDA_DEVICE_MAX_CONNECTIONS", "32")] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: called from main before any thread that reads the
+            // environment is spawned.
+            unsafe { std::env::set_var(name, value) };
+        }
     }
 }

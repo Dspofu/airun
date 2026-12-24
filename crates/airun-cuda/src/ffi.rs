@@ -54,6 +54,7 @@ impl Default for DeviceInfoRaw {
 unsafe extern "C" {
     pub fn airun_device_count(out_count: *mut i32) -> Status;
     pub fn airun_device_info(ordinal: i32, out: *mut DeviceInfoRaw) -> Status;
+    pub fn airun_device_watchdog(ordinal: i32) -> i32;
     pub fn airun_mem_info(ordinal: i32, free_out: *mut u64, total_out: *mut u64) -> Status;
     pub fn airun_can_access_peer(from: i32, to: i32, out: *mut i32) -> Status;
     pub fn airun_enable_peer_access(from: i32, to: i32) -> Status;
@@ -95,6 +96,7 @@ unsafe extern "C" {
     pub fn airun_capture_once(on: i32);
 
     pub fn airun_stream_create(ordinal: i32, out: *mut Stream) -> Status;
+    pub fn airun_stream_create_ahead(ordinal: i32, out: *mut Stream) -> Status;
     pub fn airun_stream_destroy(stream: Stream) -> Status;
     pub fn airun_stream_synchronize(stream: Stream) -> Status;
     pub fn airun_stream_query(stream: Stream) -> Status;
@@ -134,6 +136,7 @@ mod stub {
     stub_fns! {
         fn airun_device_count(a: *mut i32) -> Status = NO_CUDA;
         fn airun_device_info(a: i32, b: *mut DeviceInfoRaw) -> Status = NO_CUDA;
+        fn airun_device_watchdog(a: i32) -> i32 = 1;
         fn airun_mem_info(a: i32, b: *mut u64, c: *mut u64) -> Status = NO_CUDA;
         fn airun_can_access_peer(a: i32, b: i32, c: *mut i32) -> Status = NO_CUDA;
         fn airun_enable_peer_access(a: i32, b: i32) -> Status = NO_CUDA;
@@ -151,6 +154,7 @@ mod stub {
         fn airun_graph_launch(a: *mut c_void, b: Stream) -> Status = NO_CUDA;
         fn airun_graph_upload(a: *mut c_void, b: Stream) -> Status = NO_CUDA;
         fn airun_stream_create(a: i32, b: *mut Stream) -> Status = NO_CUDA;
+        fn airun_stream_create_ahead(a: i32, b: *mut Stream) -> Status = NO_CUDA;
         fn airun_stream_destroy(a: Stream) -> Status = NO_CUDA;
         fn airun_stream_synchronize(a: Stream) -> Status = NO_CUDA;
         fn airun_stream_query(a: Stream) -> Status = NO_CUDA;

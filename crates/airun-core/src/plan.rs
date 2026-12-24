@@ -1685,10 +1685,11 @@ mod tests {
         let mut dense = cfg.clone();
         dense.indexer.as_mut().unwrap().ratios = vec![0; 8];
         assert_eq!(at(&cfg, 2048), at(&dense, 2048));
-        // 64 rows of a score per 4-token block, 2048 rows of a bit per cell.
+        // 64 rows of a score per 4-token block and per 8 of those, 2048 rows
+        // of a bit per cell.
         let ctx = 248_144;
         let grown = at(&cfg, ctx) - at(&cfg, 2048);
-        let exact = (64 * (ctx / 4) * 4 + 2048 * ctx.div_ceil(32) * 4) as u64;
+        let exact = (64 * (ctx / 4) * 9 / 8 * 4 + 2048 * ctx.div_ceil(32) * 4) as u64;
         assert!(grown >= exact && grown <= exact + (4 << 20), "{grown} for {exact}");
         // A GPU short of half of that gets a smaller batch or context.
         cfg.train_ctx = ctx;

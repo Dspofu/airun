@@ -204,8 +204,10 @@ __device__ __forceinline__ uint32_t sign_mask4(uint32_t s) {
 }
 
 __device__ __forceinline__ int signed_codes4(uint32_t mag, uint32_t s) {
-    const uint32_t m = sign_mask4(s);
-    return (int)__vsub4(mag ^ m, m);
+    // -v is ~v + 1, and no byte of a lattice point is 0, so nothing carries
+    // into the byte above (__vsub4 takes five more instructions).
+    const uint32_t one = ((s & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    return (int)((mag ^ (one * 0xFFu)) + one);
 }
 
 // w = d * kvalue[nibble]  ->  d * d_a * dot(kvalues, qa)

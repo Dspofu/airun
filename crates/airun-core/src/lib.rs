@@ -3,6 +3,7 @@
 pub mod config;
 pub mod cpu;
 pub mod disk;
+mod drive_awake;
 pub mod error;
 mod expert_cache;
 mod expert_ram;
@@ -28,3 +29,4 @@ pub use plan::{AllocMode, Placement, PlacementRequest, Shard, SplitMode, WeightS
 pub use runtime::{GenerationStats, Runtime, StopReason};
 pub use sample::{ProbsSink, ReasoningBudget, Sampler, SamplingParams, TokenProbs};
 pub use tokenizer::Tokenizer;
+

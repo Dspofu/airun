@@ -358,11 +358,7 @@ fn run(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, waiting: &mut std::collecti
                 match spec_step(&mut rt, &mut active, k) {
                     Ok(tokens) if tuned => tuner.observe(n, k, tokens, t0.elapsed().as_secs_f64() * 1e3),
                     Ok(_) => {}
-                    Err(e) => {
-                        for r in active.drain(..) {
-                            let _ = r.job.events.send(Event::Done(Err(e.to_string())));
-                        }
-                    }
+                    Err(e) => active.drain(..).for_each(|r| fail(&mut rt, r, &e.to_string())),
                 }
                 if step_timing() {
                     eprintln!("sched spec step: {n} rows, {k} drafts, {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
@@ -397,9 +393,7 @@ fn run(runtime: &Mutex<Runtime>, rx: &Receiver<Job>, waiting: &mut std::collecti
         let (toks, forward_ms) = match stepped {
             Ok(v) => v,
             Err(e) => {
-                for r in active.drain(..) {
-                    let _ = r.job.events.send(Event::Done(Err(e.to_string())));
-                }
+                active.drain(..).for_each(|r| fail(&mut rt, r, &e.to_string()));
                 continue;
             }
         };
@@ -855,10 +849,17 @@ fn prefill_part(rt: &mut Runtime, mut r: Running) -> Option<(Running, bool)> {
             Some((r, true))
         }
         Err(e) => {
-            let _ = r.job.events.send(Event::Done(Err(e.to_string())));
+            fail(rt, r, &e.to_string());
             None
         }
     }
+}
+
+/// Ends `r` with the error of a pass through its slot, whose caches are not to
+/// be trusted after it.
+fn fail(rt: &mut Runtime, r: Running, why: &str) {
+    rt.forget_slot(r.slot);
+    let _ = r.job.events.send(Event::Done(Err(why.to_string())));
 }
 
 /// Runs `r` alone through Runtime::generate on its slot: from its prompt if
@@ -889,7 +890,7 @@ fn solo(rt: &mut Runtime, mut r: Running, rx: &Receiver<Job>,
     let draft = rt.draft();
     if draft > 0 {
         if let Err(e) = rt.catch_up_heads(&[r.slot]) {
-            let _ = r.job.events.send(Event::Done(Err(e.to_string())));
+            fail(rt, r, &e.to_string());
             return None;
         }
     }

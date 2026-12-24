@@ -6,6 +6,8 @@
 
 use airun_gguf::{GgufFile, Value};
 
+use airun_cuda::qsa;
+
 use crate::error::{CoreError, Result};
 
 /// Architectures the runtime has a forward pass for.
@@ -277,8 +279,8 @@ pub(crate) const QSA_GROUP: usize = 64;
 /// The sizes one GPU's QSA indexer scratch is allocated at (Config::qsa_extent).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct QsaExtent {
-    /// The most blocks a query scores.
-    pub max_blocks: usize,
+    /// Floats of a query's row of block scores (qsa::score_stride).
+    pub stride: usize,
     /// The most cells a query attends to.
     pub width: usize,
     /// 32-bit words of a batch query's row: its cell mask, or its cell list
@@ -313,7 +315,7 @@ impl IndexerConfig {
 
 impl Config {
     /// Reads the architecture-namespaced key `<arch>.<suffix>`.
-    fn arch_key<'a>(gguf: &'a GgufFile, arch: &str, suffix: &str) -> Option<&'a Value> {
+    pub(crate) fn arch_key<'a>(gguf: &'a GgufFile, arch: &str, suffix: &str) -> Option<&'a Value> {
         gguf.metadata().get(&format!("{arch}.{suffix}"))
     }
 
@@ -559,6 +561,22 @@ impl Config {
         Ok(Some(IndexerConfig { top_k, heads, dim, ratios }))
     }
 
+    /// The MTP head's block size, out of the file that holds the head: the
+    /// main model's may not know of it. 0, attending densely, when that file
+    /// lacks the indexer's weights.
+    pub(crate) fn read_head_ratio(&mut self, head: &GgufFile) {
+        let l = self.n_run_layers();
+        let arch = self.arch_name.clone();
+        let Some(ix) = self.indexer.as_mut() else { return };
+        let whole = ["q_proj", "k_proj", "q_norm", "k_norm"].iter()
+            .all(|t| head.tensor(&format!("blk.{l}.indexer.{t}.weight")).is_some());
+        let ratio = Self::arch_key(head, &arch, "attention.compress_ratios").and_then(|v| v.as_array())
+            .and_then(|a| a.as_i64_vec()).and_then(|r| r.get(l).copied())
+            .filter(|&r| whole && (1..=64).contains(&r)).unwrap_or(0);
+        ix.ratios.resize(l, 0);
+        ix.ratios.push(ratio as usize);
+    }
+
     /// The `ple.*` keys, when the file has them.
     fn ple_config(gguf: &GgufFile, arch: &str) -> Result<Option<PleConfig>> {
         let Some(layers) = Self::arch_key(gguf, arch, "ple.layers").and_then(|v| v.as_array())
@@ -749,7 +767,7 @@ impl Config {
         // bounds them.
         let qsa = self.indexer.as_ref().and_then(|ix| {
             let r = ix.ratios.iter().copied().filter(|&r| r > 0).min()?;
-            (ctx > ix.width(r)).then(|| (ctx / r * ix.dim * 4 + 4096 * ix.dim * 2) as u64)
+            (ctx > ix.width(r)).then(|| 2 * (qsa::pooled_len(ctx / r, ix.dim) + 4096 * ix.dim) as u64)
         });
         // K, V and the QSA cache are separate allocations per slot (runtime::kv_cache).
         let cell = (self.n_head_kv * ctx) as u64 * self.kv_type.row_bytes(self.head_dim) as u64;
@@ -765,6 +783,12 @@ impl Config {
         (ratio > 0 && ctx > ix.width(ratio) && std::env::var("AIRUN_QSA").as_deref() != Ok("off")).then_some(ratio)
     }
 
+    /// Queries the indexer scratch of the MTP head's GPU holds rows for when
+    /// no other layer there attends sparsely: a verify's of every slot.
+    pub(crate) fn head_queries(&self, batch: usize) -> usize {
+        (self.slots.max(1) * self.spec_rows.max(1)).max(16).min(batch)
+    }
+
     /// What the indexer scratch of a GPU running `layers` has to hold; None
     /// when they all attend densely. The runtime allocates by it and the
     /// planner counts it, so the two cannot drift apart.
@@ -774,7 +798,7 @@ impl Config {
         let width = ix.width(ratios.iter().copied().max()?);
         Some(QsaExtent {
             // The smallest block size sets the most blocks.
-            max_blocks: ctx / ratios.iter().min()?,
+            stride: qsa::score_stride(ctx / ratios.iter().min()?),
             width,
             words: ctx.div_ceil(32).max(1 + width),
         })
@@ -785,7 +809,7 @@ impl Config {
     /// masks or lists.
     pub fn qsa_scratch_bytes(&self, batch: usize, ctx: usize) -> u64 {
         self.qsa_extent(0..self.n_run_layers(), ctx).map_or(0, |e| {
-            let scores = QSA_GROUP.min(batch) * e.max_blocks;
+            let scores = QSA_GROUP.min(batch) * e.stride;
             vram_alloc_bytes(4 * scores as u64) + vram_alloc_bytes(4 * (batch * e.words) as u64)
         })
     }

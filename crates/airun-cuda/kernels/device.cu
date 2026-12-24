@@ -90,6 +90,13 @@ airun_status airun_device_info(int32_t ordinal, AirunDeviceInfo* out) {
     return AIRUN_OK;
 }
 
+// Whether the system ends a kernel that runs for some seconds; 1 when it does
+// not say.
+int32_t airun_device_watchdog(int32_t ordinal) {
+    int limited = 1;
+    return cudaDeviceGetAttribute(&limited, cudaDevAttrKernelExecTimeout, (int)ordinal) != cudaSuccess || limited;
+}
+
 airun_status airun_mem_info(int32_t ordinal, uint64_t* free_out, uint64_t* total_out) {
     int previous = 0;
     AIRUN_TRY(cudaGetDevice(&previous));
@@ -231,6 +238,14 @@ airun_status airun_stream_create(int32_t ordinal, cudaStream_t* out) {
     return (airun_status)cudaStreamCreateWithFlags(out, cudaStreamNonBlocking);
 }
 
+// A stream whose kernels' blocks are dispatched ahead of the other streams'.
+airun_status airun_stream_create_ahead(int32_t ordinal, cudaStream_t* out) {
+    AIRUN_TRY(cudaSetDevice((int)ordinal));
+    int least = 0, greatest = 0;
+    AIRUN_TRY(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    return (airun_status)cudaStreamCreateWithPriority(out, cudaStreamNonBlocking, greatest);
+}
+
 airun_status airun_stream_destroy(cudaStream_t stream) {
     if (stream == nullptr) return AIRUN_OK;
     return (airun_status)cudaStreamDestroy(stream);
@@ -359,12 +374,14 @@ static void pdl_edges(cudaGraph_t g) {
 
 // Ends capture and instantiates an executable graph. The intermediate graph
 // object is destroyed either way; only the executable form is kept.
+// Kernels keep the priority of the stream they were captured on
+// (airun_stream_create_ahead).
 airun_status airun_capture_end(cudaStream_t stream, void** exec_out) {
     cudaGraph_t graph = nullptr;
     AIRUN_TRY(cudaStreamEndCapture(stream, &graph));
     pdl_edges(graph);
     cudaGraphExec_t exec = nullptr;
-    cudaError_t err = cudaGraphInstantiate(&exec, graph, 0);
+    cudaError_t err = cudaGraphInstantiate(&exec, graph, cudaGraphInstantiateFlagUseNodePriority);
     cudaGraphDestroy(graph);
     if (err != cudaSuccess) return (airun_status)err;
     *exec_out = (void*)exec;
@@ -394,7 +411,7 @@ airun_status airun_capture_end_update(cudaStream_t stream, void* exec, void** ex
         cudaGetLastError();   // not sticky: the fresh instantiation below
     }
     cudaGraphExec_t fresh = nullptr;
-    cudaError_t err = cudaGraphInstantiate(&fresh, graph, 0);
+    cudaError_t err = cudaGraphInstantiate(&fresh, graph, cudaGraphInstantiateFlagUseNodePriority);
     cudaGraphDestroy(graph);
     if (err != cudaSuccess) return (airun_status)err;
     *exec_out = (void*)fresh;

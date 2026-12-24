@@ -230,6 +230,27 @@ pub struct Sampler {
     /// was accepted.
     draft: Option<u32>,
     draft_accepted: bool,
+    /// The distribution the next draft was drawn from ([`Self::propose`]);
+    /// empty: the draft was certain.
+    proposal: Vec<(u32, f32)>,
+}
+
+/// How a drafting head draws its tokens so that this sampler takes as many of
+/// them as it can ([`Sampler::draft_draw`]): the sampler's own temperature and
+/// cuts, over the head's logits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftDraw {
+    /// 0: greedy.
+    pub inv_temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    /// 0: no limit.
+    pub top_k: usize,
+}
+
+impl DraftDraw {
+    /// Every draft is the head's best token.
+    pub const GREEDY: Self = Self { inv_temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 1 };
 }
 
 impl Sampler {
@@ -257,6 +278,7 @@ impl Sampler {
             dense: Vec::new(),
             draft: None,
             draft_accepted: false,
+            proposal: Vec::new(),
         }
         .with_mu()
     }
@@ -309,12 +331,53 @@ impl Sampler {
         self.params.mirostat == 0
     }
 
-    /// Speculative sampling against a deterministic draft (the MTP head's
-    /// argmax): [`Self::sample`], except that `draft` is taken with exactly
-    /// the probability this sampler's distribution gives it, and otherwise
-    /// the token is drawn from that distribution without it. Over the coin,
-    /// the token is distributed as [`Self::sample`]'s would be -- the drafts
-    /// change the speed, not the text's statistics. Returns the token and
+    /// How the head should draw drafts for this sampler.
+    pub fn draft_draw(&self) -> DraftDraw {
+        let p = &self.params;
+        if p.temperature <= 0.0 {
+            return DraftDraw::GREEDY;
+        }
+        DraftDraw { inv_temperature: 1.0 / p.temperature, top_p: p.top_p.min(1.0), min_p: p.min_p.max(0.0),
+            top_k: p.top_k }
+    }
+
+    /// Whether this sampler can choose a token twice, from what is known of
+    /// its row and from all of it: nothing but its random numbers
+    /// ([`Self::mark`]) moves on with a token.
+    pub fn resamples(&self) -> bool {
+        self.budget.is_none() && self.sparse_rank().is_some()
+    }
+
+    /// Where the random numbers are. From [`Self::back_to`] on they repeat.
+    pub fn mark(&self) -> u64 {
+        self.rng.0
+    }
+
+    pub fn back_to(&mut self, mark: u64) {
+        self.rng.0 = mark;
+    }
+
+    /// Fills `out` with this sampler's uniforms in [0, 1), for the drafts.
+    pub fn uniforms(&mut self, out: &mut [f32]) {
+        out.iter_mut().for_each(|u| *u = self.rng.next_f32());
+    }
+
+    /// Says what distribution (token, probability) the next draft given to
+    /// [`Self::sample_draft`] or [`Self::sample_sparse`] was drawn from;
+    /// without it the draft counts as certain (a head's best token).
+    pub fn propose(&mut self, q: &[(u32, f32)]) {
+        self.proposal.clear();
+        self.proposal.extend_from_slice(q);
+    }
+
+    /// Speculative sampling (Leviathan et al., 2023): [`Self::sample`], except
+    /// that `draft`, drawn from q ([`Self::propose`]), is taken with
+    /// probability min(1, p / q), p being what this sampler's distribution
+    /// gives it, and otherwise the token is drawn from what p has beyond q.
+    /// Over the draft and the coin, the token is distributed as
+    /// [`Self::sample`]'s would be -- the drafts change the speed, not the
+    /// text's statistics. A certain draft (q = 1) is taken with probability
+    /// p, else the token is drawn without it. Returns the token and
     /// whether it is the draft. At temperature 0 this is "accept if it is the
     /// argmax".
     pub fn sample_draft(&mut self, logits: &mut [f32], history: &[u32], draft: u32) -> (u32, bool) {
@@ -322,6 +385,7 @@ impl Sampler {
         self.draft_accepted = false;
         let tok = self.sample(logits, history);
         self.draft = None;
+        self.proposal.clear();
         (tok, self.draft_accepted && tok == draft)
     }
 
@@ -412,6 +476,7 @@ impl Sampler {
             b.accept(token);
         }
         self.draft = None;
+        self.proposal.clear();
         let took = self.draft_accepted && Some(token) == draft;
         Some((token, took))
     }
@@ -567,22 +632,31 @@ impl Sampler {
             self.draft_accepted = self.draft == Some(self.candidates[0].0);
             return self.candidates[0].0;
         }
-        // A draft is taken with its probability here, else drawn around.
+        // A draft is taken as sample_draft says, else drawn from the rest.
         if let Some(d) = self.draft {
+            let q = |t: u32| match self.proposal.is_empty() {
+                true => f32::from(t == d),
+                false => self.proposal.iter().filter(|x| x.0 == t).map(|x| x.1).sum(),
+            };
             let p = self.candidates.iter().find(|c| c.0 == d).map_or(0.0, |c| c.1) / total;
-            if self.rng.next_f32() < p {
+            if self.rng.next_f32() * q(d) < p {
                 self.draft_accepted = true;
                 return d;
             }
-            if let Some(i) = self.candidates.iter().position(|c| c.0 == d) {
-                if self.candidates.len() > 1 {
-                    self.candidates.remove(i);
-                    total = self.candidates.iter().map(|c| c.1).sum();
-                    if total <= 0.0 {
-                        return self.candidates[0].0;
-                    }
-                }
+            let mut rest = 0f32;
+            for c in &mut self.candidates {
+                let over = (c.1 / total - q(c.0)).max(0.0);
+                c.1 = over;
+                rest += over;
             }
+            // Only rounding refuses a draft where p has nothing beyond q.
+            if rest <= 0.0 {
+                return self.candidates.iter().map(|c| c.0).find(|&t| t != d).unwrap_or(d);
+            }
+            // The walk below ends at the last candidate when rounding leaves
+            // some of the target: that one must have a share.
+            self.candidates.retain(|c| c.1 > 0.0);
+            total = rest;
         }
 
         let mut target = self.rng.next_f32() * total;

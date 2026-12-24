@@ -16,7 +16,9 @@ pub mod hc;
 pub mod hybrid;
 pub mod nvml;
 pub mod ops;
+pub mod pool;
 pub mod qsa;
+pub mod relay;
 pub mod stream;
 pub mod vision;
 

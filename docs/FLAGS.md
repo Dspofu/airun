@@ -33,11 +33,11 @@ airun selftest    check the GPU kernels against the Rust reference
 | `--ram-reserve <MiB>` | 1/10 of RAM (2–8 GiB) | RAM left free for the system and other programs when deciding what the weights may pin. What exceeds it is read from disk. |
 | `--tensor-split <fractions>` | — | Splits the layers by hand, e.g. `0.7,0.3`. Turns off the automatic split. |
 | `--single-gpu <N>` | — | Puts the whole model on one GPU. |
-| `--vram-reserve <MiB>` | `384` | VRAM left free on each GPU (Windows does not hand out the last megabytes). |
+| `--vram-reserve <MiB>` | `384` | VRAM left free on each GPU (Windows does not hand out the last megabytes). When not given, a MoE with experts in RAM fills 256 of it with more experts on a GPU no desktop draws on, once everything else is loaded. |
 | `--prefer <what>` | `balanced` | What the automatic context favours when the GPUs differ in speed: `speed`, `balanced` or `context`. See [Automatic context](#automatic-context). |
 | `--no-fallback` | off | Errors instead of lowering batch or context to fit. Useful in automated tests. |
 | `--expert-cache <N>` | all | MoE only: how many experts per layer stay in VRAM; the others are read from the file when the model asks for them. |
-| `--draft <N>` | see [MTP](#mtp-faster-generation) | The most tokens the MTP head drafts per step; airun drafts as many as its timings say pay. `0` turns it off. |
+| `--draft <N>` | see [MTP](#mtp-faster-generation) | The most tokens the MTP head drafts per step; a step stops earlier where one more is not worth its time. `0` turns it off. |
 | `--mtp <file>` | — | The MTP head in a separate file. See [MTP](#mtp-faster-generation). |
 | `--mmproj <file>` | — | The model's vision encoder. See [Images](#images). |
 | `--image-max-tokens <N>` | `1024` | Maximum tokens an image may take. |
@@ -65,28 +65,31 @@ the weights fit (a MoE with experts in RAM), it stays at 4096. `bench` and
 
 ### MTP (faster generation)
 
-Qwen3.5/3.8 ship an extra layer, the "MTP head", that guesses the next tokens.
+Qwen3.5/3.8 and Qwen4 ship an extra layer, the "MTP head", that guesses the next tokens.
 airun uses that head to draft a few tokens, and the main model checks all of
 them at once. The ones it approves come for free.
 
-- **Suggested:** 4 drafts on dense models and 2 on MoEs that fit the
-  GPUs whole (35B-A3B on 2× 5060 Ti: 109.6 → 137.6 tok/s). On a MoE with
-  experts in RAM it is off, because checking several tokens pulls many more
-  experts over PCIe (35B-A3B on one RTX 3060: 73–75 tok/s without, 65–69 with
-  `--draft 1`); `--draft 2` turns it on anyway.
+- **Suggested:** 4 drafts on dense models and 2 on MoEs (35B-A3B on 2× 5060
+  Ti: 109.6 → 137.6 tok/s). It pays on a MoE with experts in RAM too, as long
+  as the CPU computes those (Qwen4-35B-A3B on one 5060 Ti: ~105 → ~157 tok/s;
+  Flash-Next about twice as fast with `--draft 6`): the tokens checked
+  together share many of their experts. Where they are copied over PCIe
+  instead (`AIRUN_MOE_CPU=0`, a type without a CPU kernel) drafting loses,
+  and the note says so.
 - **Off unless you pass `--draft`** (`run` and `serve`). When the model has a
   head, the load prints a note with the number of drafts that suits it (the
   ones above). On the 27B, `--draft 4` takes `serve` from 48 to 108 tok/s.
 - **Gain:** on the 27B, 26 → 68 tok/s greedy (`--temp 0`) and 25.7 → 47.2
   tok/s with `--temp 0.7`.
-- **`--draft N` is a ceiling.** airun times each step and counts how often
-  each draft is taken, and drafts as many (1 to N) as give the most tokens per
-  second on the text being written: chat replies usually settle at 4, code at
-  5. On the 27B with `--draft 6`, code went from 76.6 to 80.4 tok/s against a
-  fixed 4. `AIRUN_DRAFT_FIXED=1` drafts N every step.
-- **Works with any sampling except mirostat.** With temperature, each draft is
-  accepted with the probability the model gives it, so the text follows the
-  same distribution as before; MTP only changes the speed. With top-k on (the
+- **`--draft N` is a ceiling.** After each draft airun weighs how sure the
+  head was of it, and how often drafts it was that sure of were taken lately,
+  against what one more costs on this machine, and drafts on only while that
+  pays: long runs where the text is easy, one or two where it is not. So a
+  higher N costs little but the VRAM for its rows. `AIRUN_DRAFT_FIXED=1`
+  drafts N every step.
+- **Works with any sampling except mirostat.** With temperature the head draws
+  its drafts as the sampler would, and each is accepted so that the text
+  follows exactly the same distribution as before; MTP only changes the speed. With top-k on (the
   default 40) only each row's best 64 scores leave the GPU, which saved ~7 ms
   a step on the 27B (`AIRUN_NO_SPARSE_SAMPLING=1` copies whole rows).
 - **In greedy mode** the text may, rarely, come out different from decoding
@@ -105,7 +108,15 @@ them at once. The ones it approves come for free.
 - **Experts in RAM:** a MoE that does not fit the GPUs keeps the most used
   experts in VRAM and the rest in RAM. The GPU reads the missing ones from RAM
   on a parallel channel while it computes the others, and the hottest migrate
-  into VRAM as routing shifts.
+  into VRAM as routing shifts, beside the running steps.
+- **A second GPU in a slow slot** (below 8 GB/s and under half the other's:
+  PCIe x1, 3.0 x4) holds experts of every layer, the output head and the MTP
+  head instead of layers of its own, and computes them while the first GPU,
+  which runs all the layers, computes the rest. Only small rows cross the slow
+  slot. While drafting it also takes other work off the first GPU: its share
+  of the output head, the searches of Qwen4's sparse attention and the n-gram
+  block's products. In generated tokens the rows that cross are rounded to 10
+  bits (a prompt's to 16). `AIRUN_EXPERT_POOL=0` gives that GPU whole layers.
 - **RAM experts on the CPU during generation:** when the CPU has AVX2 and has
   kernels for the experts' types (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0,
   Q4_K, Q5_K, Q6_K, Q8_0, NVFP4 with its scales), each generated token's experts that are in RAM are multiplied
@@ -123,7 +134,16 @@ them at once. The ones it approves come for free.
 - **Experts in the unused KV cache:** a long context reserves its whole KV
   cache up front. The rows the conversation has not reached yet hold copies of
   more experts (35B-A3B at 262k in q8_0: ~1,100 experts, 2.6 GB), handed back
-  as the context fills. `AIRUN_NO_KV_LOAN=1` turns it off.
+  as the context fills. Off with `--parallel` above 1 or the cache in RAM;
+  `AIRUN_NO_KV_LOAN=1` turns it off.
+- **Experts in the VRAM left over:** once everything is loaded, what is still
+  free above the reserve, and the scratch only long prompts use, hold more
+  experts. `AIRUN_NO_SPARE_SLOTS=1` leaves it free.
+- **Qwen4's n-gram table** (26.8 GiB for Flash-Next) stays in the file and is
+  brought into RAM in the background after the load when that leaves
+  `--ram-reserve` free (on Linux also just a part of it); until then each
+  token waits for a few reads from the drive. A line in the log says when it
+  is done.
 - **Usage profile:** airun records which experts each layer uses and stores it
   in `%LOCALAPPDATA%\airun\profiles\` (or `~/.cache/airun/profiles/`). Next
   time the most used ones already start in VRAM. `AIRUN_EXPERT_PROFILE=off`
@@ -660,6 +680,7 @@ touching any kernel.**
 | `AIRUN_NVCC_CCBIN` | Host compiler directory for nvcc, if automatic detection fails. |
 | `AIRUN_SKIP_CUDA` | Builds without GPU kernels (file parsing only). |
 | `CUDA_PATH` | Where to find the CUDA toolkit. |
+| `CUDA_MODULE_LOADING`, `CUDA_DEVICE_MAX_CONNECTIONS` | CUDA's own; airun sets them to `EAGER` and `32` unless they are set. With lazy loading or fewer queues a step can end up waiting behind a kernel that waits for it. |
 
 ### Hybrid debugging variables
 
@@ -681,7 +702,7 @@ measured again after the 2026-09-26 fix and is the best.
 | `AIRUN_HC_INJECT_BF16=1` | Converts a quantized hyper-connection inject matrix to BF16 at load, so a step of up to 64 tokens takes it inside the norm's launch instead of a matvec and two quantizes of its own (80 launches a token fewer on Qwen4-35B-A3B NVFP4). Off by default: with `AIRUN_BF16_EXACT=1` too, that model's MTP drafts were accepted about a fifth less often (see Tasks.md, Warn). |
 | `AIRUN_BF16_EXACT=1` | Uploads the F32 MoE routers and delta-net alpha projections as BF16 when every value already is one: the same values in half the bytes, on a faster kernel. Off by default (see `AIRUN_HC_INJECT_BF16`). |
 | `AIRUN_NO_Q8_MULTI=1` | Batches of 2–8 tokens go back to the tiled kernel instead of the one that decodes each group once for all tokens. |
-| `AIRUN_SPEC_TIMING=1` | Prints the mean verify, commit and draft time per speculative step. |
+| `AIRUN_SPEC_TIMING=1` | Prints the mean verify, commit and draft time per speculative step after each reply, what a draft costs and how often drafts of each class of certainty were taken. |
 | `AIRUN_MATVEC_F32=1` | Every matvec on the exact f32 path (the reference one). Without it, decode is already exact; small batches use dp4a over Q8 activations and large ones int8 tensor cores (MMQ) — both validated in the selftest by a backward error bound and end to end by perplexity. Use it when "identical to the reference" matters more than speed. |
 | `AIRUN_NO_WMMA=1` | Keeps large batches on the register kernels (measures the tensor-core path against them without a rebuild). |
 | `AIRUN_NO_MMQ=1` | Batches of 64+ tokens leave the int8 tensor cores (MMQ) and go back to fp16 (WMMA). |
@@ -749,19 +770,24 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_NO_HALF_MATVEC=1` | BF16/F16 matrices with 1 to 8 tokens (the output head of several GGUFs) go back to the per-group kernels. |
 | `AIRUN_NO_PDL=1` | Captured graphs keep plain kernel-to-kernel edges. By default (sm_90+) the edges are programmatic: a kernel launches while the one before it drains and waits for it in its first instruction. Same outputs, bit for bit; Qwen4-35B-A3B's MTP verify step on 3 GPUs ~2% shorter. |
 | `AIRUN_NO_HALF_GLU=1` | A BF16/F16 feed-forward of 1 to 8 tokens runs gate, up and SwiGLU in three launches instead of one, and a BF16 shared expert also its gate logit and sigmoid in launches of their own (six instead of two). Qwen4-35B-A3B's verify step on 3 GPUs: ~3% shorter with them fused. |
-| `AIRUN_NO_HC_FUSED=1` | A hyper-connection mix (Qwen4) of up to 64 tokens in eight launches instead of five: the norm no longer writes the down's quantized input and the inject, nor the scale the up's quantized input. Qwen4-35B-A3B's verify step on 3 GPUs: ~1.3% shorter fused. |
+| `AIRUN_NO_HC_FUSED=1` | A hyper-connection mix (Qwen4) of up to 64 tokens in eight launches instead of five, or three for up to 8 tokens with Q8_0 matrices: the norm no longer writes the down's quantized input and the inject, nor the scale the up's quantized input. Qwen4-35B-A3B's verify step on 3 GPUs: ~1.3% shorter with five. |
 | `AIRUN_NO_PLE_AHEAD=1` | With MTP on Qwen4, the next verify's PLE rows are all read when it starts instead of while the drafts run. Qwen4-35B-A3B on 3 GPUs generating new text: verify step ~1.5% shorter read ahead (within noise when the rows are already in RAM). |
+| `AIRUN_NO_PLE_WARM=1` | Qwen4's n-gram table is not brought into RAM after the load; each token's rows are read from the drive. |
+| `AIRUN_NO_DRIVE_AWAKE=1` | While rows of that table still come from the drive, nothing keeps it from its power-saving state (waking up took a SATA SSD ~20 ms in the middle of a step). |
+| `AIRUN_NO_LATE_STATES=1` | With MTP, the accepted tokens go into the delta-net layers' states after every step instead of waiting for several to be written together. |
+| `AIRUN_NO_DELTA_FUSED=1` | A verify's delta-net layers run step by step instead of in their fused kernels. |
 | `AIRUN_NO_EH_STREAMS=1` | Qwen4's MTP head multiplies `eh_proj` by each hyper-connection stream's input in turn (its weights read four times a draft) instead of all at once. Within noise where the GPU's L2 holds the 16 MB matrix. |
 | `AIRUN_SCHED_TIMING=1` | One line per `serve --parallel` batched step: forward, sampling, delivery. Disturbs speed measurement. |
 | `AIRUN_HIDE_GPUS=<list>` | Like `--hide-gpu`, for every command: GPUs airun never touches. Does not combine with `CUDA_VISIBLE_DEVICES`. |
 | `AIRUN_NO_KV_RAM=1` | When the requested context does not fit, takes weights out of VRAM instead of the KV cache (the old behavior). |
 | `AIRUN_KV_RAM_FEWEST=1` | With `--parallel` and KV in RAM, lays the layers out with the fewest slot caches moved, instead of every slot's but slot 0's (then brought back where they fit). More slots stay in VRAM, fewer layers sit on the fastest GPU. |
 | `AIRUN_NO_QSA_SPARSE=1` | QSA layers (Qwen4) attend through the bit mask, whose kernels walk every key of the context, instead of reading only each token's selected cells on the tensor cores; decode goes back to the scalar gathered-row kernel. Decode, batches under 64 tokens (MTP verify, short messages) and prompt chunks deep in a conversation use the cell lists by default (Qwen4-35B-A3B on 3 GPUs: 116k-token prompt 5400 against 7470 tok/s, greedy decode 116k tokens in 108 against 148). |
-| `AIRUN_NO_QSA_TILED=1` | QSA block scores of 16+ queries go back to one warp per query and block (several times slower deep in a long prompt). |
+| `AIRUN_NO_QSA_MMA=1` | QSA block scores go back to one warp per query and run of blocks, from the tensor cores that read each key once for all the queries of a step (several times slower deep in a long prompt). |
 | `AIRUN_NO_SPLIT_VERIFY=1` | MTP verify attention (several tokens over one cache) goes back to the prefill kernel, which reads the whole context per block: 27B at 25k tokens, 52.8 → 34.2 tok/s. |
-| `AIRUN_DRAFT_EXTRA=<n>` | Head rows the MTP draft keeps for tokens past its 64k-row prefix that prompts and replies used (default 8192; 0 drafts from the prefix only). Learned while serving and saved next to the expert profiles as `<model>-<size>.draft`; `AIRUN_DRAFT_PROFILE=<path>` puts the file elsewhere, `off` neither reads nor writes it. |
-| `AIRUN_DRAFT_FIXED=1` | MTP drafts exactly `--draft` tokens every step instead of the length its timings pick. |
-| `AIRUN_DRAFT_TRACE=1` | Prints each draft-length decision: expected tokens, measured step time and rate per length. |
+| `AIRUN_DRAFT_EXTRA=<n>` | Learned rows of the head an MTP draft scores after its first 16384 (default 8192; 0 drafts from the first 65536 only): tokens past those that prompts and replies used, or that a check found likely. Learned while serving and saved next to the expert profiles as `<model>-<size>.draft`; `AIRUN_DRAFT_PROFILE=<path>` puts the file elsewhere, `off` neither reads nor writes it. |
+| `AIRUN_DRAFT_VOCAB=<n>` | How many of the head's first rows a draft scores; `0` is the whole vocabulary. |
+| `AIRUN_DRAFT_BEST=1` | With temperature, MTP drafts the head's best token instead of drawing one as the sampler would (fewer are accepted; the text's distribution is the same). |
+| `AIRUN_DRAFT_FIXED=1` | MTP drafts exactly `--draft` tokens every step instead of stopping where one more does not pay. |
 | `AIRUN_NO_SPARSE_SAMPLING=1` | Sampling with temperature or penalties (plain decode and MTP verifies) copies every row's logits to the host instead of the best 64 the GPU selects. |
 | `AIRUN_NO_MMA_VERIFY=1` | MTP verify attention runs on FP32 math (one warp per token) instead of fp16 tensor cores. At long context it costs about one decode attention per verified token: 27B with `--draft 4`, q4_0 cache at 128k, 72.8 → 32.2 tok/s. |
 | `AIRUN_RAM_ON_GPU=1` | Layers that stay in RAM are always copied to VRAM before running, instead of multiplied on the CPU during generation. |
@@ -788,13 +814,21 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_NO_MOE_CPU_PROMPT=1` | Prompt batches read every RAM expert over PCIe again (decode keeps the CPU). Which experts the CPU takes follows measured timing, so a prompt's numbers vary slightly from run to run; this makes them reproducible. |
 | `AIRUN_MOE_GPU_SHARE=<0..1>` | With the CPU experts on: the share of a layer's RAM experts still copied to the GPU, so PCIe and the CPU work at once (default 0). |
 | `AIRUN_MOE_CPU_STATS=1` | Every 480 CPU expert requests (10 tokens of a 48-layer model), the mean time serving one and how many experts it held. Also the CPU's measured cost at start and, every 96 prompt requests, their mean time and rows and how many of the batches' RAM experts and pairs the CPU took. |
-| `AIRUN_REBALANCE_EVERY=<n>` | Tokens between rebalances of the experts kept in VRAM (default 8); the swaps a rebalance chooses run 1/n a token until the next. Less often costs fewer swaps but a lower hit rate (Flash-Next: every 32, 47% → 33%). |
-| `AIRUN_HOST_TIMING=1` | On stderr: how long the host takes to queue each forward pass (for decode, how much of it reading PLE rows), and each expert rebalance (with the swap speed per GPU, "(link)" until swaps have measured it) and swap share with its size. |
+| `AIRUN_NO_CPU_AHEAD=1` | The CPU's threads no longer decode the experts a layer will probably ask for before it does. Same results either way. |
+| `AIRUN_NO_VNNI=1` | The CPU's expert kernels use AVX2 also where the CPU has AVX-VNNI. |
+| `AIRUN_NO_MOE_FEW=1` | A decode step or MTP verify of up to 8 tokens takes the general MoE path: the rows leave for the CPU only once the experts are known, and an expert two tokens share is read twice. |
+| `AIRUN_NO_L2_AHEAD=1` | While a GPU waits for experts computed elsewhere it no longer reads the next layer's matrices into its L2 cache. |
+| `AIRUN_EXPERT_SPARES=<n>` | Slots a layer keeps empty in VRAM and in RAM so that experts can move between the two beside the running steps (default 2, 1 with few slots); `0` leaves the experts where the load put them. |
+| `AIRUN_NO_SPARE_SLOTS=1` | VRAM left over after the load, and the scratch only long prompts use, hold no experts. |
+| `AIRUN_EXPERT_POOL=0` | A second GPU in a slow PCIe slot gets whole layers instead of experts of every layer. See [MoE: what is automatic](#moe-what-is-automatic). |
+| `AIRUN_NO_POOL_AHEAD=1` | That GPU no longer reads the experts it will probably be asked for into its L2 cache between two layers. |
+| `AIRUN_NO_HEAD_SHARE=1` | The output head of an MTP verify is scored by the GPU that holds it alone. |
+| `AIRUN_NO_HEAD_PREVIEW=1` | With the head on two GPUs, the next drafts wait for both parts instead of starting on what the first one says (they are dropped if the other disagrees). |
+| `AIRUN_NO_INDEX_SHARE=1` | The searches of Qwen4's sparse attention in a verify stay on the GPU that runs the layers. |
+| `AIRUN_NO_PLE_SHARE=1` | So do the two products of Qwen4's n-gram block. |
+| `AIRUN_HOST_TIMING=1` | On stderr: how long the host takes to queue each forward pass (for decode, how much of it reading PLE rows), and the moves of experts between RAM and VRAM: how many, how large, and their speed. |
 | `AIRUN_DENSE_Q6K=1` | The non-expert Q8_0 matrices (attention, delta-net, hyper-connection, shared-expert and output projections) go to VRAM as Q6_K, converted at load: ~25% fewer bytes read per token and ~0.5 GB less VRAM on Qwen4-35B-A3B, perplexity +0.5%. Peak decode does not rise (the host becomes the limit), but on a GPU that other programs also use it keeps decode steady: on an RTX 5060 8 GB with a browser and chat apps open, 56-63 tok/s against 21-67 without it. |
 | `AIRUN_HC_Q8=0` | Keeps BF16 hyper-connection matrices (Qwen4) in BF16; by default they are converted to Q8_0 at load, half the bytes per token at the same perplexity. |
-| `AIRUN_MAX_SWAPS=<n>` | Experts swapped into VRAM per layer at each rebalance, at most (default 16). |
-| `AIRUN_PROMPT_SCORES=1` | Prompt batches count again when choosing which MoE experts to swap into VRAM. By default only generated tokens do: a prompt routes unlike its reply, and its swaps held decode back (on a PCIe x1 link, ~25 against ~90 tok/s after a 2.5k-token prompt). |
-| `AIRUN_NO_SWAP_COST=1` | An expert swap no longer has to win back its own time in misses (measured copy speed against the cost of a miss); only the fixed margins remain. |
 | `AIRUN_PLE_MAP=1` | The PLE rows of a generated token are read through the file's memory mapping instead of with positional reads. |
 | `AIRUN_GRAPH_LAYERS=<n>` | Layers per piece of the decode CUDA graph (default 8; `0` = one graph per GPU). Launching a graph costs the host about 1 µs per node on Windows; in pieces the GPU starts on the first while the host submits the rest. |
 | `AIRUN_EXPERT_PREFETCH=1` | Predicts a layer's experts as it starts and copies the ones in RAM while attention runs. Off by default: it lost on an RTX 3060 (67–69 against 70 tok/s). |

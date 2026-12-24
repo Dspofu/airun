@@ -35,6 +35,44 @@ unsafe extern "C" {
         v: *const c_void, decay: *const c_void, beta: *const c_void, out: *mut c_void, rows: i32,
         n_k_heads: i32, n_v_heads: i32, head_k_dim: i32, head_v_dim: i32, stream: ffi::Stream) -> Status;
 
+    fn airun_moe_work_bytes() -> u64;
+    fn airun_moe_few_takes(gate_type: i32, down_type: i32, n_tokens: i32, top_k: i32, k: i32, ff: i32) -> i32;
+    fn airun_moe_ahead(p: *const MoePost, x: *const c_void, q8: *const c_void, n_embd: i32, stream: ffi::Stream)
+        -> Status;
+    fn airun_moe_route_few(p: *const MoePost, logits: *const c_void, n_experts: i32, normalize: i32,
+        stream: ffi::Stream) -> Status;
+    fn airun_moe_answers(a: *const MoeAsk, stream: ffi::Stream) -> Status;
+    fn airun_moe_sum(y: *mut c_void, a: *const c_void, b: *const c_void, c: *const c_void, n: i32, stream: ffi::Stream)
+        -> Status;
+    fn airun_moe_shared_takes(gate: i32, up: i32, down: i32, router: i32) -> i32;
+    fn airun_moe_gate_up_few(type_id: i32, work: *mut c_void, xq: *const c_void, h: *mut c_void, k: i32, ff: i32,
+        n_tokens: i32, top_k: i32, row_bytes: u64, sg: f32, su: f32, gse: *const c_void, shared: *const MoeShared,
+        x: *const c_void, stream: ffi::Stream) -> Status;
+    fn airun_moe_down_send(type_id: i32, work: *mut c_void, h: *const c_void, hq: *mut c_void, mbox: *mut c_void,
+        ff: i32, n_embd: i32, n_tokens: i32, top_k: i32, row_bytes: u64, stream: ffi::Stream) -> Status;
+    fn airun_moe_down_few(type_id: i32, work: *const c_void, h: *const c_void, hq: *mut c_void, y: *mut c_void,
+        ff: i32, n_embd: i32, n_tokens: i32, top_k: i32, row_bytes: u64, first: i32, shared: *const MoeShared,
+        next: *const MoeNext, stream: ffi::Stream) -> Status;
+
+    fn airun_delta_verify_takes(n_tokens: i32, n_k_heads: i32, n_v_heads: i32, head_k: i32, head_v: i32, taps: i32)
+        -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn airun_delta_verify(state: *const c_void, x: *const c_void, weight: *const c_void, hist: *const c_void,
+        decay: *const c_void, beta: *const c_void, q: *mut c_void, k: *mut c_void, v: *mut c_void, out: *mut c_void,
+        late: *const DeltaLate, q_at: i32, k_at: i32, v_at: i32, n_tokens: i32, n_k_heads: i32, n_v_heads: i32, eps: f32,
+        q_scale: f32, stream: ffi::Stream) -> Status;
+    fn airun_delta_late(room: *mut i32) -> i32;
+    fn airun_delta_accept(layers: *const c_void, n_layers: i32, held: *mut c_void, n: i32, channels: i32,
+        stream: ffi::Stream) -> Status;
+    fn airun_delta_settle(layers: *const c_void, n_layers: i32, held: *mut c_void, n_k_heads: i32, n_v_heads: i32,
+        stream: ffi::Stream) -> Status;
+    #[allow(clippy::too_many_arguments)]
+    fn airun_rmsnorm_gated_q8(x: *mut c_void, q8: *mut c_void, weight: *const c_void, gate: *const c_void, n: i32,
+        rows: i32, eps: f32, sigmoid_gate: i32, stream: ffi::Stream) -> Status;
+    fn airun_delta_inputs(x: *const c_void, weight: *const c_void, state: *const c_void, q: *mut c_void,
+        k: *mut c_void, v: *mut c_void, q_at: i32, k_at: i32, v_at: i32, n_tokens: i32, n_k_heads: i32,
+        n_v_heads: i32, head: i32, channels: i32, kernel: i32, eps: f32, q_scale: f32, stream: ffi::Stream)
+        -> Status;
     fn airun_causal_conv1d_oop(x: *const c_void, out: *mut c_void, weight: *const c_void,
         state: *mut c_void, n_tokens: i32, channels: i32, kernel: i32, apply_silu: i32,
         reverse: i32, keep_state: i32, stream: ffi::Stream) -> Status;
@@ -83,6 +121,8 @@ unsafe extern "C" {
         stream: ffi::Stream,
     ) -> Status;
 
+    fn airun_sigmoid_gate_q8(x: *const c_void, gate: *const c_void, q8: *mut c_void, n: i32, step: i32, rows: i32,
+        stream: ffi::Stream) -> ffi::Status;
     fn airun_split_head_gate(
         src: *const c_void,
         value: *mut c_void,
@@ -177,11 +217,14 @@ unsafe extern "C" {
     fn airun_moe_down_tab(type_id: i32, down_w: *const c_void, h: *const c_void, ids: *const c_void,
         weights: *const c_void, y: *mut c_void, ff: i32, n_embd: i32, n_tokens: i32, top_k: i32, row_bytes: u64,
         expert_stride: u64, down_tab: *const c_void, sidx: *const c_void, down_stage: *const c_void,
-        only: i32, q8: *mut c_void, stream: ffi::Stream) -> Status;
+        only: i32, first: i32, q8: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_moe_q8_scratch_bytes(k: i32, top_k: i32, ff: i32) -> u64;
     fn airun_moe_q8_takes(type_id: i32, n_tokens: i32) -> i32;
     fn airun_moe_stage_plan(ids: *const c_void, n_ids: i32, resident: *const c_void, n_experts: i32,
-        sidx: *mut c_void, list: *mut c_void, n_list: *mut c_void, stream: ffi::Stream) -> Status;
+        sidx: *mut c_void, list: *mut c_void, n_list: *mut c_void, moves: *mut c_void, counts: *mut c_void,
+        stream: ffi::Stream) -> Status;
+    fn airun_moe_move(jobs: *const c_void, n_jobs: i32, blocks: i32, stream: ffi::Stream) -> Status;
+    fn airun_moe_quantize_rows(x: *const c_void, q8: *mut c_void, n_tokens: i32, k: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_stage_copy(tab: *const c_void, list: *const c_void, n_list: *const c_void, first: *const c_void,
         stage: *mut c_void, stride: u64, cap: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_stage_plan_pre(ids: *const c_void, n_ids: i32, resident: *const c_void, n_experts: i32,
@@ -192,8 +235,8 @@ unsafe extern "C" {
         n_copy: *mut c_void, keep: i32, top_k: i32, n_tokens: i32, gate_tab: *const c_void, up_tab: *const c_void,
         down_tab: *const c_void, x: *const c_void, n_embd: i32, seq: *mut c_void, layer: i32, mbox: *mut c_void,
         gse: *const c_void, stream: ffi::Stream) -> Status;
-    fn airun_moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, n_embd: i32, sidx: *mut c_void,
-        top_k: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
+    fn airun_moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, plus: *const c_void, n_embd: i32,
+        sidx: *mut c_void, top_k: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
     fn airun_moe_grouped_mma(n_tokens: i32, k: i32, ff: i32, gate_row_bytes: u64, down_row_bytes: u64) -> i32;
     fn airun_moe_cpu_pf_post(offsets: *const c_void, perm: *const c_void, weights: *const c_void,
         ids: *const c_void, resident: *const c_void, gate_tab: *const c_void, up_tab: *const c_void,
@@ -336,6 +379,31 @@ pub fn causal_conv1d_oop(x: *const c_void, out: *mut c_void, weight: *const c_vo
     needs_cuda!(x, out, weight, state, n_tokens, channels, apply_silu, reverse, keep_state, stream)
 }
 
+/// A few tokens' queries, keys and values from their projections `x` in one
+/// launch: [`causal_conv1d_oop`] with SiLU, the split at the channels `at`,
+/// [`l2norm`] of queries and keys and the queries' scale, bit for bit. Heads
+/// of one width; the history `state` is only read.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_inputs(x: *const c_void, weight: *const c_void, state: *const c_void, q: *mut c_void, k: *mut c_void,
+    v: *mut c_void, at: [usize; 3], n_tokens: usize, n_k_heads: usize, n_v_heads: usize, head: usize, kernel: usize,
+    eps: f32, q_scale: f32, stream: &Stream) -> Result<()> {
+    if !(1..=8).contains(&kernel) || head == 0 || head % 32 != 0 || head > 1024 {
+        return Err(bad_arg(format!("a delta-net head of {head} values under a convolution of {kernel} is outside \
+            what the fused inputs take")));
+    }
+    let channels = (2 * n_k_heads + n_v_heads) * head;
+    #[cfg(airun_cuda)]
+    // SAFETY: x holds n_tokens * channels floats, weight channels * kernel, state channels * (kernel - 1); q, k and v
+    // n_tokens times their heads.
+    unsafe {
+        ffi::check(airun_delta_inputs(x, weight, state, q, k, v, at[0] as i32, at[1] as i32, at[2] as i32,
+            n_tokens as i32, n_k_heads as i32, n_v_heads as i32, head as i32, channels as i32, kernel as i32, eps,
+            q_scale, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(x, weight, state, q, k, v, at, n_tokens, channels, eps, q_scale, stream)
+}
+
 /// Advances a convolution's history by `n_tokens` inputs of `x` (the last
 /// `kernel - 1` of them, reaching into the old history when fewer arrived)
 /// without convolving: what [`causal_conv1d_ex`] with `keep_state` leaves in
@@ -363,6 +431,138 @@ pub fn l2norm(x: *mut c_void, rows: usize, head_dim: usize, eps: f32, stream: &S
     }
     #[cfg(not(airun_cuda))]
     needs_cuda!(x, rows, head_dim, eps, stream)
+}
+
+/// Whether [`delta_verify`] takes these shapes: 1 to 8 tokens, heads of 128 by
+/// 128 and a convolution of 4 taps.
+pub fn delta_verify_takes(n_tokens: usize, n_k_heads: usize, n_v_heads: usize, head_k: usize, head_v: usize,
+    taps: usize) -> bool {
+    #[cfg(airun_cuda)]
+    // SAFETY: only looks at the numbers.
+    return unsafe {
+        airun_delta_verify_takes(n_tokens as i32, n_k_heads as i32, n_v_heads as i32, head_k as i32, head_v as i32,
+            taps as i32) != 0
+    };
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (n_tokens, n_k_heads, n_v_heads, head_k, head_v, taps);
+        false
+    }
+}
+
+/// Updates of accepted tokens that a layer's delta-net state does not have yet,
+/// on its GPU: the first `held` (one u32) rows of each buffer, in the tokens'
+/// order, with room for [`delta_late`].1 of them. DeltaLate in ssm.cu.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaLate {
+    pub held: *const c_void,
+    /// f32 rows of n_k_heads * 128 keys, n_v_heads * 128 deltas, n_v_heads decays.
+    pub k: *mut c_void,
+    pub delta: *mut c_void,
+    pub decay: *mut c_void,
+}
+
+/// A layer for [`delta_accept`] and [`delta_settle`]: its state, its
+/// convolution's history, and the projected rows its verifies leave.
+/// DeltaLayer in ssm.cu.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaLayer {
+    pub state: *mut c_void,
+    pub hist: *mut c_void,
+    pub raw: *const c_void,
+    pub late: DeltaLate,
+}
+
+// SAFETY: addresses on a GPU, which only kernels follow.
+unsafe impl Send for DeltaLayer {}
+
+/// Tokens a [`DeltaLate`] holds at most when a verify starts, and has room for:
+/// a verify leaves its own behind them.
+pub fn delta_late() -> (usize, usize) {
+    #[cfg(airun_cuda)]
+    {
+        let mut room = 0i32;
+        // SAFETY: writes the one number.
+        let held = unsafe { airun_delta_late(&mut room) };
+        (held as usize, room as usize)
+    }
+    #[cfg(not(airun_cuda))]
+    (0, 0)
+}
+
+/// [`delta_inputs`] and [`delta_rule_ex`] with `keep_state` false in one
+/// launch: from a verify's projected rows `x` to the rule's output rows, with
+/// the queries, keys and values the commit takes. Its results are those of the
+/// two to rounding (the tokens' updates are summed in another order).
+///
+/// With `late`, the state lacks the updates held there, and the verify's own go
+/// behind them, for [`delta_accept`] to count, instead of into `q`, `k`, `v`.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_verify(state: *const c_void, x: *const c_void, weight: *const c_void, hist: *const c_void,
+    [decay, beta]: [*const c_void; 2], [q, k, v]: [*mut c_void; 3], out: *mut c_void, late: Option<&DeltaLate>, at: [usize; 3],
+    n_tokens: usize, n_k_heads: usize, n_v_heads: usize, eps: f32, q_scale: f32, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: the buffers are those of delta_inputs and delta_rule_ex, whose sizes the callers' shapes give.
+    unsafe {
+        ffi::check(airun_delta_verify(state, x, weight, hist, decay, beta, q, k, v, out,
+            late.map_or(std::ptr::null(), |l| l as *const DeltaLate), at[0] as i32, at[1] as i32, at[2] as i32,
+            n_tokens as i32, n_k_heads as i32, n_v_heads as i32, eps, q_scale, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (state, x, weight, hist, decay, beta, q, k, v, out, late, at, n_tokens, n_k_heads, n_v_heads, eps, q_scale,
+            stream);
+        Err(CudaError::NotBuiltWithCuda)
+    }
+}
+
+/// The first `n` tokens of the last [`delta_verify`] with [`DeltaLate`] of each
+/// of `layers` are accepted: `held`, which they share, counts them, and the
+/// histories of the convolutions, of `channels` channels, go on over them.
+pub fn delta_accept(layers: &crate::DeviceBuffer<DeltaLayer>, held: *mut c_void, n: usize, channels: usize,
+    stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: `layers` names buffers of the shapes the verifies were given.
+    unsafe {
+        ffi::check(airun_delta_accept(layers.as_ptr(), layers.len() as i32, held, n as i32, channels as i32, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(layers, held, n, channels, stream)
+}
+
+/// Brings the updates `held` counts into the states of `layers`; none are held
+/// afterwards.
+pub fn delta_settle(layers: &crate::DeviceBuffer<DeltaLayer>, held: *mut c_void, n_k_heads: usize, n_v_heads: usize,
+    stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: `layers` names buffers of the shapes the verifies were given.
+    unsafe {
+        ffi::check(airun_delta_settle(layers.as_ptr(), layers.len() as i32, held, n_k_heads as i32, n_v_heads as i32,
+            stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(layers, held, n_k_heads, n_v_heads, stream)
+}
+
+/// [`rmsnorm_gated`] with the norm first, for rows of `n` (a multiple of 32,
+/// up to 1024), that also writes them as Q8 activation blocks into `q8`: the
+/// output projection's input.
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm_gated_q8(x: *mut c_void, q8: *mut c_void, weight: *const c_void, gate: *const c_void, n: usize,
+    rows: usize, eps: f32, sigmoid_gate: bool, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: x and gate hold rows * n floats, weight n, q8 rows * n / 32 blocks of 36 bytes.
+    unsafe {
+        ffi::check(airun_rmsnorm_gated_q8(x, q8, weight, gate, n as i32, rows as i32, eps, sigmoid_gate as i32,
+            stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (x, q8, weight, gate, n, rows, eps, sigmoid_gate, stream);
+        Err(CudaError::NotBuiltWithCuda)
+    }
 }
 
 /// Computes the per-token decay and beta coefficients of the delta rule.
@@ -590,6 +790,22 @@ pub fn split_head_gate(
     }
     #[cfg(not(airun_cuda))]
     needs_cuda!(src, value, gate, n_tokens, n_heads, head_dim, interleaved, stream)
+}
+
+/// [`sigmoid_gate`] over `rows` rows of `n` values (a multiple of 32, up to
+/// 1024), and [`crate::ops::quantize_act`] of the result into `q8`, in one
+/// launch. `x` stays as it is. The gates of a row start `step` floats after
+/// those of the row before.
+pub fn sigmoid_gate_q8(x: *const c_void, gate: *const c_void, q8: *mut c_void, n: usize, step: usize, rows: usize,
+    stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: `x` holds rows * n floats, `gate` (rows - 1) * step + n, and `q8`
+    // 36 bytes per 32 values.
+    unsafe {
+        ffi::check(airun_sigmoid_gate_q8(x, gate, q8, n as i32, step as i32, rows as i32, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(x, gate, q8, n, step, rows, stream)
 }
 
 /// `out *= sigmoid(gate)`, element-wise.
@@ -857,6 +1073,9 @@ pub struct Staged {
     /// Which slots this launch computes: 0 all, 1 the resident ones, 2 the
     /// staged ones (so the resident experts can run while the others copy).
     pub only: i32,
+    /// Whether [`moe_down_tab`] starts the output rows (writes them) instead
+    /// of adding to what they hold.
+    pub first: bool,
 }
 
 /// [`moe_gate_up`] with the experts found through per-expert address tables
@@ -889,8 +1108,8 @@ pub fn moe_gate_up_tab(ty: KernelType, gate_tab: *const c_void, up_tab: *const c
 pub fn moe_down_tab(ty: KernelType, down_tab: *const c_void, h: *const c_void, ids: *const c_void,
     weights: *const c_void, y: *mut c_void, ff: usize, n_embd: usize, n_tokens: usize, top_k: usize,
     row_bytes: usize, staged: Option<(Staged, *const c_void)>, q8: *mut c_void, stream: &Stream) -> Result<()> {
-    let (sidx, stride, ds, only) =
-        staged.map_or((std::ptr::null(), 0, std::ptr::null(), 0), |(s, d)| (s.sidx, s.stride, d, s.only));
+    let (sidx, stride, ds, only, first) = staged.map_or((std::ptr::null(), 0, std::ptr::null(), 0, false),
+        |(s, d)| (s.sidx, s.stride, d, s.only, s.first));
     if ff % 32 != 0 {
         return Err(bad_arg(format!("expert feed-forward width {ff} must be divisible by 32")));
     }
@@ -898,24 +1117,323 @@ pub fn moe_down_tab(ty: KernelType, down_tab: *const c_void, h: *const c_void, i
     // SAFETY: as moe_down; every table entry addresses one whole expert.
     unsafe {
         ffi::check(airun_moe_down_tab(ty.0, std::ptr::null(), h, ids, weights, y, ff as i32, n_embd as i32,
-            n_tokens as i32, top_k as i32, row_bytes as u64, stride as u64, down_tab, sidx, ds, only, q8, stream.raw()))
+            n_tokens as i32, top_k as i32, row_bytes as u64, stride as u64, down_tab, sidx, ds, only, first as i32, q8,
+            stream.raw()))
     }
     #[cfg(not(airun_cuda))]
-    needs_cuda!(ty, down_tab, h, ids, weights, y, ff, n_embd, n_tokens, top_k, row_bytes, sidx, stride, ds, only, q8, stream)
+    needs_cuda!(ty, down_tab, h, ids, weights, y, ff, n_embd, n_tokens, top_k, row_bytes, sidx, stride, ds, only, first,
+        q8, stream)
+}
+
+/// A pass of a few tokens whose experts are computed by this GPU, the CPU and
+/// maybe another GPU (kernels/moe_few.cu).
+/// Mirrors MoePost there, field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoePost {
+    pub ids: *const c_void,
+    pub weights: *const c_void,
+    /// Per expert: 1 in VRAM here, 0 in RAM, 3 on the other GPU.
+    pub resident: *const c_void,
+    /// Address tables of gate, up and down.
+    pub tab: [*const c_void; 3],
+    /// The layer's [`MoeMoveLayer`], its routing counts, the gate's scale per
+    /// expert; each may be null.
+    pub moves: *mut c_void,
+    pub counts: *mut c_void,
+    pub gse: *const c_void,
+    /// A list of [`moe_work_bytes`]: what this GPU computes.
+    pub here: *mut c_void,
+    /// The CPU's counters ([`MOE_CPU_WORDS`]) and mailbox.
+    pub cpu_seq: *mut c_void,
+    pub cpu_mbox: *mut c_void,
+    /// The other GPU's counters ([`crate::pool::HOME_WORDS`]) and mailbox, or null.
+    pub pool_seq: *mut c_void,
+    pub pool_mbox: *mut c_void,
+    pub layer: i32,
+    pub n_tokens: i32,
+    pub top_k: i32,
+    pub pad: i32,
+}
+
+/// What [`moe_answers`] is given; mirrors MoeAsk in moe_few.cu.
+#[repr(C)]
+pub struct MoeAsk {
+    pub post: MoePost,
+    /// Room for two answers of n_tokens rows of n_embd floats: the CPU's, then
+    /// the other GPU's when there is one.
+    pub far: *mut c_void,
+    /// The quantized rows and the experts' shape, for the experts of a CPU that
+    /// is late.
+    pub xq: *const c_void,
+    pub row_bytes: u64,
+    pub down_bytes: u64,
+    pub scales: [f32; 2],
+    pub n_embd: i32,
+    pub ff: i32,
+    pub gate: i32,
+    pub down: i32,
+}
+
+/// Bytes of a list of experts for the kernels below.
+pub fn moe_work_bytes() -> usize {
+    #[cfg(airun_cuda)]
+    // SAFETY: a constant.
+    unsafe {
+        airun_moe_work_bytes() as usize
+    }
+    #[cfg(not(airun_cuda))]
+    0
+}
+
+/// Whether [`moe_route_few`] and the kernels with it take a pass of `n_tokens`
+/// tokens of `k` values routed to `top_k` experts of width `ff` each.
+pub fn moe_few_takes(gate: KernelType, down: KernelType, n_tokens: usize, top_k: usize, k: usize, ff: usize) -> bool {
+    #[cfg(airun_cuda)]
+    // SAFETY: a pure function of the shape.
+    unsafe {
+        airun_moe_few_takes(gate.0, down.0, n_tokens as i32, top_k as i32, k as i32, ff as i32) != 0
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (gate, down, n_tokens, top_k, k, ff);
+        false
+    }
+}
+
+/// What a pass can do before its experts are known: its rows go into the
+/// mailboxes of the CPU (floats, from `x`) and of the other GPU (from `q8`,
+/// [`moe_quantize_rows`]'s), and the moves that landed take effect.
+pub fn moe_ahead(p: &MoePost, x: *const c_void, q8: *const c_void, n_embd: usize, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: x holds n_tokens rows of n_embd floats, q8 their quantized form; the rest is as MoePost states, the
+    // mailboxes those of moe_cpu.rs and expert_pool.rs.
+    unsafe { ffi::check(airun_moe_ahead(p, x, q8, n_embd as i32, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(p, x, q8, n_embd, stream)
+}
+
+/// Most experts [`moe_route_few`] chooses from (ROUTE_PER_LANE).
+pub const MOE_ROUTE_EXPERTS: usize = 512;
+
+/// Asks the CPU and the other GPU for the routed experts they hold and lists in
+/// `p.here` those this GPU computes, after [`moe_ahead`] with the same `p`.
+/// With `logits` ([n_tokens][n_experts], up to [`MOE_ROUTE_EXPERTS`]) it writes
+/// `p.ids` and `p.weights` first, as [`moe_router`] does; null: they are there.
+pub fn moe_route_few(p: &MoePost, logits: *const c_void, n_experts: usize, normalize: bool,
+    stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: the caller fills in live buffers of the sizes MoePost states.
+    unsafe {
+        ffi::check(airun_moe_route_few(p, logits, n_experts as i32, i32::from(normalize), stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(p, logits, n_experts, normalize, stream)
+}
+
+/// Waits for the sums of the experts [`moe_route_few`] asked the CPU and the
+/// other GPU for, into `a.far`. Those of a CPU that is late it computes itself.
+/// Runs beside this GPU's own experts, on another stream.
+pub fn moe_answers(a: &MoeAsk, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: as moe_route_few; `far` holds two answers.
+    unsafe { ffi::check(airun_moe_answers(a, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(a, stream)
+}
+
+/// Adds `n` floats of each of `more` that is not null to `y`.
+pub fn moe_sum(y: *mut c_void, more: [*const c_void; 3], n: usize, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: n floats each, by the caller.
+    unsafe { ffi::check(airun_moe_sum(y, more[0], more[1], more[2], n as i32, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(y, more, n, stream)
+}
+
+/// A layer's shared expert, which every token takes, for [`moe_gate_up_few`]
+/// and [`moe_down_few`] to compute along with the routed ones. Mirrors
+/// MoeShared in moe_few.cu.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeShared {
+    /// Gate, up and down: of the routed experts' shape, of types of their own.
+    pub at: [*const c_void; 3],
+    pub row_bytes: [u64; 3],
+    /// One row, whose product with a token says how much of it counts.
+    pub router: *const c_void,
+    pub ty: [i32; 3],
+    /// Whether the router is BF16; f32 otherwise.
+    pub router_bf16: i32,
+}
+
+/// What a GPU multiplies after its experts, in that order: [`moe_down_few`]
+/// reads it into the L2 cache while the others' answers are out. Mirrors MoeNext
+/// in moe_few.cu.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeNext {
+    /// Up to three matrices in this GPU's memory (null: none), as much of each
+    /// as is to be read.
+    pub at: [*const c_void; 3],
+    pub bytes: [u64; 3],
+    /// The answers waited for: the CPU's and, with a pool, the other GPU's.
+    pub answers: i32,
+    pub pad: i32,
+}
+
+/// Whether those kernels take a shared expert whose gate, up, down and router
+/// have these types.
+pub fn moe_shared_takes(gate: KernelType, up: KernelType, down: KernelType, router: KernelType) -> bool {
+    #[cfg(airun_cuda)]
+    {
+        // SAFETY: no pointers.
+        unsafe { airun_moe_shared_takes(gate.0, up.0, down.0, router.0) != 0 }
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (gate, up, down, router);
+        false
+    }
+}
+
+/// The gate and up products and the SwiGLU of the experts listed in `work`
+/// into `h` ([n_tokens * top_k][ff]), from quantized rows `xq`. The shared
+/// expert's rows, one a token, follow the slots' in `h`; it comes with the
+/// tokens' activations as floats.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_few(ty: KernelType, work: *mut c_void, xq: *const c_void, h: *mut c_void, k: usize, ff: usize,
+    n_tokens: usize, top_k: usize, row_bytes: usize, scales: (f32, f32), gate_e: *const c_void,
+    shared: Option<(&MoeShared, *const c_void)>, stream: &Stream) -> Result<()> {
+    let (expert, x) = shared.map_or((std::ptr::null(), std::ptr::null()), |(e, x)| (e as *const MoeShared, x));
+    #[cfg(airun_cuda)]
+    // SAFETY: work is a list of this pass's slots with live addresses; the other sizes are as stated above.
+    unsafe { ffi::check(airun_moe_gate_up_few(ty.0, work, xq, h, k as i32, ff as i32, n_tokens as i32, top_k as i32,
+        row_bytes as u64, scales.0, scales.1, gate_e, expert, x, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(ty, work, xq, h, k, ff, n_tokens, top_k, row_bytes, scales, gate_e, expert, x, stream)
+}
+
+/// The down products of the experts in `work`, weighed and summed per token
+/// into `y` (`first`: written, zeros included; else added to), and of the
+/// shared expert [`moe_gate_up_few`] had. `hq` is scratch for h quantized.
+/// `next`, of a pass whose answers [`moe_answers`] takes meanwhile, is only
+/// read, and only for as long as one of them is out.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_few(ty: KernelType, work: *const c_void, h: *const c_void, hq: *mut c_void, y: *mut c_void, ff: usize,
+    n_embd: usize, n_tokens: usize, top_k: usize, row_bytes: usize, first: bool, shared: Option<&MoeShared>,
+    next: Option<&MoeNext>, stream: &Stream) -> Result<()> {
+    let expert = shared.map_or(std::ptr::null(), |e| e as *const MoeShared);
+    let after = next.map_or(std::ptr::null(), |x| x as *const MoeNext);
+    #[cfg(airun_cuda)]
+    // SAFETY: as moe_gate_up_few; hq holds 36 bytes per 32 values of h.
+    unsafe { ffi::check(airun_moe_down_few(ty.0, work, h, hq, y, ff as i32, n_embd as i32, n_tokens as i32,
+        top_k as i32, row_bytes as u64, first as i32, expert, after, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(ty, work, h, hq, y, ff, n_embd, n_tokens, top_k, row_bytes, first, expert, after, stream)
+}
+
+/// [`moe_down_few`] on a pool's GPU: the sums go into the mailbox as the answer
+/// to the request pool::take_few took, while they are computed; [`moe_answers`]
+/// takes them there.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_send(ty: KernelType, work: *mut c_void, h: *const c_void, hq: *mut c_void, mbox: *mut c_void,
+    ff: usize, n_embd: usize, n_tokens: usize, top_k: usize, row_bytes: usize, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: as moe_down_few; the mailbox is pool::mailbox_bytes(n_embd) long.
+    unsafe { ffi::check(airun_moe_down_send(ty.0, work, h, hq, mbox, ff as i32, n_embd as i32, n_tokens as i32,
+        top_k as i32, row_bytes as u64, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(ty, work, h, hq, mbox, ff, n_embd, n_tokens, top_k, row_bytes, stream)
 }
 
 /// Assigns each routed expert that is not `resident` (u8 per expert) a
 /// staging index: `sidx[i]` per id (-1 when resident), `list` the experts in
-/// staging order, `n_list[0]` their count.
+/// staging order, `n_list[0]` their count. The layer's [`MoeMoveLayer`]
+/// (`moves`, nullable) first: moves that landed change its tables. The ids
+/// also add to `counts` (nullable), as in [`moe_count`].
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage_plan(ids: *const c_void, n_ids: usize, resident: *const c_void, n_experts: usize,
-    sidx: *mut c_void, list: *mut c_void, n_list: *mut c_void, stream: &Stream) -> Result<()> {
+    sidx: *mut c_void, list: *mut c_void, n_list: *mut c_void, moves: *mut c_void, counts: *mut c_void,
+    stream: &Stream) -> Result<()> {
     #[cfg(airun_cuda)]
-    // SAFETY: ids holds n_ids ids below n_experts; sidx n_ids and list n_ids entries.
+    // SAFETY: ids holds n_ids ids below n_experts; sidx n_ids and list n_ids
+    // entries; moves is null or a MoeMoveLayer whose tables hold n_experts, as
+    // counts does.
     unsafe { ffi::check(airun_moe_stage_plan(ids, n_ids as i32, resident, n_experts as i32, sidx, list, n_list,
-        stream.raw())) }
+        moves, counts, stream.raw())) }
     #[cfg(not(airun_cuda))]
-    needs_cuda!(ids, n_ids, resident, n_experts, sidx, list, n_list, stream)
+    needs_cuda!(ids, n_ids, resident, n_experts, sidx, list, n_list, moves, counts, stream)
+}
+
+/// Moves a layer can have under way at once (MOE_MOVE_RECS in moe.cu).
+pub const MOE_MOVE_RECS: usize = 4;
+
+/// One expert move: `hot` to the free VRAM slot at `vram`, `cold` to the free
+/// host slot at `host` (device addresses of gate, up and down); either may be
+/// -1. `ready` numbers the last move that landed, `applied` the last one the
+/// layer's tables follow. Mirrors MoeMoveRec in moe.cu, as the two below do
+/// their namesakes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeMoveRec {
+    pub ready: u32,
+    pub applied: u32,
+    pub hot: i32,
+    pub cold: i32,
+    pub vram: [u64; 3],
+    pub host: [u64; 3],
+}
+
+/// A layer's moves: its gate, up and down address tables and residency maps,
+/// and the mapped host array the applied numbers are reported in.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeMoveLayer {
+    pub tab: [u64; 3],
+    pub res: [u64; 3],
+    pub done: u64,
+    pub pad: u64,
+    pub rec: [MoeMoveRec; MOE_MOVE_RECS],
+}
+
+/// One move for [`moe_move`]: where the two experts are now (0: nothing to
+/// copy), the 16-byte units of a gate, up and down, the [`MoeMoveRec`] (device
+/// address) that reports it and what that becomes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeMoveJob {
+    pub hot_src: [u64; 3],
+    pub cold_src: [u64; 3],
+    pub units: [u64; 3],
+    pub rec: u64,
+    pub fill: MoeMoveRec,
+}
+
+const _: () = assert!(size_of::<MoeMoveRec>() == 64 && size_of::<MoeMoveLayer>() == 64 + 64 * MOE_MOVE_RECS
+    && size_of::<MoeMoveJob>() == 144);
+
+/// Copies the experts of `n_jobs` [`MoeMoveJob`]s (on the device), in order,
+/// over `blocks` blocks. For a stream of its own: passes may go on reading
+/// the experts where they are until their layer's [`moe_stage_plan`] finds the
+/// move landed.
+pub fn moe_move(jobs: *const c_void, n_jobs: usize, blocks: usize, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: every job names live ranges; its destinations are read by
+    // nothing until its record says it landed.
+    unsafe { ffi::check(airun_moe_move(jobs, n_jobs as i32, blocks as i32, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(jobs, n_jobs, blocks, stream)
+}
+
+/// Quantizes the rows `x` into `q8` (moe_q8_scratch_bytes) as the integer
+/// expert kernels read them; [`moe_gate_up_tab`] then takes a null `x`.
+pub fn moe_quantize_rows(x: *const c_void, q8: *mut c_void, n_tokens: usize, k: usize, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: x holds n_tokens rows of k floats, q8 as many blocks of 32.
+    unsafe { ffi::check(airun_moe_quantize_rows(x, q8, n_tokens as i32, k as i32, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    needs_cuda!(x, q8, n_tokens, k, stream)
 }
 
 /// Copies the planned experts (`list`, at most `cap`) from where `tab` says
@@ -1127,24 +1645,31 @@ pub fn moe_cpu_post(ids: *const c_void, weights: *const c_void, sidx: *mut c_voi
 
 /// Waits for the CPU's answer to the last [`moe_cpu_post`] and adds its
 /// `n_tokens` rows of n_embd floats to `y`; after 50 ms it gives up and flags
-/// the mailbox instead.
+/// the mailbox instead. `plus` (nullable): as many rows in VRAM, added to `y`
+/// either way.
 /// Then readies `sidx` (`n_tokens * top_k` entries) for the fallback expert
 /// pass that must follow (only = 1): the CPU's experts when it was late, else
 /// nothing.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, n_embd: usize, sidx: *mut c_void,
-    top_k: usize, n_tokens: usize, stream: &Stream) -> Result<()> {
+pub fn moe_cpu_wait(seq: *const c_void, mbox: *mut c_void, y: *mut c_void, plus: *const c_void, n_embd: usize,
+    sidx: *mut c_void, top_k: usize, n_tokens: usize, stream: &Stream) -> Result<()> {
     #[cfg(airun_cuda)]
-    // SAFETY: as moe_cpu_post; y holds n_tokens rows of n_embd floats.
-    unsafe { ffi::check(airun_moe_cpu_wait(seq, mbox, y, n_embd as i32, sidx, top_k as i32, n_tokens as i32,
+    // SAFETY: as moe_cpu_post; y holds n_tokens rows of n_embd floats, and so
+    // does plus unless null.
+    unsafe { ffi::check(airun_moe_cpu_wait(seq, mbox, y, plus, n_embd as i32, sidx, top_k as i32, n_tokens as i32,
         stream.raw())) }
     #[cfg(not(airun_cuda))]
-    needs_cuda!(seq, mbox, y, n_embd, sidx, top_k, n_tokens, stream)
+    needs_cuda!(seq, mbox, y, plus, n_embd, sidx, top_k, n_tokens, stream)
 }
 
 /// Tokens and routed slots one CPU expert request takes (MBOX_TOKENS and
 /// MBOX_PAIRS in moe.cu).
 pub const MOE_CPU_TOKENS: usize = 16;
+/// The u32 counters a GPU keeps of its requests to the CPU: the last one's
+/// number, whether the layer went without, the layers still to go without; the
+/// same of prompt batches (moe.cu); the passes whose rows were sent, and whose
+/// experts were chosen (moe_few.cu).
+pub const MOE_CPU_WORDS: usize = 8;
 pub const MOE_CPU_SLOTS: usize = 128;
 
 /// A prompt batch's CPU expert request (`MoeCpuPf` in moe.cu, field for

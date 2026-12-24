@@ -25,6 +25,20 @@ typedef int32_t airun_status;
         return AIRUN_OK;                        \
     } while (0)
 
+// SMs of the current device; per device, as the cards of a split may differ.
+static inline int airun_sm_count() {
+    static int sms[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) dev = 0;
+    if (sms[dev] == 0) {
+        int n = 0;
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = n > 0 ? n : 1;
+    }
+    return sms[dev];
+}
+
 #define AIRUN_TRY(expr)                         \
     do {                                        \
         cudaError_t _e = (expr);                \
@@ -40,9 +54,20 @@ typedef int32_t airun_status;
 // global memory before it.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define AIRUN_PDL_WAIT() asm volatile("griddepcontrol.wait;\n\tgriddepcontrol.launch_dependents;" ::: "memory")
+#define AIRUN_PDL_LAUNCH_NEXT() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#define AIRUN_PDL_HOLD() asm volatile("griddepcontrol.wait;" ::: "memory")
 #else
 #define AIRUN_PDL_WAIT() do {} while (0)
+#define AIRUN_PDL_LAUNCH_NEXT() do {} while (0)
+#define AIRUN_PDL_HOLD() do {} while (0)
 #endif
+// The two halves of AIRUN_PDL_WAIT, for a kernel with something to do before
+// its inputs exist: a product reads its matrix, which nothing in the graph
+// writes, while the kernel before it still runs, and has it in registers when
+// AIRUN_PDL_HOLD lets it go on. Reads of what an earlier kernel writes come
+// after the hold. A chain of small kernels says AIRUN_PDL_LAUNCH_NEXT first
+// thing, so that the kernel after it starts reading too; not before a kernel
+// whose matrix this one or the one before it writes.
 
 // ---------------------------------------------------------------------------
 // bfloat16
@@ -83,6 +108,29 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, offset, AIRUN_WARP));
     }
     return v;
+}
+
+// The sums of N values (a power of 2) over groups of L lanes, N <= L <= 32:
+// lane l of a group gets that of v[l % N]. Half of the values go to the half
+// of the lanes that keeps them, at every step: N - 1 shuffles for what a
+// reduction a value takes N * log2(L) for.
+template <int N, int L>
+__device__ __forceinline__ float lane_sums(float* v) {
+    static_assert(N <= L && L <= 32 && (N & (N - 1)) == 0 && (L & (L - 1)) == 0, "powers of 2");
+    const int lane = threadIdx.x % 32;
+#pragma unroll
+    for (int h = N / 2; h > 0; h >>= 1) {
+        const bool upper = lane & h;
+#pragma unroll
+        for (int i = 0; i < h; ++i) {
+            const float keep = upper ? v[i + h] : v[i], give = upper ? v[i] : v[i + h];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, give, h);
+        }
+    }
+    float s = v[0];
+#pragma unroll
+    for (int o = L / 2; o >= N; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    return s;
 }
 
 // Block-wide sum. `shared` must hold at least blockDim.x / 32 floats.

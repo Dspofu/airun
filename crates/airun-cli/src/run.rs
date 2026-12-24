@@ -97,15 +97,15 @@ pub struct RunArgs {
     pub batch_size: Option<usize>,
 
     /// Speculative decoding with the model's own MTP head: the most tokens
-    /// drafted per step, airun drafting as many as its timings say pay
-    /// (0 turns it off; default 4 on dense models, 2 on MoE models that
-    /// fit the GPUs whole, off on MoE models with experts in RAM, where it
-    /// measured slower). Works with any sampling but mirostat: with
-    /// temperature each draft is taken with the probability the sampler
-    /// gives it, so the text keeps its distribution. The verify runs a small
-    /// batch: on a near-tie greedy text can pick the other token than
-    /// one-at-a-time decoding. Files without a usable MTP head ignore it (a
-    /// note is printed).
+    /// drafted per step. A step stops earlier where one more is not worth its
+    /// time, by how sure the head is and what a draft costs here
+    /// (AIRUN_DRAFT_FIXED=1 always drafts this many). Off unless given; the
+    /// load says when the model has a head and how many drafts suit it. Works
+    /// with any sampling but mirostat: with temperature each draft is taken
+    /// with the probability the sampler gives it, so the text keeps its
+    /// distribution. The verify runs a small batch: on a near-tie greedy text
+    /// can pick the other token than one-at-a-time decoding. Files without a
+    /// usable MTP head ignore it (a note is printed).
     #[arg(long)]
     pub draft: Option<usize>,
 
@@ -159,9 +159,10 @@ pub struct RunArgs {
     #[command(flatten)]
     pub alloc: AllocArgs,
 
-    /// VRAM left free on each GPU, in MiB.
-    #[arg(long, default_value_t = 384)]
-    pub vram_reserve: u64,
+    /// VRAM left free on each GPU, in MiB. Unset: 384, of which experts of a
+    /// MoE model may take 256 on a GPU that no desktop draws on.
+    #[arg(long)]
+    pub vram_reserve: Option<u64>,
 
     /// Fail instead of shrinking context or batch to fit.
     #[arg(long)]
@@ -249,7 +250,7 @@ impl RunArgs {
             alloc: AllocArgs::default(),
             expert_cache: None,
             kv_type: KvType::F16,
-            vram_reserve: 384,
+            vram_reserve: None,
             no_fallback: false,
             temp: 0.0,
             top_k: 0,
@@ -294,7 +295,8 @@ impl RunArgs {
             gpu_layers: None,
             expert_cache: self.expert_cache,
             kv_type: self.kv_type,
-            reserve_bytes: self.vram_reserve << 20,
+            reserve_bytes: self.vram_reserve.unwrap_or(384) << 20,
+            reserve_asked: self.vram_reserve.is_some(),
             allow_fallback: !self.no_fallback,
             draft: self.draft,
             mtp_file: self.mtp.clone(),

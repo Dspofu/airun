@@ -74,6 +74,7 @@ crates/
     src/ffi.rs         FFI (fixed-width types only)
     src/ops.rs         safe wrappers
     src/nvml.rs        NVML, opened at run time (not a dependency)
+    kernels/mailbox.cuh  the host memory GPUs and CPU meet in during a pass
 
   airun-core/          runtime
     config.rs          hyperparameters from the GGUF metadata
@@ -82,12 +83,25 @@ crates/
     model.rs           weight upload (VRAM, pinned RAM, file)
     runtime.rs         forward pass
     spec.rs            MTP speculative decoding
+    draft_pace.rs      how many tokens each step drafts
+    draft_words.rs     the words the drafts choose among
+    head_share.rs      a verify's output head on two GPUs
+    delta_late.rs      delta-net states that take accepted tokens late
     span_plan.rs       which RAM experts a layer-by-layer prompt copies to VRAM
-    cpu.rs             CPU (AVX2) matmuls for weights kept in RAM
+    cpu.rs, cpu/       CPU (AVX2, AVX-VNNI) matmuls for weights kept in RAM;
+                       cpu/ahead.rs decodes experts before they are asked for
     moe_cpu.rs         MoE experts in RAM computed on the CPU
+    moe_few.rs         the MoE step of a few tokens, experts in several places
+    expert_pool.rs     a second GPU as a pool of experts; what else it does for
+                       the first: pool_prompt.rs, pool_ahead.rs, index_share.rs
+                       (QSA searches), ple_share.rs (n-gram block)
+    expert_moves.rs    experts traded between RAM and VRAM beside the passes
     expert_*.rs        expert cache, profile, reader, RAM tier
     kv_loan.rs         KV cache rows lent to MoE experts
+    spare_vram.rs      the VRAM a load leaves over, lent to MoE experts
+    l2_ahead.rs        the next layer's matrices read into the L2 cache
     disk.rs            disk offload, prefetcher, RAM probes
+    drive_awake.rs     keeps the n-gram table's drive from dozing off
     vision.rs          the mmproj ViT
     grammar.rs         GBNF and JSON schema
     tokenizer.rs, sample.rs
@@ -324,7 +338,13 @@ Every one of these has already produced a wrong conclusion here.
     activations (bit-identical to `quantize_act`, which MMQ reads too) and
     each stream's share of the inject logits, which `hc_post_parts` sums;
     `silu_scale_q8` quantizes the up's input (~1.3% of the same step).
-    `AIRUN_NO_HC_FUSED=1`.
+    Of up to 8 tokens, four streams and Q8_0 matrices it is three
+    (`hc_mix.cu`): the combine that ends the block before, the mix, and the
+    quantized input of the block after. `AIRUN_NO_HC_FUSED=1`.
+  - Products of 1–8 tokens in Q6_K and BF16 (`wide.cu`), the mixes and the
+    experts read their matrix before they wait for their input
+    (`AIRUN_PDL_HOLD`, *Kernel pitfalls*): in a graph its first bytes come in
+    while the kernel before still runs.
 
 ### NVFP4
 
@@ -433,35 +453,45 @@ Every one of these has already produced a wrong conclusion here.
   (`fused_views` in `reader.rs`); `tensors()` still lists the file as is.
 - QSA sparse attention (qwen4exp, `kernels/qsa.cu`, `Runtime::qsa_select`):
   layers with `compress_ratio` r attend to `top_k + r - 1` cells chosen by an
-  indexer (store → pool → score → radix select, ties to the lower block). With
+  indexer (store → pool → score → select, ties to the lower block). With
   context ≤ 2051 it is identical to dense; `AIRUN_QSA=off` forces dense. The
-  select is one 1024-thread block a query (a decode query is the whole grid):
-  coalesced histogram passes with per-warp adds (`__match_any_sync`; the
-  scores share their high bytes) and warp scans, not one thread's loops; at
-  ~130k tokens that took 90-150 us a layer.
-  - Scores of a batch of 16+ queries: `qsa_score_tiled_kernel`, 32 queries
-    against a tile of blocks per CTA, queries and pooled keys staged in shared
-    memory 32 dimensions at a time, a thread's query against 8-32 blocks in
-    registers (`AIRUN_NO_QSA_TILED=1`: a warp per query and block, with a
-    shuffle reduction per head, which took several times its FMAs' time).
+  MTP head's block has an index of its own when its file carries the weights
+  (`Config::read_head_ratio`), else it attends densely.
+  - **Scores.** The pooled keys are f16, in runs of 8 blocks laid out as the
+    B fragments of the scores' tensor-core product (`qsa_keys.cuh`): a warp
+    scores a run straight from the cache. The queries of a verify share one
+    walk over the keys, 16 rows a warp in registers; a prompt's go 256 rows a
+    block, with the keys staged in shared memory. A query's heads are
+    neighbouring rows, so a token scores the same alone, in a verify and in a
+    prompt. Other key lengths and older cards take a warp per query and run
+    (`AIRUN_NO_QSA_MMA=1` everywhere).
+  - **Selection.** A row of scores ends with the best one of each run. One
+    1024-thread block a query (a decode query is the whole grid) looks at
+    those first: only runs that reach the K-th best can hold a chosen block,
+    their scores fit in shared memory, and two histograms of equal steps find
+    the last pick. Ranking every block took 30–100 µs a layer at 230k tokens;
+    only scores that tie in bulk still go there (a radix select).
+  - A pass of a few tokens takes all the index needs from its rows in one
+    launch (keys stored and pooled, queries) and searches beside the q/k/v
+    product. Deep in a conversation the GPU with the expert pool searches
+    (`index_share.rs`, §9).
   - Attention through cell lists (`qsa_attention_kernel`, `qsa::attention`):
-    a warp takes a token and a KV head and reads only the token's cells,
-    16 rows at a time (raw rows by `cp.async`, two stages, decoded to an fp16
-    tile); the KV head's 8 query heads are the MMA's n8 and the keys its m16,
-    and `movmatrix` turns Sᵀ's C fragment into P·V's B fragment. The masked
+    a block takes a token and a KV head and reads only the token's cells,
+    raw rows by `cp.async` in two stages, decoded to an fp16 tile. Each of its
+    warps takes eight query heads, the MMA's n8, with the keys its m16;
+    `movmatrix` turns Sᵀ's C fragment into P·V's B fragment. The masked
     kernels walk the whole context and skip unselected keys, which made a
     prompt chunk's QSA attention as dense as full attention, and an MTP
     verify's too. Decode tokens and batches of fewer than 64 tokens (verify,
-    a short message) take it at every depth, split among warps up to one
-    block an SM (`qsa_attention_merge_kernel` joins them; decode went to the
-    scalar gathered-row kernel before); prompt chunks once the context before
-    them is twice the budget. `AIRUN_NO_QSA_SPARSE=1` goes back to the
-    masked kernels and `attention_split_sel`. Head_dim 256, 8 query heads a
-    KV head, sm_80+; the selftest checks it against the CPU (f16) and the
-    masked flash kernel (q8_0, q4_0). Next-token logprobs after long prompts
-    sit as close to the FP32 masked kernel (`AIRUN_NO_FLASH=1`) as the fp16
-    masked kernels do; all of them differ from it by up to ~1 nat at near-ties
-    past 30k tokens.
+    a short message) take it at every depth, split among blocks
+    (`qsa_attention_merge_kernel` joins them); prompt chunks once the context
+    before them is twice the budget. `AIRUN_NO_QSA_SPARSE=1` goes back to the
+    masked kernels and `attention_split_sel`. Head_dim 256, any number of
+    query heads a KV head, sm_80+; the selftest checks it against the CPU
+    (f16) and the masked flash kernel (q8_0, q4_0). Next-token logprobs after
+    long prompts sit as close to the FP32 masked kernel (`AIRUN_NO_FLASH=1`)
+    as the fp16 masked kernels do; all of them differ from it by up to ~1 nat
+    at near-ties past 30k tokens.
 
 ### Delta-net (Qwen3.5/3.8 and Qwen3-Next hybrids)
 
@@ -537,6 +567,30 @@ Every one of these has already produced a wrong conclusion here.
   one it depends on has finished (see *Decode pipeline and graphs*); without
   the wait it can read its input half-written, which looks like rounding, not
   a crash. Outputs with and without `AIRUN_NO_PDL=1` must be bit-identical.
+  A kernel that reads its matrix ahead waits with `AIRUN_PDL_HOLD()` after
+  that instead (`AIRUN_PDL_LAUNCH_NEXT()` first lets the next one start as
+  well). Before the hold it may read only what no earlier kernel of the graph
+  and no other stream still writes.
+- **A kernel that waits for a word in host memory** (`pool.cu`, `relay.cu`,
+  `moe_few.cu`, `qsa_share.cu`) holds up everything behind it in its hardware
+  queue, and streams past `CUDA_DEVICE_MAX_CONNECTIONS` share queues. Queue
+  whatever such a wait depends on before the kernel that waits, also on
+  another stream: the n-gram block's products behind the pool's kernels, which
+  waited for layers that waited for the products, were a deadlock until the
+  time-out. airun asks for 32 queues (`cuda_settings` in main.rs).
+- **A kernel's first launch loads its code, and that waits for the GPU to be
+  idle**: behind a kernel that waits for the host it never is. So all modules
+  are loaded at the start (`CUDA_MODULE_LOADING=EAGER`, set by airun).
+- **The end of a capture (`cudaGraphInstantiate`) waits for the same** when the
+  driver has no memory at hand for the new graph, once in thousands of
+  captures. Capture whatever a pass launches on a GPU before the first of its
+  kernels there that waits for the host (`Runtime::pool_ready`).
+- Each such wait has a time-out and a stop word that ends the others; the
+  request then fails with a message that names the switch to turn the feature
+  off, and the next one starts clean. The time-out is one second where a
+  watchdog ends kernels that run long (Windows, a GPU that draws the desktop)
+  and ten elsewhere (`pool::patience`): a host short of RAM can stand still
+  for more than one.
 - A register array indexed in a loop with a run-time bound goes to local
   memory. Use `#pragma unroll` with the constant bound and `if (h >= G)
   continue`; check `STACK:` in `cuobjdump --dump-resource-usage` (must be 0).
@@ -602,14 +656,26 @@ Every one of these has already produced a wrong conclusion here.
   (`Config::spec_rows`, `spec_stash_bytes`, `spec_scratch_bytes`) and
   allocated at maximum size in `Runtime::reserve_buffers`; so are the MoE
   expert stage buffers of a GPU with experts in RAM
-  (`runtime::expert_stage_bytes`, added to the reserve). A failure in
-  `Runtime::new`, `set_slots` or `reserve_buffers` goes to the next rung. Pushing a GPU past its budget made WDDM page VRAM (steps
-  3–6x slower, suddenly). If it reappears, try `--vram-reserve 900`: if that
-  fixes it, something is allocated outside the plan.
+  (`runtime::expert_stage_bytes`, added to the reserve) and, beside a pool of
+  experts, the first GPU's part of the output head (`head_share_bytes`). A
+  failure in `Runtime::new`, `set_slots` or `reserve_buffers` goes to the next
+  rung, which is a whole load again and says what did not fit. With
+  `--parallel` that rung keeps 512 MiB more free, so more of the slots' KV
+  caches go to RAM: a smaller batch alone freed VRAM that the plan filled with
+  more of them, and every try failed. Pushing a GPU past its budget made WDDM
+  page VRAM (steps 3–6x slower, suddenly). If it reappears, try
+  `--vram-reserve 900`: if that fixes it, something is allocated outside the
+  plan.
 - **KV in RAM** needs an `alloc` that allows RAM and cache rows that
   are multiples of 4 bytes. A "device" buffer can then be mapped RAM
   (`DeviceBuffer::in_ram`), which is why memory copies use
   `cudaMemcpyDefault`.
+- **`--vram-reserve`** unset is 384 MiB a GPU while planning. Once all a
+  request needs is allocated, `spare_vram.rs` measures what is free and fills
+  it with experts that would stay in RAM, down to the reserve, or to 128 MiB
+  on a GPU no desktop draws on (`QUIET_RESERVE`). The scratch rows only wide
+  prompt batches use lend their VRAM as well, given back before a pass needs
+  them (`scratch_guard`). `AIRUN_NO_SPARE_SLOTS=1` leaves all of it alone.
 - Not counted by the plan: the CUDA context (~140 MiB), the prompt kernels'
   lazy scratch. `split_ffn` leaves `SPLIT_SLACK` on top of
   `--vram-reserve`. cudaMalloc rounds allocations of 1 MiB or more up to
@@ -676,20 +742,28 @@ Every one of these has already produced a wrong conclusion here.
   reads per 512-token chunk (`AIRUN_NO_PLE_ADVICE=1` restores that). Cold,
   prefill then follows the drive's random reads (a SATA SSD tops out at ~10k
   a second, ~750 tok/s). Gathers of up to `PLE_READ_ROWS` (256: a decode
-  step, a verify, batched rows) are positional reads on `PLE_READ_THREADS`
-  (64) handles instead: on a DRAM-less NVMe 64 rows cost ~0.8 ms of every
-  4-row step (GPU idle), 128 rows of a batched verify ~1.35 (~1.7 through the
-  mapping). When free RAM holds the table besides
-  `--ram-reserve`, `PleTable::warm` copies it into the process's memory in
-  the background after load and gathers read the copied prefix
-  (`AIRUN_NO_PLE_WARM=1` skips it). While requests run it reads 256 KiB at a
-  time and rests three times as long: at full speed it kept the drive busy and
-  each token's rows waited (Flash-Next on a SATA SSD: ~29 tok/s during the
-  copy, ~53 with the rests). Free RAM (`disk::available_ram`) is the
-  tightest cgroup v2 `memory.max` headroom on the way up, not just
-  MemAvailable, so a container's limit is respected. Every VRAM allocation
-  still counts against the commit limit on WDDM: a small page file can fail a
-  load with free RAM.
+  step, a verify, batched rows) are positional reads instead: on Linux their
+  pages are asked for all together first, on Windows `PLE_READ_THREADS` (64)
+  handles read at once (`AIRUN_PLE_MAP=1`: through the mapping).
+  - `PleTable::warm` brings the table into RAM in the background after load.
+    When the free RAM holds it besides `--ram-reserve` it is copied into the
+    process's memory, and gathers read the copied prefix. Where only most of it
+    fits, Linux keeps it in the system's file cache instead: what the load
+    left there of the weights goes first (else its pages are the ones
+    evicted), 1.5 GiB stay untouched for other programs, and `keep_cached`
+    reads back what they took once there is room again.
+    `AIRUN_NO_PLE_WARM=1` skips all of it.
+  - While requests run it reads 256 KiB at a time and rests three times as
+    long: at full speed it kept the drive busy and each token's rows waited
+    (Flash-Next on a SATA SSD: ~29 tok/s during the copy, ~53 with the rests).
+  - The rows a drive still has to give come late when it dozed off between two
+    steps (SATA link power management: ~20 ms). `drive_awake.rs` reads a page
+    past the file cache every 50 ms while rows are wanted
+    (`AIRUN_NO_DRIVE_AWAKE=1`).
+- Free RAM (`disk::available_ram`) is the tightest cgroup v2 `memory.max`
+  headroom on the way up, not just MemAvailable, so a container's limit is
+  respected. Every VRAM allocation still counts against the commit limit on
+  WDDM: a small page file can fail a load with free RAM.
 
 ---
 
@@ -705,7 +779,8 @@ Every one of these has already produced a wrong conclusion here.
   shared memory: 35B-A3B at 262k q8_0 on 8 GB, 25 instead of 55 tok/s).
   A context too large even so is halved until the active experts fit, and
   the planner shrinks to the same size. With `--parallel`, slots are sized
-  as if slots 1.. had their caches in RAM, and the planner spills them
+  as if slots 1.. had their caches in RAM (`other_slots_kv`; without that a
+  pool of experts found no room on the first GPU), and the planner spills them
   (`kv_spill_order`) to fit: a pass reads a cache only as far as it is
   filled, a missing expert every pass (35B-A3B at `--parallel 4 -c 248144`
   q4_0: 168 -> 218 of 256 experts, a 17k-token prompt 495 -> 960 tok/s, slot
@@ -750,6 +825,9 @@ Every one of these has already produced a wrong conclusion here.
   mailbox counter with a plain volatile increment: atomics on host-mapped
   memory need PCIe atomics. If the CPU answers late
   (50 ms), the GPU takes them back over PCIe; the generation must not abort.
+  A request the leader cannot serve is a bug and does end it, with the reason:
+  whatever reads a pass's results calls `Runtime::experts_ok` (the pool's too),
+  and the conversation's caches are emptied (`forget_slot`).
   `AIRUN_MOE_CPU=0` turns it off (prompt batches included). A layer
   qualifies only when all three expert tensors have a CPU kernel
   (`moe_expert_type`, `moe_block`);
@@ -824,52 +902,73 @@ Every one of these has already produced a wrong conclusion here.
   GPU's top 64, ~0.01) plus the next step's first launch. The token must
   reach the host before the PLE layer (its rows are hashed and read there),
   so a greedy-style chain of sampled steps would not hide it.
-- **Adaptive residency:** `rebalance_experts` every 8 steps (also after every
-  MTP verify) reads the routing counts and chooses the swaps; `run_swaps`
-  runs an eighth of them after each step's launches, so on two GPUs each
-  share hides in the time the first waits for the second's layers (all at
-  once held every 8th token back ~12 ms on Flash-Next). Swaps are batched
-  (`SwapBatch`): each hot/cold pair is exchanged in place by one
-  `moe_swap_jobs` launch, the GPU reading the host expert and writing the
-  evicted one back over the same mapped pages, both PCIe directions at once
-  (the old three phases through a stage area went one direction at a time).
-  4 blocks: fewer outstanding requests move more (`pcie_bench`
-  `swap_bandwidth`). A cold slot in a KV loan, or an expert stride not a
-  multiple of 16, falls back to the staged copy. A GPU with a host link below
-  8 GB/s and under half the best GPU's (`slow_links`) gets only whole layers
-  with every expert in VRAM, as many as the planner's own budget takes
-  (`WHOLE_LAYER_SLACK` each): the 1/16 margin of the GPUs that hold expert
-  slots left one layer's worth of its VRAM unused. With only the absolute
-  threshold, a 5060 Ti on PCIe 3.0 x8 (~6.5 GB/s) beside a 3060 on x1 (~0.8)
-  made neither slow, and the 3060's layers read their missing experts at 0.8
-  GB/s every prompt pass (Qwen4-35B-A3B `--parallel 4 -c 248144`: a 17k-token prompt 965 -> 1633
-  tok/s, 4 streams ~113 -> ~133 tok/s). A routing profile
-  (`expert_profile.rs`) seeds residency at load. A swap needs a lead of
-  `SWAP_MARGIN` (4 routings) and to pay its own time (below). Layers whose
-  misses the CPU computes once needed a lead of 16: with 512 experts and 10
-  active a score averages ~1.6, so almost nothing moved, and Flash-Next found
-  ~55% of its routings in VRAM instead of ~72% (replayed routing windows);
-  Qwen4-35B-A3B on one GPU runs level with either, `--draft 3` included.
-  Prompt passes (`step` over `MOE_CPU_TOKENS` tokens, `step_layered`,
-  `prefill_image`) feed the profile and the hit rate but not the scores
-  (`CountFlush`: `counts` copied out around each prompt pass without a
-  wait, so prompt chunks still overlap across GPUs; a window of prompt
-  passes alone does not decay the scores). A prompt routes unlike its reply,
-  and its hundreds of routings an expert outweighed the decode's for dozens
-  of rebalances: after 2.5k tokens of code the first decode windows chose
-  ~900 swaps. A swap must also win back its time: the hot expert's lead
-  times a miss's cost (the CPU's measured `miss_ns` where it serves the
-  layer, else the expert's copy at the link's speed) at least the swap's
-  time (expert bytes at the speed `run_swaps` measures with events,
-  starting from `loader::h2d_gbps`); the same bound gates `loan_fill`. On a
-  PCIe x1 link (a swap ~2.5 ms, a CPU miss ~25 us) this all but stops the
-  decode's swaps; on x8 the margins stay the tighter bound. Together:
-  2.5k-token code prompt, one 5060 Ti, decode on x1 ~25 -> ~90 tok/s.
-  `AIRUN_PROMPT_SCORES=1` and `AIRUN_NO_SWAP_COST=1` restore each half.
+- **Adaptive residency** (`expert_moves.rs`): after every decode pass the
+  routing counts come back without a wait, and each layer may trade its most
+  used RAM expert for its least used resident one. A layer keeps a slot or two
+  empty on both sides (`AIRUN_EXPERT_SPARES`, 0 leaves the experts where the
+  load put them), so a trade is two copies into places nothing reads
+  (`moe_move_kernel`, 4 blocks on a stream of its own; more read PCIe
+  slower). The next pass does not wait for them: its layers use both experts
+  where they were until the kernel that lists a layer's experts sees the move
+  landed and turns the tables over. The scores follow about the last 80
+  tokens; a move needs a lead of one routing where the CPU computes the
+  misses, two where they cross the link, and all of them together may keep
+  the link busy for 60% of the time between passes, at its measured speed: on
+  a PCIe x1 link that all but stops them.
+  Prompt passes feed the routing profile and the hit rate but not the scores
+  (`CountFlush`): a prompt routes unlike its reply, and its hundreds of
+  routings an expert outweighed the decode's for dozens of moves.
+  A routing profile (`expert_profile.rs`) seeds residency at load, and deals
+  the slots out to the layers by how far each one's routing spreads
+  (`deal_slots`).
+- **A GPU behind a slow host link** (below 8 GB/s and under half the best
+  GPU's, `slow_links`) reads no experts across it. With two GPUs, the second
+  one slow, it becomes a **pool of experts** (`loader::plan_pool`,
+  `expert_pool.rs`, `pool.cu`; `AIRUN_EXPERT_POOL=0` turns it off): the first
+  GPU runs every layer, the pool holds the output head, the MTP head and the
+  experts of every layer that are routed to the most after the first GPU's,
+  and computes its share of each layer while the first computes the rest.
+  Only a pass's rows cross the link. Before, it took whole layers, and the
+  GPUs took turns on every decode pass.
+  - A pass of up to 15 tokens goes through a mailbox in host memory: the
+    pool's part of all layers is queued at once, as graphs, and its kernels
+    wait there for each layer's rows; the first GPU's wait for the answers.
+    Those go as 10-bit lines (`lines.cuh`), each piece marked with its number,
+    so there is nothing to wait for but the piece itself. `pool_awake_kernel`
+    keeps the link from going to sleep between two layers.
+  - A prompt batch goes in parts by asynchronous copies as halves
+    (`pool_prompt.rs`): while one comes back the next is computed and a third
+    goes in. A prompt that runs layer by layer does not wait at all: the
+    answers are added before the batch's next layer.
+  - Between two layers the pool reads the experts it will probably be asked
+    for into its L2 cache (`pool_ahead.rs`: the next layer's router, as int8,
+    applied to the rows it was just sent; `AIRUN_NO_POOL_AHEAD=1`). Only what
+    is read early depends on the guess, no result does.
+  - In a speculative verify it also searches the QSA indexes in a copy of the
+    active conversation's keys (`index_share.rs`, `AIRUN_NO_INDEX_SHARE=1`;
+    from 2 MiB of keys a layer) and multiplies the n-gram block's two matrices
+    (`ple_share.rs`, `AIRUN_NO_PLE_SHARE=1`). Same kernels, same numbers.
+  With more GPUs, or experts its kernels do not take, a slow GPU gets only
+  whole layers with every expert in VRAM, as many as the planner's own budget
+  takes (`WHOLE_LAYER_SLACK` each).
+- **Passes of a few tokens with experts in several places** (`moe_few.rs`,
+  `moe_few.cu`; up to 8 tokens, `AIRUN_NO_MOE_FEW=1`): the rows leave for the
+  CPU and the pool beside the router's product, before the experts are known;
+  once they are, each side computes its own at the same time and the sums meet
+  in the add to the residual. The routed slots are grouped by expert, so one
+  that several tokens of a verify take is read and decoded once, and the
+  shared expert rides in the same kernels. While the first GPU waits for the
+  others it reads the next layer's matrices into its L2 cache
+  (`l2_ahead.rs`, caches of 16 MiB and up, `AIRUN_NO_L2_AHEAD=1`).
+- **The CPU decodes ahead** (`cpu/ahead.rs`, `AIRUN_NO_CPU_AHEAD=1`): between
+  two requests its threads guess the next layer's experts (its router on the
+  rows of this one) and look their weights up, each a part that fits its own
+  caches. Results are the same to the bit whatever was ready. The expert
+  kernels use AVX-VNNI where the CPU has it (`AIRUN_NO_VNNI=1`).
 - **KV lent to experts** (`kv_loan.rs`): KV rows a short conversation has not
-  reached hold copies of hot experts, given back before any KV write reaches
-  them (`kv_loan_guard`). Off with `--parallel` > 1, KV in RAM, QSA, or
-  `AIRUN_NO_KV_LOAN=1`.
+  reached, and the QSA keys' rows with them, hold copies of hot experts, given
+  back before any write reaches them (`kv_loan_guard`). Off with `--parallel`
+  > 1, KV in RAM, or `AIRUN_NO_KV_LOAN=1`.
 - **Streamed from the file** (`--expert-cache N`, `AIRUN_EXPERTS=stream`, or
   forced by disk offload): parallel positional reads (through mmap they
   arrived at queue-depth 1). Batches of 16+ run expert-major in waves of as
@@ -911,9 +1010,10 @@ Every one of these has already produced a wrong conclusion here.
   the gate's per-expert and global scales and up's global scale before the
   SwiGLU); through the fp16 grouped kernels they took ~7 of ~23 ms a layer
   of a 2048-token chunk.
-- **MTP with experts in RAM loses** (each verified token wakes its own
-  experts), so MoE drafts by default only when the model fits whole
-  (`MOE_DEFAULT_DRAFT` = 2).
+- **MTP with experts in RAM** pays where the CPU or a pool computes them: the
+  tokens of a verify share about a third of their experts and the rest cost
+  RAM bandwidth, not PCIe. It lost while each of them crossed the link, and
+  still does with `AIRUN_MOE_CPU=0` or `--expert-cache`.
 - With experts in RAM and batches of 2–15, the text is not deterministic
   across runs (sum order depends on residency); `AIRUN_MOE_OVERLAP=0` makes
   it so.
@@ -934,8 +1034,8 @@ Every one of these has already produced a wrong conclusion here.
   stream s is `eh_proj [enorm(e) | hnorm(R)_s]`, with `hnorm` one RMS over
   all the streams of the main model's residual R (x before the final mix;
   `AIRUN_MTP_HNORM_STREAM=1` norms per stream, as llama.cpp does: same
-  acceptance), then the block (dense attention, MoE) and `nextn.hc_head_*`
-  before the shared output. The next step reads the block's streams
+  acceptance), then the block (attention, sparse where the head's file has an
+  index, and MoE) and `nextn.hc_head_*` before the shared output. The next step reads the block's streams
   (`hidden_rows`). The embedding half comes first in `eh_proj`; the other
   order accepts nothing. The verify leaves the PLE convolution history alone
   and the commit advances it over the accepted rows (`Spec::ple_stash`,
@@ -954,50 +1054,56 @@ Every one of these has already produced a wrong conclusion here.
   rounding can cost an accepted draft, never a wrong token.
 - The head is block `n_run_layers()` (`block_count` counts it), or a separate
   `mtp-*.gguf` (`--mtp`). The verify runs the delta-net without writing state
-  (`DeltaStash`) and `commit` pushes only the accepted tokens
-  (`test_delta_defer` requires bit equality): the delta rule over them, and
-  each convolution's history straight from the stashed raw rows
-  (`conv_state_push`; re-running the convolution in place over a copy of
-  them, its outputs dropped, cost 20–45 µs a layer, ~1 ms a step on
-  Qwen4-35B-A3B). The verify replays per GPU in
-  the decode step's pieces (`ShardedVerifyGraph`, one GPU included; as one
-  graph a GPU, the first waited ~3.4 ms of every verify for the host to submit
-  all of it; `AIRUN_NO_VERIFY_SHARD_GRAPHS=1` issues a split verify launch by
-  launch). The advance (MTP absorb, the chained drafts, the picks) is one
-  graph on the output GPU; while it drafts, the host reads the next verify's
-  PLE rows (`ple_read_ahead`: the main model's token at once, each draft but
-  the last as the graph copies it out), so the verify reads only the last
-  draft's (~1.5% of a step on new text, `AIRUN_NO_PLE_AHEAD=1`). The commit
-  is a graph per GPU on its own stream, queued after the advance (the drafts
-  do not read it): the other GPUs' beside the drafts, the output GPU's
-  behind them. The host goes on once the last draft's copy lands, so that
-  draft's PLE rows are read while the commit and the verify's first layer
-  run. Queued first, the commit held the drafts back: ~0.15–0.25 ms a step
-  over two GPUs, and on one GPU the last PLE read came the whole commit
-  later.
-- **With temperature** (`Sampler::sample_draft`): the draft is accepted with
-  the probability the sampling chain gives it, else the token comes from the
-  distribution without it. Mirostat has no MTP.
-- **Draft length is tuned live** (`DraftTuner`): `--draft N` is the most;
-  each step's wall time per length and each draft position's acceptance
-  (given the ones before it) are running averages, and every 16 steps the
-  length moves by one when the other promises 3% more tokens per ms. A length
-  unmeasured, or not for 512 steps (`STALE`), is costed from its nearest
-  measured one, optimistically so it gets tried: a longer one at +5% a
-  draft, a shorter one at its share of the verify's tokens (a MoE with
-  experts in RAM pays nearly that share per draft; with only the +5% the
-  tuner never tried 3 from 4), its deeper positions as likely as the last
-  measured one. A step counts at most 1.5x its length's mean (`SPIKE`): one
-  step that also rebalanced experts or met another request's prompt left the
-  tuner on 1 draft for the rest of a reply. The first two steps at a new
-  length capture graphs and are not timed. The verify and
-  advance graphs are kept per length (`Spec::parked`). 27B, two 5060 Ti,
-  `--draft 6`: code 76.6 → 80.4 tok/s (settles at 5); chat and a story over
-  6 seeds 53.0 against 51.6 at a fixed 4. A position not reached keeps its
-  rate (decay 0.995 a step) so the tuner does not re-probe every few steps.
-  The loader's "--draft too high" note shows only with a fixed length.
-  `AIRUN_DRAFT_FIXED=1` always drafts N; `AIRUN_DRAFT_TRACE=1` prints each
-  decision.
+  (`DeltaStash`) and only the accepted tokens reach it (`test_delta_defer`
+  requires bit equality): the delta rule over them, and each convolution's
+  history straight from the stashed raw rows (`conv_state_push`; re-running
+  the convolution in place over a copy of them, its outputs dropped, cost
+  20–45 µs a layer, ~1 ms a step on Qwen4-35B-A3B).
+- **A step** is a verify, the choice of what it accepts, the drafts, and the
+  commit of the accepted tokens:
+  - The verify replays per GPU in the decode step's pieces
+    (`ShardedVerifyGraph`, one GPU included; as one graph a GPU, the first
+    waited ~3.4 ms of every verify for the host to submit all of it;
+    `AIRUN_NO_VERIFY_SHARD_GRAPHS=1` issues a split verify launch by launch).
+  - Drafts run on the GPU of the output head, a graph for the first (it also
+    takes the head over the accepted tokens) and one for each later one: a
+    draft reads its token and its hidden where the one before left them and
+    lands in host memory, where the next is decided on. While they run, the
+    host has the next verify's PLE rows read (`ple_ask`), so the verify waits
+    only for the last draft's (`AIRUN_NO_PLE_AHEAD=1`).
+  - The commit is a graph per GPU on its own stream, queued behind the drafts
+    on their GPU and beside them on the others: ahead of them it held them
+    back 0.15–0.25 ms a step.
+- **Delta-net states take accepted tokens late** (`delta_late.rs`,
+  `AIRUN_NO_LATE_STATES=1`): a token's update is of rank one but rewrites the
+  whole matrix, 226 MB a step over Flash-Next's 36 layers. The updates wait in
+  a ring a layer, the next verify counts them in as if their tokens were its
+  own first ones (`delta_verify_kernel`), and they are written when many have
+  come together, if possible while their GPU waits for drafts. Only between
+  the verifies of one reply: whatever else touches a state goes through
+  `late_settle` first.
+- **The output head on two GPUs** (`head_share.rs`, `AIRUN_NO_HEAD_SHARE=1`):
+  where one GPU runs every layer and another holds the head, the first scores
+  the last rows of the matrix from a copy, each GPU sends its best candidates
+  and the host merges them. The other GPU scores the drafts' vocabulary first,
+  and the next drafts start on the strength of that (`head_preview`,
+  `AIRUN_NO_HEAD_PREVIEW=1`): when the whole vocabulary then says otherwise
+  they are dropped, the same random numbers are used again and nothing of the
+  guess has left the step.
+- **With temperature** (`Sampler::sample_draft`): drafts are drawn from the
+  head's own distribution under the request's sampling settings (its 32 best
+  tokens, `draft_draw`), and one is accepted with the probability min(1, p/q);
+  otherwise the token comes from what p has left over q. The text keeps the
+  sampler's distribution exactly, and more drafts are accepted than with the
+  head's best token each time (`AIRUN_DRAFT_BEST=1`). Mirostat has no MTP.
+- **How far a step drafts is decided draft by draft** (`draft_pace.rs`):
+  `--draft N` is the most. The head's probability of a draft, read by how often
+  drafts it was that sure of were taken lately, gives the chance that all so
+  far are; what a draft costs comes from the times of steps of different
+  lengths. Another one is made while the token it may add is worth more than
+  the time. `AIRUN_DRAFT_FIXED=1` always drafts N, and only then the loader's
+  "--draft too high" note shows; `AIRUN_SPEC_TIMING=1` prints what was learned
+  after each reply.
 - **Sampling from candidates** (`Sampler::sample_sparse`,
   `ops::topk_rows`): the verify's rows go to the host as their best 64
   logits, not whole (5 x 248k floats were ~7.6 ms a step on the 27B, its head
@@ -1015,17 +1121,19 @@ Every one of these has already produced a wrong conclusion here.
   whole logits were ~3.6 ms of a ~24 ms step.
 - The text follows normal decoding but is not guaranteed identical (near-ties
   in the multi-token kernels).
-- The draft's argmax covers the first 65536 rows of the head
-  (`DEFAULT_DRAFT_VOCAB` in spec.rs). On a 248k vocabulary every draft read
-  the whole head, about a fifth of a 27B IQ2_M verify step. 64k rows kept the
-  acceptance on code, but on chat replies (22% against 34% with the whole
-  head) most missed drafts were tokens past the prefix. `DraftExtra` adds up
-  to 8192 rows (`AIRUN_DRAFT_EXTRA`, 0 off) for the tokens past it that the
-  server has seen in prompts and replies, scored after the prefix
-  (`argmax_map` renames the pick), and saves them with the profiles
-  (`<model>-<size>.draft`, `AIRUN_DRAFT_PROFILE=<path>|off`). Warm, chat
-  replies went 53 → 69 tok/s. `AIRUN_DRAFT_VOCAB=K` sets the prefix, and 0
-  means the whole vocabulary.
+- **A draft chooses among part of the vocabulary** (`draft_words.rs`): the
+  whole 248k-row head costs more to read than the rest of a draft. It scores
+  the first 16384 rows (the earliest merges, roughly the most frequent
+  tokens) and up to 8192 learned ones after them: tokens past the prefix that
+  the server met in prompts and replies, or that came within 7.6 logits of
+  the best in some verify. The last ones are what makes it work for a text
+  unlike the ones before: of a Portuguese reply's tokens a third lie past the
+  first 24k rows, and 4% could not be drafted. A word's row goes to another
+  once it was not met for a while. They are saved with the profiles
+  (`<model>-<size>.draft`, `AIRUN_DRAFT_PROFILE=<path>|off`).
+  `AIRUN_DRAFT_VOCAB=K` sets the prefix (0: the whole vocabulary) and
+  `AIRUN_DRAFT_EXTRA=N` the learned rows; without those, and in batched
+  steps, the prefix is 65536.
 
 ### `serve`
 
@@ -1287,26 +1395,54 @@ Measured; do not repeat without a new reason.
 - Holding `matvec_q6k_wide_kernel`'s 4-token variant to 96 registers with
   `__launch_bounds__` minimum blocks: its accumulators spill to the stack and
   it ran ~20x slower.
-- Longer drafts than 4–5 (acceptance falls, the multi-token kernel takes 8).
-- MTP with MoE experts in RAM.
+- Longer drafts than 4–5 on dense models (acceptance falls, the multi-token
+  kernel takes 8).
+- A draft length set once per some steps from measured step times: it learned
+  too slowly for a text whose passages differ; `draft_pace.rs` decides draft
+  by draft.
+- Reshaping the head's distribution (a temperature of its own, sharper or
+  flatter) before drafts are drawn; two drafts for one position (a tree):
+  neither accepted enough more to pay for its rows.
+- Drafts looked up in the text so far (n-gram matches), for free text: too few
+  matches; not measured on code or edits.
+- A smaller projection of the head as an index over its rows, to pick the ones
+  a draft scores: more to read than the learned words.
 - A raised CPU spin wait (`AIRUN_CPU_SPIN_US`): spinning threads starve the
   thread driving the GPU.
 - Unpinned memory for the expert RAM tier (page file); VRAM expert slots
   evicted by count instead of recency; more VRAM slots via a smaller reserve.
 - Rebalancing less often (hit rate falls more than swaps cost).
-- Expert swaps beside decode (host copies on a side stream, a VRAM exchange
-  at the step boundary, the evicted expert parked in the stage area): the
-  copies contend for the DDR5 the CPU experts read; no gain on Flash-Next.
-  (`run_swaps` runs its share after the step, when the CPU is idle.)
+- Copying the experts it guesses from RAM to VRAM before the routing is
+  known; predicting them by the token's id alone; bringing the CPU's experts
+  into its caches without decoding them; huge pages for the experts in RAM;
+  prefetch instructions inside the CPU's expert kernels.
+- For the pool of experts: the most used experts on both GPUs, or every expert
+  split in two halves (the slow link's round trip stays, for less work);
+  scores for the moves mixed with a long memory; dealing slots by what the
+  CPU is expected to have too much of.
+- Work of the first GPU moved to the pool's: the gates of the attention's
+  output, part of the q/k/v product or of the attention's output. Each needs
+  an answer within the layer, over the slow link.
+- The routing gate, or the shared expert, as launches of their own beside the
+  other experts, on the same stream or one of high priority: a launch more
+  costs what the overlap saves.
+- Reading matrices ahead into the L2 cache with prefetch instructions, with an
+  extra kernel beside a busy GPU's own, or with a kernel resident for the
+  whole pass. It pays where a kernel has to wait anyway (`l2_ahead.rs`,
+  `pool_ahead.rs`).
+- Fences or flags per line for rows in host memory: a mark inside each
+  16-byte piece needs neither (`lines.cuh`).
+- Conditional graph nodes to end a chain of drafts on the GPU: they cost more
+  than the host's decision between two graphs.
 - More blocks for the expert exchange (16 blocks 7.9 GB/s each way, 32+ 6.3,
   1–8 about 11); AVX2 gathers for the IQ codebooks in the CPU expert kernels
   (scalar loads 4–10% faster).
 - Layer-by-layer prefill with layers only in pinned RAM (loses the GPU
   overlap; kept only with layers on disk or a single GPU).
-- Warming the PLE table through the OS file cache (sequential reads, even
-  each chunk read twice to make it active): its pages went before the cache
-  of the weights already in VRAM and the table stalled at ~35% cached. The
-  copy in process memory (`PleTable::warm`) replaced it.
+- Warming the PLE table through the OS file cache without dropping the pages
+  of the weights already in VRAM first: the table's went before theirs and it
+  stalled at ~35% cached. The same with the system's own read-ahead, which
+  took a page of the table for each one it read.
 - `--parallel` rows graphs captured in pieces per shard (like the verify's)
   instead of one per shard: no gain outside nsys, which inflates launches.
 - `--parallel` prefill parts sized from a least-squares fixed + per-token
@@ -1318,12 +1454,14 @@ Measured; do not repeat without a new reason.
   `disk_bench small_random_reads`.
 
 **Open levers:** a 3-bit weight format and a block drafter (the two big
-jumps); mixed gate/up types in the MoE kernels; the PCIe wait for experts in RAM; wide-load q8_0 KV dequant in
-attention; Q6_K's split k16 MMAs; automatic `-b` for streamed experts;
-admission of several prefills at once in `--parallel`; a learned draft
-vocabulary; the CPU-vs-copy choice for RAM layers ignores the weight type and
-the link's bandwidth; a model that fits only the slower GPU should be weighed
-against splitting.
+jumps); the launches of a one-token draft, whose latencies are a third of it;
+mixed gate/up types in the MoE kernels; pool experts that follow the text (its
+experts stay where the load put them); KV loans with several slots; wide-load
+q8_0 KV dequant in attention; Q6_K's split k16 MMAs; automatic `-b` for
+streamed experts; admission of several prefills at once in `--parallel`; the
+CPU-vs-copy choice for RAM layers ignores the weight type and the link's
+bandwidth; a model that fits only the slower GPU should be weighed against
+splitting.
 
 ---
 

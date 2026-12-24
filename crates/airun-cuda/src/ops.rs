@@ -28,16 +28,26 @@ unsafe extern "C" {
         k: i32, n_rows: i32, n_tokens: i32, stream: ffi::Stream) -> Status;
     fn airun_nvfp4_sanitize(w: *mut c_void, n_blocks: i64, stream: ffi::Stream) -> Status;
     fn airun_copy_to_mapped(dst: *mut c_void, src: *const c_void, bytes: u64, stream: ffi::Stream) -> Status;
+    fn airun_draft_post(from_host: *mut c_void, from: *const c_void, n: i32, pick_host: *mut c_void, pick: *const c_void,
+        position: *mut c_void, stream: ffi::Stream) -> Status;
+    fn airun_copy_rows(dst: *mut c_void, src: *const c_void, row_bytes: u64, map: *mut c_void, to: *const i32,
+        from: *const i32, count: i32, stream: ffi::Stream) -> Status;
+    fn airun_copy_words(dst: *mut c_void, dpitch: i32, src: *const c_void, spitch: i32, width: i32, rows: i32,
+        stream: ffi::Stream) -> Status;
     fn airun_argmax(x: *const c_void, n: i32, out: *mut c_void, scratch: *mut c_void,
         bump: *mut c_void, stream: ffi::Stream) -> Status;
     fn airun_argmax_map(x: *const c_void, n: i32, out: *mut c_void, scratch: *mut c_void,
         map: *const c_void, base: i32, stream: ffi::Stream) -> Status;
     fn airun_topk_scratch(rows: i32, n: i32, k: i32) -> i64;
     fn airun_topk_rows(x: *const c_void, rows: i32, n: i32, k: i32, out: *mut c_void, scratch: *mut c_void,
-        stream: ffi::Stream) -> Status;    fn airun_add_rmsnorm(out: *mut c_void, x: *mut c_void, b: *const c_void, weight: *const c_void,
+        stream: ffi::Stream) -> Status;
+    #[allow(clippy::too_many_arguments)]
+    fn airun_draft_draw(x: *const c_void, n: i32, k: i32, draw: *const c_void, u: *const c_void, map: *const c_void,
+        base: i32, pick: *mut c_void, q: *mut c_void, scratch: *mut c_void, stream: ffi::Stream) -> Status;
+    fn airun_add_rmsnorm(out: *mut c_void, x: *mut c_void, b: *const c_void, weight: *const c_void,
         n: i32, rows: i32, eps: f32, stream: ffi::Stream) -> Status;
     #[allow(clippy::too_many_arguments)]
-    fn airun_qk_norm_rope_store(q: *mut c_void, k: *const c_void, v: *const c_void,
+    fn airun_qk_norm_rope_store(q: *mut c_void, q_from: *const c_void, q_step: i32, k: *const c_void, v: *const c_void,
         q_norm: *const c_void, k_norm: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
         positions: *const c_void, n_tokens: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32,
         max_seq: i32, eps: f32, rope_dim: i32, rope: RopeParams,
@@ -91,6 +101,8 @@ unsafe extern "C" {
         stream: ffi::Stream,
     ) -> Status;
 
+
+
     fn airun_quantize_act(
         x: *const c_void,
         out: *mut c_void,
@@ -112,7 +124,9 @@ unsafe extern "C" {
         w: *const *const c_void,
         y: *const *mut c_void,
         n_rows: *const i32,
+        runs: *const i32,
         count: i32,
+        stride: i32,
         xq: *const c_void,
         k: i32,
         n_tokens: i32,
@@ -264,6 +278,12 @@ mod nocuda {
 /// `airun_gguf::GgmlType` by id without a translation table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelType(pub i32);
+
+/// The type of the matrices [`matvec_q6k_group`] takes.
+pub const Q6_K: KernelType = KernelType(14);
+
+/// Bytes of 32 activations as [`quantize_act`] leaves them.
+pub const Q8_BLOCK: usize = 36;
 
 impl KernelType {
     /// Type ids the kernels have a compiled decoder for.
@@ -851,12 +871,15 @@ pub fn matvec_q6k_group_takes(w: &[*const c_void], n_rows: &[usize], xq: *const 
 
 /// `y[i] = w[i] . x` for several Q6_K matrices of the same width against the
 /// same quantized activations ([`quantize_act`]), in one launch: the
-/// per-matrix results are [`matvec_q8`]'s. Check [`matvec_q6k_group_takes`]
-/// first.
+/// per-matrix results are [`matvec_q8`]'s. A matrix may be interleaved with
+/// another: `runs[i]` of its rows, then as many of the other's (0: its rows
+/// follow each other). `stride`: floats from one token's results to the next's,
+/// so that two matrices' can form one row; 0: each matrix's number of rows.
+/// Check [`matvec_q6k_group_takes`] first.
 #[allow(clippy::too_many_arguments)]
-pub fn matvec_q6k_group(w: &[*const c_void], y: &[*mut c_void], n_rows: &[usize], xq: *const c_void, k: usize,
-    n_tokens: usize, row_bytes: usize, stream: &Stream) -> Result<()> {
-    if w.len() != y.len() || w.len() != n_rows.len() {
+pub fn matvec_q6k_group(w: &[*const c_void], y: &[*mut c_void], n_rows: &[usize], runs: &[usize], stride: usize,
+    xq: *const c_void, k: usize, n_tokens: usize, row_bytes: usize, stream: &Stream) -> Result<()> {
+    if w.len() != y.len() || w.len() != n_rows.len() || w.len() != runs.len() {
         return Err(bad_arg(format!("matvec_q6k_group got {} matrices, {} outputs and {} row counts; this is a bug",
             w.len(), y.len(), n_rows.len())));
     }
@@ -866,12 +889,13 @@ pub fn matvec_q6k_group(w: &[*const c_void], y: &[*mut c_void], n_rows: &[usize]
     #[cfg(airun_cuda)]
     {
         let rows: Vec<i32> = n_rows.iter().map(|&r| r as i32).collect();
-        // SAFETY: each w[i] is a device matrix of n_rows[i] rows of row_bytes,
-        // each y[i] holds n_tokens * n_rows[i] floats, xq n_tokens * k / 32
-        // blocks; the arrays are read at launch.
+        let runs: Vec<i32> = runs.iter().map(|&r| r as i32).collect();
+        // SAFETY: each w[i] is a device matrix of n_rows[i] rows of row_bytes
+        // (those of its runs), each y[i] holds n_tokens * n_rows[i] floats, xq
+        // n_tokens * k / 32 blocks; the arrays are read at launch.
         unsafe {
-            ffi::check(airun_matvec_q6k_group(w.as_ptr(), y.as_ptr(), rows.as_ptr(), w.len() as i32, xq, k as i32,
-                n_tokens as i32, row_bytes as u64, stream.raw()))
+            ffi::check(airun_matvec_q6k_group(w.as_ptr(), y.as_ptr(), rows.as_ptr(), runs.as_ptr(), w.len() as i32,
+                stride as i32, xq, k as i32, n_tokens as i32, row_bytes as u64, stream.raw()))
         }
     }
     #[cfg(not(airun_cuda))]
@@ -952,6 +976,58 @@ pub fn copy_2d(dst: *mut c_void, dpitch: usize, src: *const c_void, spitch: usiz
     ffi::check(unsafe {
         ffi::airun_memcpy2d_d2d(dst, dpitch as u64, src, spitch as u64, width as u64, rows as u64, stream.raw())
     })
+}
+
+/// A draft to the host, into mapped memory: the `n` words at `from` it was
+/// drawn from (none: 0), then its token, for which the host may poll
+/// `pick_host`. `position` (or null) goes up by one after it.
+pub fn draft_post(from_host: *mut c_void, from: *const c_void, n: usize, pick_host: *mut c_void, pick: *const c_void,
+    position: *mut c_void, stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: from and from_host hold n words, the others one; the caller owns them until the stream's work is done.
+    unsafe { ffi::check(airun_draft_post(from_host, from, n as i32, pick_host, pick, position, stream.raw())) }
+    #[cfg(not(airun_cuda))]
+    { let _ = (from_host, from, n, pick_host, pick, position, stream); Err(CudaError::NotBuiltWithCuda) }
+}
+
+/// Most rows [`copy_rows`] takes in one launch.
+pub const ROW_COPIES: usize = 32;
+
+/// Row `from` of the matrix `src` into row `to` of `dst`, both of `row_bytes`
+/// a row, for each (to, from) of `pairs`, and `from` into the i32 `map[to]`.
+/// No two may go to the same row.
+pub fn copy_rows(dst: *mut c_void, src: *const c_void, row_bytes: usize, map: *mut c_void, pairs: &[(u32, u32)],
+    stream: &Stream) -> Result<()> {
+    if pairs.len() > ROW_COPIES {
+        return Err(bad_arg("copy_rows takes at most ROW_COPIES rows"));
+    }
+    #[cfg(airun_cuda)]
+    {
+        let (to, from): (Vec<i32>, Vec<i32>) = pairs.iter().map(|&(t, f)| (t as i32, f as i32)).unzip();
+        // SAFETY: the caller guarantees that both matrices and the map have
+        // these rows; the lists are read at launch.
+        unsafe {
+            ffi::check(airun_copy_rows(dst, src, row_bytes as u64, map, to.as_ptr(), from.as_ptr(), to.len() as i32,
+                stream.raw()))
+        }
+    }
+    #[cfg(not(airun_cuda))]
+    { let _ = (dst, src, row_bytes, map, stream); Err(CudaError::NotBuiltWithCuda) }
+}
+
+/// `rows` rows of `width` 32-bit words by a kernel, pitches in words too: from
+/// device or mapped host memory ([`crate::PinnedBuffer::device_ptr`]) into
+/// device memory. Inside a graph a small copy costs less this way than as the
+/// copy engine's ([`copy_2d`]).
+pub fn copy_words(dst: *mut c_void, dpitch: usize, src: *const c_void, spitch: usize, width: usize, rows: usize,
+    stream: &Stream) -> Result<()> {
+    #[cfg(airun_cuda)]
+    // SAFETY: the caller guarantees both regions hold `rows` rows at their pitches.
+    unsafe {
+        ffi::check(airun_copy_words(dst, dpitch as i32, src, spitch as i32, width as i32, rows as i32, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    { let _ = (dst, dpitch, src, spitch, width, rows, stream); Err(CudaError::NotBuiltWithCuda) }
 }
 
 /// RoPE frequency parameters, laid out as `airun_rope_params` in airun.cuh.
@@ -1306,6 +1382,31 @@ pub fn topk_rows(x: *const c_void, rows: usize, n: usize, k: usize, out: *mut c_
     #[cfg(not(airun_cuda))]
     { let _ = (x, out, scratch, stream); Err(CudaError::NotBuiltWithCuda) }
 }
+
+/// A draft's token from its `n` logits, and the distribution it was drawn
+/// from: `draw` holds [inverse temperature (0: greedy), top-p, min-p, top-k
+/// (0: all)] and `u` a uniform in [0, 1), both f32 on the device; `pick` gets
+/// one i32 and `q` the `k` best tokens' probabilities (0 past the cuts), then
+/// their ids as i32, then their probabilities at temperature 1 with nothing
+/// cut. `map` (or null) as in [`argmax_map`]. `scratch` holds
+/// [`topk_scratch`]`(1, n, k)` floats.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_draw(x: *const c_void, n: usize, k: usize, draw: *const c_void, u: *const c_void, map: *const c_void,
+                  base: usize, pick: *mut c_void, q: *mut c_void, scratch: *mut c_void, stream: &Stream) -> Result<()> {
+    if topk_scratch(1, n, k).is_none() || base > n || [draw, u].iter().any(|p| p.is_null())
+        || [pick, q, scratch].iter().any(|p| p.is_null()) {
+        return Err(bad_arg(format!("a draft drawn from the best {k} of {n} logits; this is a bug in the caller")));
+    }
+    #[cfg(airun_cuda)]
+    // SAFETY: x holds n floats, draw 4, u and pick one element, q 3 * k, map
+    // (if set) n - base i32s and scratch topk_scratch(1, n, k) floats: device
+    // memory the caller owns until the stream's work is done.
+    unsafe {
+        ffi::check(airun_draft_draw(x, n as i32, k as i32, draw, u, map, base as i32, pick, q, scratch, stream.raw()))
+    }
+    #[cfg(not(airun_cuda))]
+    { let _ = (x, map, stream); Err(CudaError::NotBuiltWithCuda) }
+}
 /// `x += b; out = rmsnorm(x) * weight`, per row of `n`: a residual add and the
 /// norm after it in one launch. Identical to [`add`] then [`rmsnorm`].
 #[allow(clippy::too_many_arguments)]
@@ -1321,9 +1422,10 @@ pub fn add_rmsnorm(out: *mut c_void, x: *mut c_void, b: *const c_void, weight: *
 /// The attention prologue in one launch: per-head RMSNorm of q and k (skipped
 /// when the weight is null), RoPE on both (unless `rope`is None), and k and v
 /// into the cache. Identical to [`rmsnorm`], [`rope`] and [`kv_store`] in turn.
-/// `rope` is (rope_dim, params, interleaved).
+/// `rope` is (rope_dim, params, interleaved). `from`: where q's heads come
+/// from and the floats from one's start to the next one's, when not q itself.
 #[allow(clippy::too_many_arguments)]
-pub fn qk_norm_rope_store(q: *mut c_void, k: *const c_void, v: *const c_void,
+pub fn qk_norm_rope_store(q: *mut c_void, from: Option<(*const c_void, usize)>, k: *const c_void, v: *const c_void,
     q_norm: *const c_void, k_norm: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
     positions: *const c_void, n_tokens: usize, n_heads: usize, n_kv_heads: usize,
     head_dim: usize, max_seq: usize, eps: f32, rope: Option<(usize, RopeParams, bool)>,
@@ -1332,19 +1434,20 @@ pub fn qk_norm_rope_store(q: *mut c_void, k: *const c_void, v: *const c_void,
         return Err(bad_arg(format!("the fused attention prologue needs head_dim divisible by 32, got {head_dim}")));
     }
     let (rope_dim, params, interleaved) = rope.unwrap_or((2, RopeParams::plain(1.0, 1.0), false));
+    let (q_from, q_step) = from.unwrap_or((q, head_dim));
     #[cfg(airun_cuda)]
     // SAFETY: q/k/v hold n_tokens rows of their head counts, the caches
     // n_kv_heads * max_seq rows in kv_type's format; positions outside
     // [0, max_seq) are skipped by the kernel.
     unsafe {
-        ffi::check(airun_qk_norm_rope_store(q, k, v, q_norm, k_norm, k_cache, v_cache, positions,
+        ffi::check(airun_qk_norm_rope_store(q, q_from, q_step as i32, k, v, q_norm, k_norm, k_cache, v_cache, positions,
             n_tokens as i32, n_heads as i32, n_kv_heads as i32, head_dim as i32, max_seq as i32,
             eps, rope_dim as i32, params, interleaved as i32, rope.is_some() as i32,
             kv_type.id(), stream.raw()))
     }
     #[cfg(not(airun_cuda))]
     {
-        let _ = (q, k, v, q_norm, k_norm, k_cache, v_cache, positions, n_tokens, n_heads,
+        let _ = (q_from, q_step, k, v, q_norm, k_norm, k_cache, v_cache, positions, n_tokens, n_heads,
             n_kv_heads, max_seq, eps, rope_dim, params, interleaved, kv_type, stream);
         Err(CudaError::NotBuiltWithCuda)
     }
