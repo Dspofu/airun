@@ -31,7 +31,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `serve` could not be stopped with Ctrl+C while a reply was being written: the first one waits for the reply and every later one was ignored
+[X] - commit `d66e477` | `Dspofu` - `Claude` | `serve` could not be stopped with Ctrl+C while a reply was being written: the first one waits for the reply and every later one was ignored
   - tokio keeps its SIGINT handler after the first signal, so people suspended the server with Ctrl+Z, and a suspended server goes on holding the GPUs' memory. The first Ctrl+C now says what it waits for and a second one ends the process at once (`stop_on_ctrl_c`).
 
 [X] - commit `1acd405` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S on two RTX 5060 Ti (PCIe 4.0 x8 and 3.0 x1), the same file and quantization: decode ~54 -> ~117 tok/s, with 232k tokens of context too, and that prompt at ~707 -> ~784 tok/s
