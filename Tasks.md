@@ -31,7 +31,7 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
-[X] - commit `pending` | `Dspofu` - `Claude` | `--draft` with a repeat, presence or frequency penalty (`serve` and the web UI send repeat 1.1): drafts were drawn without it, so the check refused words the text had just used; Flash-Next at 232k tokens of context +3.1 ± 1.3 tok/s over 90 alternated pairs of requests
+[X] - commit `e421a3c` | `Dspofu` - `Claude` | `--draft` with a repeat, presence or frequency penalty (`serve` and the web UI send repeat 1.1): drafts were drawn without it, so the check refused words the text had just used; Flash-Next at 232k tokens of context +3.1 ± 1.3 tok/s over 90 alternated pairs of requests
   - `draft_draw` applies them over the text's last 128 tokens and the step's earlier drafts; the text's distribution is the same (`sampling_against_drawn_drafts_keeps_the_distribution`). Over 1,626 recorded positions a step's first draft is taken 64% of the times instead of 60%. No gain without a penalty. `AIRUN_NO_DRAFT_PENALTY=1`.
 
 [X] - commit `d66e477` | `Dspofu` - `Claude` | `serve` could not be stopped with Ctrl+C while a reply was being written: the first one waits for the reply and every later one was ignored
