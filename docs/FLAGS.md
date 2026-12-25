@@ -367,6 +367,9 @@ responses), Anthropic (messages), llama.cpp's native one (`/completion`,
 `n_probs`/`logprobs` and `ignore_eos` go in the request, as in llama-server;
 there are no server flags for them.
 
+Ctrl+C ends the server once the replies in progress are finished; a second
+Ctrl+C ends it at once.
+
 | Flag | Default | What it does |
 |---|---|---|
 | `--host <ip>` | `127.0.0.1` | Bind address. Use `0.0.0.0` to expose on the network. |

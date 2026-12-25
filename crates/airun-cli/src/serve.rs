@@ -861,7 +861,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
         .route("/v1/streams/lookup", post(streams_lookup))
         .layer(axum::middleware::from_fn(crate::replay::tee))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
-        .with_state(state);
+        .with_state(state.clone());
 
     let addr = format!("{}:{}", args.host, args.port);
     let auth = if args.api_key.is_some() { "enabled" } else { "disabled (no --api-key)" };
@@ -878,13 +878,41 @@ pub fn run(args: ServeArgs) -> Result<()> {
         eprintln!("  endpoints: /v1/chat/completions /v1/responses /v1/messages /v1/completions /completion /infill /extract /tokenize \
                    /detokenize /apply-template /v1/models /props /slots /health /hardware /v1/stream/{{id}}");
         axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-                eprintln!("\nshutting down");
-            })
+            .with_graceful_shutdown(stop_on_ctrl_c(move || state.processing.load(Ordering::Relaxed)))
             .await
             .context("server error")
     })
+}
+
+/// Returns at the first Ctrl+C, after which the server ends as soon as the
+/// `replies` in progress do; a second one ends it at once. tokio keeps every
+/// Ctrl+C after the first from killing the process, and a long reply takes
+/// minutes: suspended with Ctrl+Z to get the terminal back, a server goes on
+/// holding the GPUs' memory.
+async fn stop_on_ctrl_c(replies: impl Fn() -> usize) {
+    let _ = tokio::signal::ctrl_c().await;
+    match replies() {
+        0 => eprintln!("\nshutting down; press Ctrl+C again to stop at once"),
+        1 => eprintln!("\nshutting down when the reply in progress ends; press Ctrl+C again to stop at once"),
+        n => eprintln!("\nshutting down when the {n} replies in progress end; press Ctrl+C again to stop at once"),
+    }
+    tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\nstopped");
+            exit_now(130);
+        }
+    });
+}
+
+/// Ends the process without its exit handlers, which would run while other
+/// threads are still inside the CUDA driver.
+fn exit_now(code: i32) -> ! {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: takes no pointer and does not return; the system takes back the
+    // memory, the files and the GPUs' contexts, as from a killed process.
+    unsafe { _exit(code) }
 }
 
 /// llama-server's generation_settings object for these parameters.
@@ -3496,6 +3524,58 @@ world
         assert_eq!(finish_reason("eos", false), "stop");
         assert_eq!(finish_reason("eos", true), "tool_calls");
         assert_eq!(finish_reason("limit", false), "length");
+    }
+
+    /// Runs the server in a child process (this test again, told so by a
+    /// variable): Ctrl+C is a signal to a whole process.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_ctrl_c_stops_a_server_that_is_still_replying() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "AIRUN_TEST_CTRL_C";
+        if std::env::var_os(CHILD).is_some() {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                eprintln!("port {}", listener.local_addr().unwrap().port());
+                // A reply that never ends.
+                let app = Router::new().route("/", get(|| async {
+                    eprintln!("replying");
+                    std::future::pending::<()>().await
+                }));
+                axum::serve(listener, app).with_graceful_shutdown(stop_on_ctrl_c(|| 1)).await.unwrap();
+            });
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "serve::tests::a_second_ctrl_c_stops_a_server_that_is_still_replying", "--nocapture"])
+            .env(CHILD, "1").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map(|l| l.unwrap());
+        let port: u16 = log.find_map(|l| l.strip_prefix("port ").map(|p| p.parse().unwrap())).unwrap();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: airun\r\n\r\n").unwrap();
+        assert!(log.any(|l| l == "replying"));
+        let ctrl_c = |id: u32| assert!(Command::new("kill").args(["-INT", &id.to_string()]).status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(200));
+        ctrl_c(child.id());
+        assert!(log.any(|l| l.contains("when the reply in progress ends; press Ctrl+C again")));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "the first Ctrl+C waits for the reply");
+        ctrl_c(child.id());
+        let asked = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if asked.elapsed() > Duration::from_secs(10) {
+                child.kill().unwrap();
+                panic!("the second Ctrl+C did not stop the server");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(130));
     }
 
     #[test]

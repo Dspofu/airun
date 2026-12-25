@@ -31,6 +31,9 @@ Newest first. Move an entry between sections instead of duplicating it.
 
 ## Fixed
 
+[X] - commit `pending` | `Dspofu` - `Claude` | `serve` could not be stopped with Ctrl+C while a reply was being written: the first one waits for the reply and every later one was ignored
+  - tokio keeps its SIGINT handler after the first signal, so people suspended the server with Ctrl+Z, and a suspended server goes on holding the GPUs' memory. The first Ctrl+C now says what it waits for and a second one ends the process at once (`stop_on_ctrl_c`).
+
 [X] - commit `1acd405` | `Dspofu` - `Claude` | Qwen4 Flash-Next IQ3_S on two RTX 5060 Ti (PCIe 4.0 x8 and 3.0 x1), the same file and quantization: decode ~54 -> ~117 tok/s, with 232k tokens of context too, and that prompt at ~707 -> ~784 tok/s
   - The GPU behind the slow link computes experts of every layer, the output head and the drafts while the first GPU runs the layers (`expert_pool.rs`; it took whole layers and the GPUs took turns); passes of a few tokens send their rows to the CPU and the pool before the experts are known (`moe_few.rs`); experts move between RAM and VRAM beside the steps (`expert_moves.rs`) and fill VRAM left over (`spare_vram.rs`) and unused KV rows, now with QSA too; AVX-VNNI expert kernels that decode ahead; a verify's head, index searches and n-gram products shared with the pool's GPU; delta-net states that take accepted tokens late. Selftest 633/633. Qwen4-35B-A3B NVFP4 on one GPU, `--draft 3`, gained from the same kernels: a step ~14.0 -> ~11 ms, ~157/137/158 -> ~180/181/186 tok/s (chat/story/code).
 
