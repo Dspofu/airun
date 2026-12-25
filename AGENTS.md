@@ -1092,10 +1092,16 @@ Every one of these has already produced a wrong conclusion here.
   guess has left the step.
 - **With temperature** (`Sampler::sample_draft`): drafts are drawn from the
   head's own distribution under the request's sampling settings (its 32 best
-  tokens, `draft_draw`), and one is accepted with the probability min(1, p/q);
-  otherwise the token comes from what p has left over q. The text keeps the
-  sampler's distribution exactly, and more drafts are accepted than with the
-  head's best token each time (`AIRUN_DRAFT_BEST=1`). Mirostat has no MTP.
+  tokens, `draft_draw`), the repeat, presence and frequency penalties over the
+  text's last 128 tokens and the step's earlier drafts included; DRY and logit
+  biases are the check's alone. One is accepted with the probability
+  min(1, p/q); otherwise the token comes from what p has left over q. The text
+  keeps the sampler's distribution exactly
+  (`sampling_against_drawn_drafts_keeps_the_distribution`), and more drafts are
+  accepted than with the head's best token each time (`AIRUN_DRAFT_BEST=1`) or
+  without the penalties (`AIRUN_NO_DRAFT_PENALTY=1`: on the same positions of
+  Flash-Next at repeat penalty 1.1, a step's first draft 60% of the times
+  instead of 64%). Mirostat has no MTP.
 - **How far a step drafts is decided draft by draft** (`draft_pace.rs`):
   `--draft N` is the most. The head's probability of a draft, read by how often
   drafts it was that sure of were taken lately, gives the chance that all so
@@ -1392,6 +1398,15 @@ Measured; do not repeat without a new reason.
 - A Q8_0 copy of a Q5_K output head for MTP (more bytes, not fewer).
 - A 32k draft vocabulary for Qwen4-35B-A3B NVFP4 (`AIRUN_DRAFT_VOCAB`; 64k by
   default): within noise on prose.
+- Drawing MTP drafts at another temperature than the sampler's (x0.8 to x1.25)
+  or without its cuts, and mixing in what the verify before said of the same
+  position: no more, or fewer, accepted (1,626 recorded positions).
+- Pacing drafts by the drawn token's own q, by how sure the row is, or by both
+  with the head's probability: none tells a taken draft better than the head's
+  probability alone.
+- A Q4_K twin of `matvec_q6k_wide_kernel`: 5% over the f32 kernel on a 50 MB
+  matrix, nothing on smaller ones; Flash-Next's MTP head is Q8_0 where it
+  counts, whatever its file name says.
 - Holding `matvec_q6k_wide_kernel`'s 4-token variant to 96 registers with
   `__launch_bounds__` minimum blocks: its accumulators spill to the stack and
   it ran ~20x slower.

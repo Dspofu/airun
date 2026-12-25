@@ -209,11 +209,14 @@ fn hand_out(rt: &Runtime, v: Verdict, drafts: &[u32],
 /// gives it; one drawn from the head's own distribution q with min(1, p / q),
 /// which over the drafts is what p and q share -- more, the flatter they are.
 struct DraftDraws {
-    /// [inverse temperature, top-p, min-p, top-k], then each draft's uniform.
+    /// What ops::draft_draw is told ([`ops::DRAW_WORDS`]), each draft's
+    /// uniform, and the text's last [`DRAFT_WINDOW`] tokens (i32).
     params: DeviceBuffer<f32>,
     params_host: airun_cuda::PinnedBuffer<f32>,
     /// The step's uniforms, by draft.
     uniforms: Vec<f32>,
+    /// The tokens the penalties of the next draft look at, oldest first.
+    recent: Vec<u32>,
     scratch: DeviceBuffer<f32>,
     /// What each draft was drawn from, [draft][3 * DRAFT_CANDIDATES]:
     /// probabilities, ids, and the head's own probabilities (temperature 1,
@@ -228,11 +231,42 @@ struct DraftDraws {
 /// rarely leave more; a token past them can still be sampled, not drafted.
 const DRAFT_CANDIDATES: usize = 32;
 
+/// How many tokens back a draft's penalties look at most; the sampler's may
+/// look further, over words that were then likely enough not to matter.
+const DRAFT_WINDOW: usize = 128;
+
+impl DraftDraws {
+    /// Where the uniforms and the recent tokens start in `params`.
+    const UNIFORMS: usize = ops::DRAW_WORDS;
+
+    fn window_at(&self) -> usize {
+        Self::UNIFORMS + self.uniforms.len()
+    }
+
+    /// Writes `recent`, for the drafts asked for from here on.
+    fn note_recent(&mut self) {
+        let (at, n) = (self.window_at(), self.recent.len());
+        let from = n.saturating_sub(DRAFT_WINDOW);
+        let h = self.params_host.as_mut_slice();
+        h[Self::UNIFORMS - 1] = (n - from) as f32;
+        for (to, &t) in h[at..].iter_mut().zip(&self.recent[from..]) {
+            *to = f32::from_bits(t);
+        }
+    }
+}
+
 /// AIRUN_DRAFT_BEST=1: drafts are always the head's best token, whatever the
 /// temperature.
 fn draft_best_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("AIRUN_DRAFT_BEST").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// AIRUN_NO_DRAFT_PENALTY=1: drafts are drawn without the sampler's repeat,
+/// presence and frequency penalties, which then refuse more of them.
+fn draft_penalty_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("AIRUN_NO_DRAFT_PENALTY").is_ok_and(|v| v.trim() != "0"))
 }
 
 /// AIRUN_NO_EH_STREAMS=1: Qwen4's MTP head multiplies eh_proj by each
@@ -513,9 +547,10 @@ impl Runtime {
                 let n = (base + draft_extra_rows().min(cfg.vocab_size - base)).max(draft_vocab(cfg.vocab_size, false));
                 match ops::topk_scratch(1, n, DRAFT_CANDIDATES) {
                     Some(f) => Some(DraftDraws {
-                        params: DeviceBuffer::new(dev, 4 + rows)?,
-                        params_host: airun_cuda::PinnedBuffer::new(4 + rows)?,
+                        params: DeviceBuffer::new(dev, ops::DRAW_WORDS + rows + DRAFT_WINDOW)?,
+                        params_host: airun_cuda::PinnedBuffer::new(ops::DRAW_WORDS + rows + DRAFT_WINDOW)?,
                         uniforms: vec![0.0; rows],
+                        recent: Vec::new(),
                         scratch: DeviceBuffer::new(dev, f)?,
                         from: DeviceBuffer::new(dev, rows * 3 * DRAFT_CANDIDATES)?,
                         from_host: airun_cuda::PinnedBuffer::new(rows * 3 * DRAFT_CANDIDATES)?,
@@ -1296,7 +1331,8 @@ impl Runtime {
     /// token drafted after it, the step's draft `draft` ([`Self::set_draw`]).
     fn mtp_run(&mut self, tokens: &[u32], pos0: usize, draft: usize) -> Result<u32> {
         if let Some(w) = self.spec.as_mut().and_then(|sp| sp.draw.as_mut()) {
-            w.params_host.as_mut_slice()[4] = w.uniforms[draft];
+            w.params_host.as_mut_slice()[DraftDraws::UNIFORMS] = w.uniforms[draft];
+            w.note_recent();
         }
         let pick = if tokens.len() == 1 && !graphs_disabled() && !self.uploads_experts() {
             self.mtp_run_graphed(tokens[0], pos0)?
@@ -1309,21 +1345,33 @@ impl Runtime {
             self.sp().picks_host.as_slice()[0] as u32
         };
         self.keep_proposal(0, draft);
+        if let Some(w) = self.spec.as_mut().and_then(|sp| sp.draw.as_mut()) {
+            w.recent.push(pick);
+        }
         Ok(pick)
     }
 
-    /// How the next step's drafts are drawn: as `sampler` would, with a random
-    /// number of its own for each.
-    fn set_draw(&mut self, sampler: &mut crate::sample::Sampler) {
+    /// How the next step's drafts are drawn: as `sampler` would after the text
+    /// `hist` and `then`, with a random number of its own for each.
+    fn set_draw(&mut self, sampler: &mut crate::sample::Sampler, hist: &[u32], then: &[u32]) {
         let k = self.draft;
         let Some(w) = self.spec.as_mut().and_then(|sp| sp.draw.as_mut()) else { return };
-        let d = if draft_best_only() { crate::sample::DraftDraw::GREEDY } else { sampler.draft_draw() };
+        let mut d = sampler.draft_draw();
+        if draft_best_only() {
+            d = crate::sample::DraftDraw { inv_temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 1, ..d };
+        }
+        d.last_n = if draft_penalty_off() { 0 } else { d.last_n.min(DRAFT_WINDOW) };
         if d.inv_temperature > 0.0 {
             sampler.uniforms(&mut w.uniforms[..k]);
         }
         let h = w.params_host.as_mut_slice();
-        h[..4].copy_from_slice(&[d.inv_temperature, d.top_p, d.min_p, d.top_k as f32]);
-        h[4..4 + k].copy_from_slice(&w.uniforms[..k]);
+        h[..8].copy_from_slice(&[d.inv_temperature, d.top_p, d.min_p, d.top_k as f32, d.repeat, d.presence, d.frequency,
+            d.last_n as f32]);
+        h[DraftDraws::UNIFORMS..][..k].copy_from_slice(&w.uniforms[..k]);
+        w.recent.clear();
+        let old = d.last_n.saturating_sub(then.len()).min(hist.len());
+        w.recent.extend(hist[hist.len() - old..].iter().chain(then));
+        w.note_recent();
     }
 
     /// Draft `draft` was drawn from what the last pass of the head copied out
@@ -1394,7 +1442,7 @@ impl Runtime {
         if rows == Rows::None {
             return self.mtp_body(input, ids.len(), 0, rows);
         }
-        self.stage_draw(1)?;
+        self.stage_draw()?;
         self.mtp_body(input, ids.len(), 0, rows)?;
         self.post_draft(0, false)
     }
@@ -1405,11 +1453,11 @@ impl Runtime {
         HeadInput { tokens: st.tokens.as_ptr(), hidden: self.sp().h.as_ptr() }
     }
 
-    /// Queues the copy of what `n` drafts are drawn with to the head's GPU.
-    fn stage_draw(&self, n: usize) -> Result<()> {
+    /// Queues the copy of what a step's drafts are drawn with to the head's GPU.
+    fn stage_draw(&self) -> Result<()> {
         let st = self.states.last().expect("a runtime has at least one device");
         let Some(w) = self.sp().draw.as_ref() else { return Ok(()) };
-        let n = 4 + n;
+        let n = w.params.len();
         Ok(ops::copy_words(w.params.as_mut_ptr(), n, w.params_host.device_ptr(st.device)?, n, n, 1, &st.stream)?)
     }
 
@@ -1529,8 +1577,8 @@ impl Runtime {
         let pick = sp.picks.offset_ptr(slot);
         if let Some(w) = sp.draw.as_ref() {
             ops::draft_draw(sp.logits.as_ptr(), vocab + e, DRAFT_CANDIDATES, w.params.as_ptr(),
-                w.params.offset_ptr(4 + slot), map, vocab, pick, w.from.offset_ptr(slot * 3 * DRAFT_CANDIDATES),
-                w.scratch.as_mut_ptr(), stream)?;
+                w.params.offset_ptr(DraftDraws::UNIFORMS + slot), w.params.offset_ptr(w.window_at()), slot, map, vocab,
+                pick, w.from.offset_ptr(slot * 3 * DRAFT_CANDIDATES), w.scratch.as_mut_ptr(), stream)?;
         } else if e > 0 {
             ops::argmax_map(sp.logits.as_ptr(), vocab + e, pick, sp.scratch.as_mut_ptr(), map, vocab, stream)?;
         } else {
@@ -1801,7 +1849,7 @@ impl Runtime {
         for (to, from) in [(&st.tokens, toks), (&st.positions, positions)] {
             ops::copy_words(to.as_mut_ptr(), m, from, m, m, 1, &st.stream)?;
         }
-        self.stage_draw(self.draft)?;
+        self.stage_draw()?;
         self.queue_draft_rows(HeadInput { tokens: st.tokens.as_ptr(), hidden: self.hidden_rows(st).0.as_ptr() }, m, 0)
     }
 
@@ -2497,7 +2545,7 @@ impl Runtime {
             let room = k.min(self.ctx.saturating_sub(self.n_past + 1));
             if room > 0 {
                 self.stage_h(true, 0)?;
-                self.set_draw(sampler);
+                self.set_draw(sampler, &hist, &[]);
                 let first = self.mtp_run(&[t], self.n_past, 0)?;
                 drafts = self.mtp_chain(first, self.n_past, room)?;
             }
@@ -2546,10 +2594,10 @@ impl Runtime {
                             timing[0] += t0.elapsed().as_secs_f64();
                             let t1 = std::time::Instant::now();
                             self.draft_meet([v.next], 1)?;
-                            self.set_draw(sampler);
-                            self.pace(asked.replace(t1), t1, drafts.len(), v.taken);
                             let mut toks = input[1..=v.taken].to_vec();
                             toks.push(v.next);
+                            self.set_draw(sampler, &hist, &toks);
+                            self.pace(asked.replace(t1), t1, drafts.len(), v.taken);
                             let room = k.min(self.ctx - (p + v.taken + 2));
                             begun = Some((v, self.advance_launch(&toks, p + 1, t, room)?, t1));
                             self.note_routing()?;
@@ -2670,7 +2718,7 @@ impl Runtime {
                 let t1 = std::time::Instant::now();
                 if ended.is_none() {
                     self.draft_meet([next], 1)?;
-                    self.set_draw(sampler);
+                    self.set_draw(sampler, &hist, &[]);
                 }
                 if !early {
                     self.pace(asked.replace(t1), t1, drafts.len(), a);

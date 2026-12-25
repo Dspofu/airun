@@ -3466,6 +3466,7 @@ fn test_attention(device: i32, stream: &Stream, report: &mut Report) -> Result<(
     test_fused_prologue(device, stream, report)?;
     test_argmax(device, stream, report)?;
     test_topk(device, stream, report)?;
+    test_draft_draw(device, stream, report)?;
     for kv in [ops::KvType::Q8_0, ops::KvType::Q4_0] {
         test_kv_quant(device, stream, report, kv)?;
         test_kv_quant_prefill_raw(device, stream, report, kv)?;
@@ -3621,6 +3622,88 @@ fn test_topk(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
     report.case("top-k rows on the GPU match a sort", format!("{bad} of {total} rows differ"), bad == 0);
     Ok(())
 }
+/// A draft must be drawn from the distribution the sampler would draw from over
+/// the same logits, its penalties over the last words and the drafts before
+/// this one included; the host is told that distribution and relies on it.
+fn test_draft_draw(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    const K: usize = 32;
+    const N: usize = 24_576;
+    const BASE: usize = 16_384;
+    /// Tokens the penalties look back over, and the drafts before this one.
+    const LAST: usize = 24;
+    const BEFORE: usize = 3;
+    let mut rng = Rng::new(0xD4_AF7);
+    let (mut bad, mut total, mut worst) = (0, 0, 0f32);
+    // (temperature, top-p, min-p, top-k, repeat, presence, frequency)
+    for (i, set) in [(0.7f32, 0.95f32, 0.05f32, 20usize, 1.1f32, 0f32, 0f32), (0.4, 0.9, 0.05, 20, 1.1, 0.0, 0.0),
+        (1.0, 1.0, 0.0, 16, 1.0, 0.6, 0.3), (0.0, 1.0, 0.0, 1, 1.3, 0.0, 0.2), (0.7, 0.95, 0.05, 20, 1.0, 0.0, 0.0)]
+        .into_iter().enumerate() {
+        let (t, top_p, min_p, top_k, repeat, presence, frequency) = set;
+        let mut x: Vec<f32> = rng.floats(N).iter().map(|v| v * 2.0).collect();
+        // The best ones among the first rows and the mapped ones, close enough
+        // for a penalty to turn them round; one below zero with all the rest.
+        let best: Vec<usize> = (0..24).map(|j| if j % 3 == 0 { BASE + 7 * j } else { 131 * j + i }).collect();
+        for (j, &b) in best.iter().enumerate() {
+            x[b] = 20.0 - 0.3 * j as f32;
+        }
+        if i == 2 {
+            x.iter_mut().for_each(|v| *v -= 30.0);
+        }
+        let map: Vec<i32> = (0..N - BASE).map(|r| (200_000 - 3 * r) as i32).collect();
+        let token = |r: usize| if r >= BASE { map[r - BASE] } else { r as i32 };
+        // Older than the window: the best one, which must go unpunished.
+        let mut text = vec![token(best[1]); 5];
+        text.extend((0..LAST - BEFORE).map(|j| if j % 2 == 0 { token(best[j / 4 * 2]) } else { 9_000 + j as i32 }));
+        let drafts = [token(best[3]), 77, token(best[0])];
+        let mut row = std::collections::HashMap::new();
+        x.iter().enumerate().for_each(|(r, &v)| _ = row.insert(token(r), v));
+
+        let window = [&text[text.len() + BEFORE - LAST..], &drafts].concat();
+        let mut count = std::collections::HashMap::new();
+        window.iter().for_each(|t| *count.entry(*t).or_insert(0) += 1);
+        for (t, c) in &count {
+            if let Some(v) = row.get_mut(t) {
+                *v = if *v > 0.0 { *v / repeat } else { *v * repeat } - (*c as f32 * frequency + presence);
+            }
+        }
+        let mut want: Vec<(i32, f32)> = row.into_iter().collect();
+        want.sort_by(|a, b| b.1.total_cmp(&a.1));
+        want.truncate(top_k);
+        let top = want[0].1;
+        want.iter_mut().for_each(|w| w.1 = if t > 0.0 { ((w.1 - top) / t).exp() } else { 1.0 });
+        let sum: f32 = want.iter().map(|w| w.1).sum();
+        let mut kept = 0.0;
+        let cut = want.iter().take_while(|w| {
+            let on = kept == 0.0 || (w.1 >= min_p && kept < top_p * sum);
+            kept += if on { w.1 } else { 0.0 };
+            on
+        }).count();
+        want.truncate(cut);
+
+        let mut draw = vec![if t > 0.0 { 1.0 / t } else { 0.0 }, top_p, min_p, top_k as f32, repeat, presence, frequency,
+            LAST as f32, text.len() as f32];
+        assert_eq!(draw.len(), ops::DRAW_WORDS);
+        draw.push(rng.unit().clamp(0.0, 0.999));
+        let (draw, d_x) = (DeviceBuffer::from_slice(device, &draw, stream)?, DeviceBuffer::from_slice(device, &x, stream)?);
+        let (recent, d_map) = (DeviceBuffer::from_slice(device, &text, stream)?, DeviceBuffer::from_slice(device, &map, stream)?);
+        let picks = DeviceBuffer::from_slice(device, &[drafts[0], drafts[1], drafts[2], -1], stream)?;
+        let q = DeviceBuffer::<f32>::new(device, 3 * K)?;
+        let scratch = DeviceBuffer::<f32>::new(device, ops::topk_scratch(1, N, K).expect("fits"))?;
+        ops::draft_draw(d_x.as_ptr(), N, K, draw.as_ptr(), draw.offset_ptr(ops::DRAW_WORDS), recent.as_ptr(), BEFORE,
+            d_map.as_ptr(), BASE, picks.offset_ptr(BEFORE), q.as_mut_ptr(), scratch.as_mut_ptr(), stream)?;
+        let (q, pick) = (q.to_vec(stream)?, picks.to_vec(stream)?[BEFORE]);
+        total += 1;
+        let got: Vec<(i32, f32)> = (0..K).filter(|&j| q[j] > 0.0).map(|j| (q[K + j].to_bits() as i32, q[j])).collect();
+        let off = want.iter().map(|&(t, w)| (got.iter().find(|g| g.0 == t).map_or(0.0, |g| g.1) - w / kept).abs())
+            .fold(0.0, f32::max);
+        worst = worst.max(off);
+        bad += usize::from(got.len() != want.len() || off > 1e-5 || !got.iter().any(|g| g.0 == pick));
+    }
+    report.case("a draft is drawn as the sampler would, penalties included",
+        format!("{bad} of {total} settings differ, probabilities by up to {worst:.1e}"), bad == 0);
+    Ok(())
+}
+
 /// The fused attention prologue must reproduce rmsnorm, rope and kv_store run
 /// one after another, bit for bit: same q, same cache bytes.
 fn test_fused_prologue(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {

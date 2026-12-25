@@ -236,8 +236,9 @@ pub struct Sampler {
 }
 
 /// How a drafting head draws its tokens so that this sampler takes as many of
-/// them as it can ([`Sampler::draft_draw`]): the sampler's own temperature and
-/// cuts, over the head's logits.
+/// them as it can ([`Sampler::draft_draw`]): the sampler's own penalties,
+/// temperature and cuts, over the head's logits. Without the penalties it kept
+/// drafting the words the text had just used, which the sampler then refused.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DraftDraw {
     /// 0: greedy.
@@ -246,11 +247,12 @@ pub struct DraftDraw {
     pub min_p: f32,
     /// 0: no limit.
     pub top_k: usize,
-}
-
-impl DraftDraw {
-    /// Every draft is the head's best token.
-    pub const GREEDY: Self = Self { inv_temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 1 };
+    /// As [`SamplingParams`] has them.
+    pub repeat: f32,
+    pub presence: f32,
+    pub frequency: f32,
+    /// How many tokens back the three look; 0 when there are none.
+    pub last_n: usize,
 }
 
 impl Sampler {
@@ -318,9 +320,7 @@ impl Sampler {
     /// runtime then computes the argmax on the GPU instead of copying logits.
     pub fn is_pure_greedy(&self) -> bool {
         let p = &self.params;
-        let penalizing = (p.repeat_penalty != 1.0 || p.presence_penalty != 0.0
-            || p.frequency_penalty != 0.0) && p.repeat_last_n > 0;
-        p.temperature <= 0.0 && p.logit_bias.is_empty() && !penalizing && p.dry_multiplier <= 0.0
+        p.temperature <= 0.0 && p.logit_bias.is_empty() && !self.penalizing() && p.dry_multiplier <= 0.0
             && self.grammar.is_none() && self.probs.is_none() && self.budget.is_none()
     }
 
@@ -334,11 +334,21 @@ impl Sampler {
     /// How the head should draw drafts for this sampler.
     pub fn draft_draw(&self) -> DraftDraw {
         let p = &self.params;
+        let (repeat, presence, frequency) = (p.repeat_penalty, p.presence_penalty, p.frequency_penalty);
+        let last_n = if self.penalizing() { p.repeat_last_n } else { 0 };
+        let greedy = DraftDraw { inv_temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 1, repeat, presence, frequency,
+            last_n };
         if p.temperature <= 0.0 {
-            return DraftDraw::GREEDY;
+            return greedy;
         }
         DraftDraw { inv_temperature: 1.0 / p.temperature, top_p: p.top_p.min(1.0), min_p: p.min_p.max(0.0),
-            top_k: p.top_k }
+            top_k: p.top_k, ..greedy }
+    }
+
+    /// Whether one of the three penalties changes a score.
+    fn penalizing(&self) -> bool {
+        let p = &self.params;
+        (p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) && p.repeat_last_n > 0
     }
 
     /// Whether this sampler can choose a token twice, from what is known of
@@ -514,10 +524,7 @@ impl Sampler {
             }
         }
 
-        let penalizing = self.params.repeat_penalty != 1.0
-            || self.params.presence_penalty != 0.0
-            || self.params.frequency_penalty != 0.0;
-        if penalizing && self.params.repeat_last_n > 0 {
+        if self.penalizing() {
             apply_penalties(
                 logits,
                 history,
@@ -1064,6 +1071,53 @@ mod tests {
         let mut g = Sampler::new(SamplingParams { temperature: 0.0, ..params.clone() });
         assert_eq!(g.sample_draft(&mut base.clone(), &[], 0), (0, true));
         assert_eq!(g.sample_draft(&mut base.clone(), &[], 3), (0, false));
+    }
+
+    /// Nor may drafts drawn from a distribution of the head's own, with the
+    /// sampler's penalties in it or without: whatever q is, as long as it is
+    /// the one the draft was drawn from.
+    #[test]
+    fn sampling_against_drawn_drafts_keeps_the_distribution() {
+        let base = vec![2.0f32, 1.0, 0.5, 0.0, -1.0, 1.5, 1.8, -0.5];
+        // The head's logits: near the model's, the words just used included.
+        let head = [2.3f32, 1.2, 0.2, 0.3, -1.4, 1.3, 1.6, -0.9];
+        let history = [0u32, 6, 6, 4];
+        let params = SamplingParams { temperature: 0.7, top_k: 6, top_p: 0.95, min_p: 0.05, repeat_penalty: 1.3,
+            presence_penalty: 0.2, frequency_penalty: 0.1, repeat_last_n: 64, seed: 7, ..SamplingParams::default() };
+        let n = 200_000;
+        let shares = |c: Vec<usize>| c.into_iter().map(|x| x as f64 / n as f64).collect::<Vec<_>>();
+        let mut s = Sampler::new(params.clone());
+        let mut c = vec![0usize; base.len()];
+        (0..n).for_each(|_| c[s.sample(&mut base.clone(), &history) as usize] += 1);
+        let plain = shares(c);
+        let mut taken = Vec::new();
+        for penalized in [false, true] {
+            let mut row = head;
+            if penalized {
+                for (t, times) in [(0usize, 1.0f32), (6, 2.0), (4, 1.0)] {
+                    row[t] = if row[t] > 0.0 { row[t] / 1.3 } else { row[t] * 1.3 } - (0.2 + 0.1 * times);
+                }
+            }
+            let sum: f32 = row.iter().map(|v| (v / 0.7).exp()).sum();
+            let q: Vec<(u32, f32)> = row.iter().enumerate().map(|(t, v)| (t as u32, (v / 0.7).exp() / sum)).collect();
+            let mut s = Sampler::new(SamplingParams { seed: 11, ..params.clone() });
+            let mut rng = Rng::new(3);
+            let (mut c, mut kept) = (vec![0usize; base.len()], 0);
+            for _ in 0..n {
+                let mut u = rng.next_f32();
+                let draft = q.iter().find(|x| { u -= x.1; u <= 0.0 }).unwrap_or(&q[q.len() - 1]).0;
+                s.propose(&q);
+                let (t, took) = s.sample_draft(&mut base.clone(), &history, draft);
+                c[t as usize] += 1;
+                kept += usize::from(took);
+            }
+            let with = shares(c);
+            for (a, b) in plain.iter().zip(&with) {
+                assert!((a - b).abs() < 0.006, "penalized {penalized}: {plain:?} vs {with:?}");
+            }
+            taken.push(kept);
+        }
+        assert!(taken[1] > taken[0], "the penalties in q should have more drafts taken: {taken:?}");
     }
 
     use super::*;

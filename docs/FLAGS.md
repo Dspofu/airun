@@ -88,7 +88,8 @@ them at once. The ones it approves come for free.
   higher N costs little but the VRAM for its rows. `AIRUN_DRAFT_FIXED=1`
   drafts N every step.
 - **Works with any sampling except mirostat.** With temperature the head draws
-  its drafts as the sampler would, and each is accepted so that the text
+  its drafts as the sampler would, the repeat, presence and frequency penalties
+  over the last 128 tokens included, and each is accepted so that the text
   follows exactly the same distribution as before; MTP only changes the speed. With top-k on (the
   default 40) only each row's best 64 scores leave the GPU, which saved ~7 ms
   a step on the 27B (`AIRUN_NO_SPARSE_SAMPLING=1` copies whole rows).
@@ -790,6 +791,7 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_DRAFT_EXTRA=<n>` | Learned rows of the head an MTP draft scores after its first 16384 (default 8192; 0 drafts from the first 65536 only): tokens past those that prompts and replies used, or that a check found likely. Learned while serving and saved next to the expert profiles as `<model>-<size>.draft`; `AIRUN_DRAFT_PROFILE=<path>` puts the file elsewhere, `off` neither reads nor writes it. |
 | `AIRUN_DRAFT_VOCAB=<n>` | How many of the head's first rows a draft scores; `0` is the whole vocabulary. |
 | `AIRUN_DRAFT_BEST=1` | With temperature, MTP drafts the head's best token instead of drawing one as the sampler would (fewer are accepted; the text's distribution is the same). |
+| `AIRUN_NO_DRAFT_PENALTY=1` | MTP drafts are drawn without the request's repeat, presence and frequency penalties, which the check then applies alone (fewer are accepted; the text's distribution is the same). |
 | `AIRUN_DRAFT_FIXED=1` | MTP drafts exactly `--draft` tokens every step instead of stopping where one more does not pay. |
 | `AIRUN_NO_SPARSE_SAMPLING=1` | Sampling with temperature or penalties (plain decode and MTP verifies) copies every row's logits to the host instead of the best 64 the GPU selects. |
 | `AIRUN_NO_MMA_VERIFY=1` | MTP verify attention runs on FP32 math (one warp per token) instead of fp16 tensor cores. At long context it costs about one decode attention per verified token: 27B with `--draft 4`, q4_0 cache at 128k, 72.8 → 32.2 tok/s. |

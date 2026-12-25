@@ -333,33 +333,65 @@ __global__ __launch_bounds__(TOPK_THREADS) void topk_rows_kernel(
 // for one row) and the distribution q it came from, which the host needs to
 // take it with probability min(1, p / q) (Sampler::finish). draw: inverse
 // temperature (0: greedy, q all on the best), top-p, min-p, top-k (0: all k),
-// cut in the sampler's order; u: a uniform in [0, 1). q: k probabilities, best
-// first, then k token ids, then the k probabilities at temperature 1 with
-// nothing cut (a softmax over the best k), 0 past the cut. map/base as in
-// argmax_final_kernel.
+// cut in the sampler's order; the repeat (1: none), presence and frequency
+// penalties and how many tokens back they look; and how many of the text's last
+// ones are in `recent`, oldest first. The `before` drafts ahead of this one,
+// the picks just below `pick`, follow those. u: a uniform in [0, 1). q: k
+// probabilities, best first, then k token ids, then the k probabilities at
+// temperature 1 with nothing cut (a softmax over the best k), 0 past the cut.
+// map/base as in argmax_final_kernel.
 __global__ __launch_bounds__(TOPK_THREADS) void draft_draw_kernel(
     const float* __restrict__ x, const int n, const int k, const int span, const int n_peaks,
     const uint64_t* __restrict__ peaks, const float* __restrict__ draw, const float* __restrict__ u,
-    const int32_t* __restrict__ map, const int base, int32_t* __restrict__ pick, float* __restrict__ q) {
+    const int32_t* __restrict__ recent, const int before, const int32_t* __restrict__ map, const int base,
+    int32_t* pick, float* __restrict__ q) {
     AIRUN_PDL_WAIT();
     __shared__ uint64_t top[TOPK_MAX_K];
     __shared__ float bv[TOPK_MAX_K];
     __shared__ float own[TOPK_MAX_K];
     __shared__ int bi[TOPK_MAX_K];
+    __shared__ float val[TOPK_MAX_K];
+    __shared__ int tok[TOPK_MAX_K];
+    __shared__ int met[TOPK_MAX_K];
     topk_select(x, n, k, span, n_peaks, peaks, top);
-    if (threadIdx.x != 0) return;
+    const int tid = threadIdx.x;
+    if (tid < k) {
+        const int t = top[tid] != 0 ? topk_index(top[tid]) : -1;
+        tok[tid] = map && t >= base ? map[t - base] : t;
+        val[tid] = topk_value(top[tid]);
+        met[tid] = 0;
+    }
+    __syncthreads();
+    // How often each was met in the window, which moves on with the drafts.
+    const int last = (int)draw[7], held = (int)draw[8], met_all = last > 0 ? held + before : 0;
+    for (int i = max(met_all - last, 0) + tid; i < met_all; i += TOPK_THREADS) {
+        const int t = i < held ? recent[i] : pick[i - met_all];
+        for (int j = 0; j < k; ++j) if (tok[j] == t) atomicAdd(met + j, 1);
+    }
+    __syncthreads();
+    if (tid != 0) return;
     // k is small: one thread does the rest.
     int* qi = (int*)(q + k);
     const float inv_t = draw[0], top_p = draw[1], min_p = draw[2];
     const int top_k = (int)draw[3];
     const int most = inv_t <= 0.0f ? 1 : (top_k > 0 && top_k < k ? top_k : k);
+    if (met_all > 0) {
+        // As apply_penalties in sample.rs; then best first again.
+        for (int j = 0; j < k && tok[j] >= 0; ++j) {
+            float v = val[j];
+            const int t = tok[j];
+            if (met[j] > 0) v = (v > 0.0f ? v / draw[4] : v * draw[4]) - (met[j] * draw[6] + draw[5]);
+            int at = j;
+            for (; at > 0 && val[at - 1] < v; --at) { val[at] = val[at - 1]; tok[at] = tok[at - 1]; }
+            val[at] = v; tok[at] = t;
+        }
+    }
     int c = 0;
     float sum = 0.0f, best = 0.0f, all = 0.0f;
     for (int j = 0; j < k; ++j) {
-        if (top[j] == 0) break;
-        const float v = topk_value(top[j]);
-        int t = topk_index(top[j]);
-        if (map && t >= base) t = map[t - base];
+        if (tok[j] < 0) break;
+        const float v = val[j];
+        const int t = tok[j];
         if (c == 0) best = v;
         const float e = expf(v - best);
         all += e;
@@ -3472,13 +3504,15 @@ airun_status airun_topk_rows(const void* x, int32_t rows, int32_t n, int32_t k, 
     AIRUN_CHECK_LAUNCH();
 }
 // See draft_draw_kernel. scratch: airun_topk_scratch(1, n, k) floats.
-airun_status airun_draft_draw(const void* x, int32_t n, int32_t k, const void* draw, const void* u, const void* map,
-                              int32_t base, void* pick, void* q, void* scratch, cudaStream_t stream) {
-    if (airun_topk_scratch(1, n, k) == 0 || !draw || !u || !pick || !q || !scratch) return AIRUN_ERR_BAD_ARG;
+airun_status airun_draft_draw(const void* x, int32_t n, int32_t k, const void* draw, const void* u, const void* recent,
+                              int32_t before, const void* map, int32_t base, void* pick, void* q, void* scratch,
+                              cudaStream_t stream) {
+    if (airun_topk_scratch(1, n, k) == 0 || !draw || !u || !recent || before < 0 || !pick || !q || !scratch)
+        return AIRUN_ERR_BAD_ARG;
     topk_find_peaks(x, 1, n, k, scratch, stream);
     draft_draw_kernel<<<1, TOPK_THREADS, 0, stream>>>((const float*)x, n, k, topk_span(n, k), topk_peaks(n, k),
-        (const uint64_t*)scratch, (const float*)draw, (const float*)u, (const int32_t*)map, base, (int32_t*)pick,
-        (float*)q);
+        (const uint64_t*)scratch, (const float*)draw, (const float*)u, (const int32_t*)recent, before,
+        (const int32_t*)map, base, (int32_t*)pick, (float*)q);
     AIRUN_CHECK_LAUNCH();
 }
 airun_status airun_rope(

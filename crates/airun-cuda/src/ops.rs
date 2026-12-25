@@ -42,8 +42,9 @@ unsafe extern "C" {
     fn airun_topk_rows(x: *const c_void, rows: i32, n: i32, k: i32, out: *mut c_void, scratch: *mut c_void,
         stream: ffi::Stream) -> Status;
     #[allow(clippy::too_many_arguments)]
-    fn airun_draft_draw(x: *const c_void, n: i32, k: i32, draw: *const c_void, u: *const c_void, map: *const c_void,
-        base: i32, pick: *mut c_void, q: *mut c_void, scratch: *mut c_void, stream: ffi::Stream) -> Status;
+    fn airun_draft_draw(x: *const c_void, n: i32, k: i32, draw: *const c_void, u: *const c_void, recent: *const c_void,
+        before: i32, map: *const c_void, base: i32, pick: *mut c_void, q: *mut c_void, scratch: *mut c_void,
+        stream: ffi::Stream) -> Status;
     fn airun_add_rmsnorm(out: *mut c_void, x: *mut c_void, b: *const c_void, weight: *const c_void,
         n: i32, rows: i32, eps: f32, stream: ffi::Stream) -> Status;
     #[allow(clippy::too_many_arguments)]
@@ -1383,29 +1384,37 @@ pub fn topk_rows(x: *const c_void, rows: usize, n: usize, k: usize, out: *mut c_
     { let _ = (x, out, scratch, stream); Err(CudaError::NotBuiltWithCuda) }
 }
 
+/// The numbers [`draft_draw`] is told how to draw by.
+pub const DRAW_WORDS: usize = 9;
+
 /// A draft's token from its `n` logits, and the distribution it was drawn
 /// from: `draw` holds [inverse temperature (0: greedy), top-p, min-p, top-k
-/// (0: all)] and `u` a uniform in [0, 1), both f32 on the device; `pick` gets
-/// one i32 and `q` the `k` best tokens' probabilities (0 past the cuts), then
-/// their ids as i32, then their probabilities at temperature 1 with nothing
-/// cut. `map` (or null) as in [`argmax_map`]. `scratch` holds
-/// [`topk_scratch`]`(1, n, k)` floats.
+/// (0: all), repeat, presence and frequency penalty, the tokens those look back
+/// over (0: no penalty), how many are in `recent`] and `u` a uniform in [0, 1),
+/// all f32 on the device; `recent` the text's last tokens (i32, oldest first),
+/// which the `before` picks below `pick` follow; `pick` gets one i32 and `q`
+/// the `k` best tokens' probabilities (0 past the cuts), then their ids as i32,
+/// then their probabilities at temperature 1 with nothing cut. `map` (or null)
+/// as in [`argmax_map`]. `scratch` holds [`topk_scratch`]`(1, n, k)` floats.
 #[allow(clippy::too_many_arguments)]
-pub fn draft_draw(x: *const c_void, n: usize, k: usize, draw: *const c_void, u: *const c_void, map: *const c_void,
-                  base: usize, pick: *mut c_void, q: *mut c_void, scratch: *mut c_void, stream: &Stream) -> Result<()> {
-    if topk_scratch(1, n, k).is_none() || base > n || [draw, u].iter().any(|p| p.is_null())
+pub fn draft_draw(x: *const c_void, n: usize, k: usize, draw: *const c_void, u: *const c_void, recent: *const c_void,
+                  before: usize, map: *const c_void, base: usize, pick: *mut c_void, q: *mut c_void,
+                  scratch: *mut c_void, stream: &Stream) -> Result<()> {
+    if topk_scratch(1, n, k).is_none() || base > n || [draw, u, recent].iter().any(|p| p.is_null())
         || [pick, q, scratch].iter().any(|p| p.is_null()) {
         return Err(bad_arg(format!("a draft drawn from the best {k} of {n} logits; this is a bug in the caller")));
     }
     #[cfg(airun_cuda)]
-    // SAFETY: x holds n floats, draw 4, u and pick one element, q 3 * k, map
-    // (if set) n - base i32s and scratch topk_scratch(1, n, k) floats: device
-    // memory the caller owns until the stream's work is done.
+    // SAFETY: x holds n floats, draw DRAW_WORDS, u and pick one element with
+    // `before` more below that, recent what draw says, q 3 * k, map (if set)
+    // n - base i32s and scratch topk_scratch(1, n, k) floats: device memory the
+    // caller owns until the stream's work is done.
     unsafe {
-        ffi::check(airun_draft_draw(x, n as i32, k as i32, draw, u, map, base as i32, pick, q, scratch, stream.raw()))
+        ffi::check(airun_draft_draw(x, n as i32, k as i32, draw, u, recent, before as i32, map, base as i32, pick, q,
+            scratch, stream.raw()))
     }
     #[cfg(not(airun_cuda))]
-    { let _ = (x, map, stream); Err(CudaError::NotBuiltWithCuda) }
+    { let _ = (x, before, map, stream); Err(CudaError::NotBuiltWithCuda) }
 }
 /// `x += b; out = rmsnorm(x) * weight`, per row of `n`: a residual add and the
 /// norm after it in one launch. Identical to [`add`] then [`rmsnorm`].
