@@ -13,6 +13,7 @@ pub mod device;
 pub mod error;
 pub mod ffi;
 pub mod hc;
+pub mod head_look;
 pub mod hybrid;
 pub mod nvml;
 pub mod ops;

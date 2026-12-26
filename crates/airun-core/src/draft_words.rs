@@ -21,6 +21,7 @@
 
 use super::*;
 use crate::sample::SPARSE_CANDIDATES;
+use airun_cuda::head_look;
 
 /// The first rows a draft scores, with learned words after them and (batched
 /// steps, or no VRAM for those) without.
@@ -53,6 +54,17 @@ pub(super) fn draft_extra_rows() -> usize {
         .and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_DRAFT_EXTRA))
 }
 
+/// VRAM that [`DraftParts`] take for drafts of up to `draft` tokens, for a plan
+/// made before the model is loaded.
+pub fn draft_parts_bytes(gguf: &airun_gguf::GgufFile, config: &Config, draft: usize) -> u64 {
+    let Some(t) = gguf.tensor("output.weight").filter(|_| draft > 0 && config.hc.is_some()) else { return 0 };
+    let base = draft_vocab(config.vocab_size, true);
+    let rows = base + draft_extra_rows().min(config.vocab_size - base);
+    let floats = (draft + 1) * rows * std::mem::size_of::<f32>();
+    head_share::look_bytes(config.n_embd, ops::KernelType(t.ty.id() as i32), rows, draft + 1).filter(|_| rows > base)
+        .map_or(0, |(hi, lo)| [rows * hi, rows * lo, floats].iter().map(|&b| crate::config::vram_alloc_bytes(b as u64)).sum())
+}
+
 /// The learned words' rows, on the GPU of the head.
 pub(super) struct DraftWords {
     rows: DeviceBuffer<u8>,
@@ -61,6 +73,34 @@ pub(super) struct DraftWords {
     words: Words,
     /// Changed since the last save.
     dirty: bool,
+    /// The first rows of the head with these after them, for the kernels that
+    /// do not read all of a row.
+    parts: Option<DraftParts>,
+}
+
+/// The rows the drafts score in two parts (kernels/head_look.cu), for them and
+/// for a verify's rows ([`super::head_share`]). Both get the exact logits of
+/// their best: drafts drawn from the estimates alone were taken less often.
+struct DraftParts {
+    hi: DeviceBuffer<u8>,
+    lo: DeviceBuffer<u8>,
+    /// For as many rows as a verify can have, as [`super::head_share`]'s.
+    upper: DeviceBuffer<f32>,
+    ranked: DeviceBuffer<f32>,
+    scratch: DeviceBuffer<f32>,
+    floor: DeviceBuffer<f32>,
+}
+
+impl DraftParts {
+    /// Bytes a row, both parts, where the head `w` can be looked at for `rows`
+    /// scored rows and `tokens` rows of a verify.
+    fn takes(w: &GpuTensor, rows: usize, tokens: usize) -> Option<(usize, usize)> {
+        head_share::look_bytes(w.k, w.kernel_type(), rows, tokens).filter(|_| w.global_scale == 1.0)
+    }
+
+    fn at(&self) -> [*mut std::ffi::c_void; 2] {
+        [self.hi.as_mut_ptr().cast(), self.lo.as_mut_ptr().cast()]
+    }
 }
 
 impl DraftWords {
@@ -74,6 +114,33 @@ impl DraftWords {
 
     pub(super) fn tokens(&self) -> &[i32] {
         &self.words.tokens
+    }
+
+    /// Whether [`Self::best`] can score these rows.
+    pub(super) fn looks(&self) -> bool {
+        self.parts.is_some()
+    }
+
+    /// The first rows of the head and the learned ones against `tokens` rows
+    /// `xq` as [`ops::quantize_act`] has them.
+    fn product(&self, parts: &DraftParts, xq: *const std::ffi::c_void, k: usize, tokens: usize) -> head_look::Product {
+        head_look::Product { hi: parts.hi.as_ptr().cast(), lo: parts.lo.as_ptr().cast(), xq, k,
+            rows: self.words.base + self.words.tokens.len(), tokens }
+    }
+
+    /// The logits of `n` rows that may be among a row's best
+    /// ([`head_look::TOP`]) into `out`, -inf for the rest; false: nothing here
+    /// can tell.
+    pub(super) fn best(&self, xq: *const std::ffi::c_void, k: usize, n: usize, out: &DeviceBuffer<f32>, stream: &Stream)
+        -> Result<bool> {
+        let Some(p) = self.parts.as_ref() else { return Ok(false) };
+        let of = self.product(p, xq, k, n);
+        head_look::look(&of, out.as_mut_ptr().cast(), p.upper.as_mut_ptr().cast(), stream)?;
+        ops::topk_rows(out.as_ptr(), n * head_look::PARTS, of.rows / head_look::PARTS, head_look::TOP, p.ranked.as_mut_ptr(),
+            p.scratch.as_mut_ptr(), stream)?;
+        let among = (p.upper.as_ptr().cast(), p.ranked.as_ptr().cast(), p.floor.as_mut_ptr().cast());
+        head_look::exact(&of, Some(among), out.as_mut_ptr().cast(), stream)?;
+        Ok(true)
     }
 }
 
@@ -179,7 +246,23 @@ impl Runtime {
         // SAFETY of the offset: n rows of the matrix start at `base`.
         let first = unsafe { out_w.ptr().cast::<u8>().add(base * rb) };
         airun_cuda::copy_d2d(rows.as_mut_ptr(), first.cast(), n * rb, &st.stream)?;
-        self.spec.as_mut().expect("set up by spec_init").words = Some(DraftWords { rows, map, words, dirty: false });
+        // VRAM short of the parts leaves the drafts to the whole rows.
+        let (scored, tokens) = (base + n, self.draft + 1);
+        let parts = DraftParts::takes(out_w, scored, tokens).filter(|_| self.model.config.hc.is_some())
+            .zip(ops::topk_scratch(tokens * head_look::PARTS, scored / head_look::PARTS, head_look::TOP))
+            .and_then(|((hi, lo), scratch)| Some(DraftParts {
+                hi: DeviceBuffer::new(st.device, scored * hi).ok()?,
+                lo: DeviceBuffer::new(st.device, scored * lo).ok()?,
+                upper: DeviceBuffer::new(st.device, tokens * scored).ok()?,
+                ranked: DeviceBuffer::new(st.device, tokens * head_look::RANKED).ok()?,
+                scratch: DeviceBuffer::new(st.device, scratch).ok()?,
+                floor: DeviceBuffer::new(st.device, tokens * head_look::FLOOR).ok()?,
+            }));
+        if let Some(p) = &parts {
+            // The learned rows start as the ones that follow the first.
+            head_look::split_first(out_w.ptr(), out_w.k, scored, p.at(), &st.stream)?;
+        }
+        self.spec.as_mut().expect("set up by spec_init").words = Some(DraftWords { rows, map, words, dirty: false, parts });
         if let Some(path) = self.model.draft_profile.clone() {
             self.draft_meet(load(&path, vocab), n)?;
             if let Some(x) = self.spec.as_mut().and_then(|sp| sp.words.as_mut()) {
@@ -220,12 +303,17 @@ impl Runtime {
         let out_w = self.model.output_tensor();
         // No launch gives a row to two tokens: the hand is back after all rows.
         let batch = ops::ROW_COPIES.min(x.words.tokens.len());
+        let base = x.words.base as u32;
         let mut todo: Vec<(u32, u32)> = Vec::new();
         let mut given = 0;
         let copy = |todo: &mut Vec<(u32, u32)>| -> Result<()> {
             if !todo.is_empty() {
                 device::set_device(st.device)?;
                 ops::copy_rows(x.rows.as_mut_ptr(), out_w.ptr(), out_w.row_bytes, x.map.as_mut_ptr(), todo, &st.stream)?;
+                if let Some(p) = &x.parts {
+                    let there: Vec<_> = todo.iter().map(|&(r, t)| (base + r, t)).collect();
+                    head_look::split_listed(out_w.ptr(), out_w.k, &there, p.at(), &st.stream)?;
+                }
                 todo.clear();
             }
             Ok(())

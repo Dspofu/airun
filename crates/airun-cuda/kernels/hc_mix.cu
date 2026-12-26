@@ -75,7 +75,6 @@ __global__ __launch_bounds__(T) void hc_mix_norm_kernel(
     float* __restrict__ x, const float* __restrict__ b, const float* b0, const float* b1, const float* b2,
     const float* __restrict__ was, float* __restrict__ xn, block_q8a* __restrict__ q8, float* __restrict__ parts,
     const float* __restrict__ gamma, const uint16_t* __restrict__ inject, const int d, const float eps) {
-    AIRUN_PDL_LAUNCH_NEXT();
     __shared__ float red[32];
     __shared__ float inv;
     __shared__ float pred[T / 32][MIX_STREAMS];
@@ -90,7 +89,7 @@ __global__ __launch_bounds__(T) void hc_mix_norm_kernel(
         for (int r = 0; r < MIX_STREAMS; ++r)
             in[j][r] = parts ? *(const uint2*)(inject + (size_t)r * MIX_STREAMS * d + e) : make_uint2(0, 0);
     }
-    AIRUN_PDL_HOLD();
+    AIRUN_PDL_WAIT();   // not before: the products after it read ahead
 
     float4* xr = (float4*)(x + (size_t)row * d);
     float4 v[V];
@@ -217,7 +216,6 @@ template <int NT, int M>
 __global__ __launch_bounds__(256, 3) void hc_mix_up_kernel(
     float* __restrict__ out, block_q8a* __restrict__ outq, const float* __restrict__ xn, const float* __restrict__ lo,
     const uint8_t* __restrict__ w, const size_t row_bytes, const int n_tokens, const int d) {
-    AIRUN_PDL_LAUNCH_NEXT();
     constexpr int GR = 2 * M;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, who = lane & 7;
     const int i = blockIdx.x * 32 + warp * 4 + (lane >> 3), c = who >> 1, g0 = (who & 1) * M;
@@ -225,7 +223,7 @@ __global__ __launch_bounds__(256, 3) void hc_mix_up_kernel(
     MixBlock raw[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) mix_load(row, g0 + m, raw[m]);
-    AIRUN_PDL_HOLD();
+    AIRUN_PDL_WAIT();   // not before, as in 1
 
     __shared__ uint32_t lq[NT][GR][8];
     __shared__ float ls[NT][GR];

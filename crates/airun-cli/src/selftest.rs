@@ -133,6 +133,8 @@ pub fn run(args: SelftestArgs) -> Result<()> {
     test_matvec_q8(args.device, &stream, &mut report)?;
     test_mmq_glu(args.device, &stream, &mut report)?;
     test_q6k_group(args.device, &stream, &mut report)?;
+    test_wide_group(args.device, &stream, &mut report)?;
+    test_head_look(args.device, &stream, &mut report)?;
     test_matmul_fp4(args.device, &stream, &mut report)?;
     test_matmul_fp4_glu(args.device, &stream, &mut report)?;
     test_matvec_batch(args.device, &stream, &mut report)?;
@@ -1067,6 +1069,85 @@ fn test_mmq_glu(device: i32, stream: &Stream, report: &mut Report) -> Result<()>
     }
     Ok(())
 }
+/// The best 64 logits out of a look at the matrix's high bits must be those of
+/// the whole product, to the bit, and every logit when all are asked for.
+fn test_head_look(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    use airun_cuda::head_look::{self, Product, FLOOR, PARTS, RANKED, TOP};
+    let ty = GgmlType::Q6_K;
+    let kty = ops::KernelType(ty.id() as i32);
+    for (k, rows) in [(2560usize, 40_000usize), (2048, 5_003), (256, 2_050), (4096, 1_027)] {
+        let mut rng = Rng::new(0x4ead_0000 + k as u64);
+        let mut w = random_blocks(&mut rng, ty, rows * k / 256);
+        // Rows of very different lengths, as a vocabulary's.
+        for row in w.chunks_exact_mut(k / 256 * 210) {
+            let d = 0.001 * (1.0 + 7.0 * rng.unit().abs().powi(4));
+            for block in row.chunks_exact_mut(210) {
+                block[208..].copy_from_slice(&half::f16::from_f32(d * (1.0 + 0.2 * rng.unit())).to_le_bytes());
+            }
+        }
+        let Some((hb, lb)) = head_look::row_bytes(k) else {
+            report.case(&format!("Q6_K head in two parts, k {k}"), "the kernels refused the width".into(), false);
+            continue;
+        };
+        let (mut hi, mut lo) = (vec![0u8; rows * hb], vec![0u8; rows * lb]);
+        head_look::split_rows(&w, k, &mut hi, &mut lo);
+        let d_w = DeviceBuffer::<u8>::from_slice(device, &w, stream)?;
+        let (c_hi, c_lo) = (hi, lo);
+        let (hi, lo) = (DeviceBuffer::<u8>::from_slice(device, &c_hi, stream)?, DeviceBuffer::<u8>::from_slice(device, &c_lo, stream)?);
+        // The GPU's own split, of the first rows and then of some to other places.
+        let (g_hi, g_lo) = (DeviceBuffer::<u8>::new(device, rows * hb)?, DeviceBuffer::<u8>::new(device, rows * lb)?);
+        let parts = [g_hi.as_mut_ptr().cast(), g_lo.as_mut_ptr().cast()];
+        head_look::split_first(d_w.as_ptr().cast(), k, rows, parts, stream)?;
+        let wrong = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(p, q)| p != q).count();
+        let first = wrong(&g_hi.to_vec(stream)?, &c_hi) + wrong(&g_lo.to_vec(stream)?, &c_lo);
+        let pairs: Vec<(u32, u32)> = (0..ops::ROW_COPIES as u32).map(|j| (7 * j + 3, rows as u32 - 1 - 5 * j)).collect();
+        head_look::split_listed(d_w.as_ptr().cast(), k, &pairs, parts, stream)?;
+        let (mut m_hi, mut m_lo) = (c_hi.clone(), c_lo.clone());
+        for &(to, from) in &pairs {
+            let (to, from) = (to as usize, from as usize);
+            m_hi[to * hb..][..hb].copy_from_slice(&c_hi[from * hb..][..hb]);
+            m_lo[to * lb..][..lb].copy_from_slice(&c_lo[from * lb..][..lb]);
+        }
+        let listed = wrong(&g_hi.to_vec(stream)?, &m_hi) + wrong(&g_lo.to_vec(stream)?, &m_lo);
+        report.case(&format!("Q6_K rows split into two parts by the GPU, k {k}, {rows} rows"),
+            format!("{first} bytes of all rows and {listed} of listed ones differ"), first + listed == 0);
+        for tokens in [1usize, 2, 3, 7, 8] {
+            let d_x = DeviceBuffer::<f32>::from_slice(device, &rng.floats(tokens * k), stream)?;
+            let d_xq = DeviceBuffer::<u8>::new(device, tokens * k / 32 * 36)?;
+            ops::quantize_act(d_x.as_ptr(), d_xq.as_mut_ptr(), tokens * k, stream)?;
+            let floats = |n: usize| DeviceBuffer::<f32>::new(device, n);
+            let (whole, upper, out) = (floats(tokens * rows)?, floats(tokens * rows)?, floats(tokens * rows)?);
+            let (top, want, first) = (floats(2 * tokens * TOP)?, floats(2 * tokens * TOP)?, floats(tokens * RANKED)?);
+            let floor = floats(tokens * FLOOR)?;
+            let scratch = floats(ops::topk_scratch(tokens, rows, TOP).expect("fits")
+                .max(ops::topk_scratch(tokens * PARTS, rows / PARTS, TOP).expect("fits")))?;
+            ops::matvec_q8(kty, d_w.as_ptr(), d_xq.as_ptr(), whole.as_mut_ptr(), k, rows, tokens, k / 256 * 210, stream)?;
+            ops::topk_rows(whole.as_ptr(), tokens, rows, TOP, want.as_mut_ptr(), scratch.as_mut_ptr(), stream)?;
+            let p = Product { hi: hi.as_ptr().cast(), lo: lo.as_ptr().cast(), xq: d_xq.as_ptr().cast(), k, rows, tokens };
+            head_look::look(&p, out.as_mut_ptr(), upper.as_mut_ptr(), stream)?;
+            // The parts need not reach the last rows.
+            let about = floats(tokens * PARTS * (rows / PARTS))?;
+            let part = rows / PARTS * PARTS;
+            ops::copy_words(about.as_mut_ptr(), part, out.as_ptr(), rows, part, tokens, stream)?;
+            ops::topk_rows(about.as_ptr(), tokens * PARTS, rows / PARTS, TOP, first.as_mut_ptr(), scratch.as_mut_ptr(), stream)?;
+            head_look::exact(&p, Some((upper.as_ptr(), first.as_ptr(), floor.as_mut_ptr())), out.as_mut_ptr(), stream)?;
+            let (all, bound, some) = (whole.to_vec(stream)?, upper.to_vec(stream)?, out.to_vec(stream)?);
+            ops::topk_rows(out.as_ptr(), tokens, rows, TOP, top.as_mut_ptr(), scratch.as_mut_ptr(), stream)?;
+            let differ = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            let best = differ(&top.to_vec(stream)?, &want.to_vec(stream)?);
+            let above = all.iter().zip(&bound).filter(|(l, b)| l > b).count();
+            let read = some.iter().filter(|v| **v > f32::NEG_INFINITY).count();
+            let wrong = some.iter().zip(&all).filter(|(s, a)| **s > f32::NEG_INFINITY && s.to_bits() != a.to_bits()).count();
+            head_look::exact(&p, None, out.as_mut_ptr(), stream)?;
+            let every = differ(&out.to_vec(stream)?, &all);
+            report.case(&format!("Q6_K head in two parts, k {k}, {rows} rows, {tokens} tokens"),
+                format!("{best} of the best differ, {above} above their bound, {wrong} of {read} logits and {every} of all wrong"),
+                best + above + wrong + every == 0);
+        }
+    }
+    Ok(())
+}
+
 /// Several Q6_K matrices against the same activations in one launch
 /// (`matvec_q6k_group`): every matrix's rows must be the ones-by-one launches'
 /// bit for bit, row counts that leave a block part empty included.
@@ -1135,6 +1216,67 @@ fn test_q6k_group(device: i32, stream: &Stream, report: &mut Report) -> Result<(
             }).count();
             report.case(&format!("Q6_K interleaved matrices, k {k}, {} rows, {n_tokens} tokens", rows[0]),
                 format!("{differ} values differ from the whole matrix's"), differ == 0);
+        }
+    }
+    Ok(())
+}
+
+/// Matrices of several types against the same activations in one launch
+/// (`matvec_wide_group`): every matrix's rows must be those of a launch of its
+/// own bit for bit, which test_matvec_q8 holds to the CPU's; also with the
+/// first one as two that take turns in it.
+fn test_wide_group(device: i32, stream: &Stream, report: &mut Report) -> Result<()> {
+    let types = [GgmlType::Q6_K, GgmlType::IQ4_XS, GgmlType::Q4_K, GgmlType::Q5_K];
+    for (k, rows) in [(2560usize, [512usize, 66, 4, 130]), (8192, [64, 4, 34, 2]), (256, [96, 130, 2048, 30])] {
+        for n in [2usize, 3, 8] {
+            for first in 0..types.len() {
+                let mut rng = Rng::new(0x3d_9000 + (k * 16 + n * 4 + first) as u64);
+                let of = |i: usize| types[(first + i) % types.len()];
+                let bytes = |i: usize| of(i).layout().map(|l| k / l.elements as usize * l.bytes as usize).unwrap();
+                let x = DeviceBuffer::<f32>::from_slice(device, &rng.floats(n * k), stream)?;
+                let xq = DeviceBuffer::<u8>::new(device, n * k / 32 * 36)?;
+                ops::quantize_act(x.as_ptr(), xq.as_mut_ptr(), n * k, stream)?;
+                let mut w = Vec::new();
+                for (i, &r) in rows.iter().enumerate() {
+                    let elems = of(i).layout().unwrap().elements as usize;
+                    w.push(DeviceBuffer::<u8>::from_slice(device, &random_blocks(&mut rng, of(i), r * k / elems), stream)?);
+                }
+                let out = || rows.iter().map(|&r| DeviceBuffer::<f32>::new(device, n * r)).collect::<std::result::Result<Vec<_>, _>>();
+                let (one, all) = (out()?, out()?);
+                for i in 0..rows.len() {
+                    ops::matvec_q8(ops::KernelType(of(i).id() as i32), w[i].as_ptr(), xq.as_ptr(), one[i].as_mut_ptr(), k,
+                        rows[i], n, bytes(i), stream)?;
+                }
+                let mat = |i: usize, at: usize, y: *mut std::ffi::c_void, rows: usize, run: usize| ops::WideMat {
+                    ty: ops::KernelType(of(i).id() as i32), w: w[i].offset_ptr(at * bytes(i)) as *const std::ffi::c_void,
+                    y, rows, row_bytes: bytes(i), run };
+                let name = format!("wide group from {}, k {k}, {n} tokens", of(0));
+                let mats: Vec<_> = (0..rows.len()).map(|i| mat(i, 0, all[i].as_mut_ptr().cast(), rows[i], 0)).collect();
+                if !ops::matvec_wide_group_takes(&mats, xq.as_ptr().cast(), k, n) {
+                    let off = std::env::var_os("AIRUN_NO_K_WIDE").is_some();
+                    report.case(&name, "one launch refused aligned matrices".into(), off);
+                    continue;
+                }
+                ops::matvec_wide_group(&mats, xq.as_ptr().cast(), k, n, stream)?;
+                let differ = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                let mut wrong = 0;
+                for i in 0..rows.len() {
+                    wrong += differ(&one[i].to_vec(stream)?, &all[i].to_vec(stream)?);
+                }
+                const RUN: usize = 16;
+                let half = rows[0] / 2;
+                if half % RUN == 0 {
+                    let halves = [mat(0, 0, all[0].as_mut_ptr().cast(), half, RUN), mat(1, 0, all[1].as_mut_ptr().cast(), rows[1], 0),
+                        mat(0, RUN, all[0].offset_ptr(n * half), half, RUN)];
+                    ops::matvec_wide_group(&halves, xq.as_ptr().cast(), k, n, stream)?;
+                    let (a, b) = (one[0].to_vec(stream)?, all[0].to_vec(stream)?);
+                    wrong += (0..n * rows[0]).filter(|i| {
+                        let (t, r) = (i / rows[0], i % rows[0]);
+                        a[*i].to_bits() != b[(r / RUN % 2 * n + t) * half + r / (2 * RUN) * RUN + r % RUN].to_bits()
+                    }).count();
+                }
+                report.case(&name, format!("{wrong} values differ from one launch a matrix"), wrong == 0);
+            }
         }
     }
     Ok(())

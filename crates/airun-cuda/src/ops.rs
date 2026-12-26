@@ -111,6 +111,32 @@ unsafe extern "C" {
         stream: ffi::Stream,
     ) -> Status;
 
+    fn airun_matvec_wide_group_takes(
+        types: *const i32,
+        w: *const *const c_void,
+        n_rows: *const i32,
+        row_bytes: *const u64,
+        count: i32,
+        xq: *const c_void,
+        k: i32,
+        n_tokens: i32,
+    ) -> i32;
+
+    fn airun_matvec_wide_group(
+        types: *const i32,
+        w: *const *const c_void,
+        y: *const *mut c_void,
+        n_rows: *const i32,
+        runs: *const i32,
+        row_bytes: *const u64,
+        count: i32,
+        stride: i32,
+        xq: *const c_void,
+        k: i32,
+        n_tokens: i32,
+        stream: ffi::Stream,
+    ) -> Status;
+
     fn airun_matvec_q6k_group_takes(
         w: *const *const c_void,
         n_rows: *const i32,
@@ -897,6 +923,76 @@ pub fn matvec_q6k_group(w: &[*const c_void], y: &[*mut c_void], n_rows: &[usize]
         unsafe {
             ffi::check(airun_matvec_q6k_group(w.as_ptr(), y.as_ptr(), rows.as_ptr(), runs.as_ptr(), w.len() as i32,
                 stride as i32, xq, k as i32, n_tokens as i32, row_bytes as u64, stream.raw()))
+        }
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = stream;
+        Err(CudaError::NotBuiltWithCuda)
+    }
+}
+
+/// One matrix of [`matvec_wide_group`]: its type, address, where its results
+/// go, rows, bytes a row, and as in [`matvec_q6k_group`] how many of its rows
+/// lie together before as many of another's (0: all of them).
+#[derive(Clone, Copy)]
+pub struct WideMat {
+    pub ty: KernelType,
+    pub w: *const c_void,
+    pub y: *mut c_void,
+    pub rows: usize,
+    pub row_bytes: usize,
+    pub run: usize,
+}
+
+/// Whether [`matvec_wide_group`] takes these matrices of width `k` against
+/// `n_tokens` quantized tokens at `xq`: 1..[`Q6K_GROUP_MAX`] of them, each
+/// Q4_K, Q5_K, IQ4_XS or Q6_K, 2 to 8 tokens. False without CUDA or with
+/// AIRUN_NO_K_WIDE=1.
+pub fn matvec_wide_group_takes(mats: &[WideMat], xq: *const c_void, k: usize, n_tokens: usize) -> bool {
+    if mats.is_empty() || mats.len() > Q6K_GROUP_MAX {
+        return false;
+    }
+    #[cfg(airun_cuda)]
+    {
+        let types: Vec<i32> = mats.iter().map(|m| m.ty.0).collect();
+        let w: Vec<*const c_void> = mats.iter().map(|m| m.w).collect();
+        let rows: Vec<i32> = mats.iter().map(|m| m.rows as i32).collect();
+        let row_bytes: Vec<u64> = mats.iter().map(|m| m.row_bytes as u64).collect();
+        // SAFETY: reads only the arrays, count entries each.
+        unsafe {
+            airun_matvec_wide_group_takes(types.as_ptr(), w.as_ptr(), rows.as_ptr(), row_bytes.as_ptr(),
+                mats.len() as i32, xq, k as i32, n_tokens as i32) != 0
+        }
+    }
+    #[cfg(not(airun_cuda))]
+    {
+        let _ = (xq, k, n_tokens);
+        false
+    }
+}
+
+/// [`matvec_q6k_group`] for matrices that may each have another type: `y = w . x`
+/// of each against the same quantized activations, in one launch. Check
+/// [`matvec_wide_group_takes`] first.
+pub fn matvec_wide_group(mats: &[WideMat], xq: *const c_void, k: usize, n_tokens: usize, stream: &Stream) -> Result<()> {
+    if !matvec_wide_group_takes(mats, xq, k, n_tokens) {
+        return Err(bad_arg("matvec_wide_group cannot take these matrices; check matvec_wide_group_takes first"));
+    }
+    #[cfg(airun_cuda)]
+    {
+        let types: Vec<i32> = mats.iter().map(|m| m.ty.0).collect();
+        let w: Vec<*const c_void> = mats.iter().map(|m| m.w).collect();
+        let y: Vec<*mut c_void> = mats.iter().map(|m| m.y).collect();
+        let rows: Vec<i32> = mats.iter().map(|m| m.rows as i32).collect();
+        let runs: Vec<i32> = mats.iter().map(|m| m.run as i32).collect();
+        let row_bytes: Vec<u64> = mats.iter().map(|m| m.row_bytes as u64).collect();
+        // SAFETY: each w is a device matrix of its rows of row_bytes, each y
+        // holds n_tokens * rows floats, xq n_tokens * k / 32 blocks; the
+        // arrays are read at launch.
+        unsafe {
+            ffi::check(airun_matvec_wide_group(types.as_ptr(), w.as_ptr(), y.as_ptr(), rows.as_ptr(), runs.as_ptr(),
+                row_bytes.as_ptr(), mats.len() as i32, 0, xq, k as i32, n_tokens as i32, stream.raw()))
         }
     }
     #[cfg(not(airun_cuda))]

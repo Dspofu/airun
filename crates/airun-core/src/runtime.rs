@@ -48,6 +48,7 @@ mod moe_few;
 mod head_share;
 #[path = "spare_vram.rs"]
 mod spare_vram;
+pub use draft_words::draft_parts_bytes;
 pub use head_share::head_share_bytes;
 pub use index_share::index_share_bytes;
 pub use ple_share::ple_share_bytes;
@@ -6170,16 +6171,11 @@ impl Runtime {
                 let rows = a.q.rows / 2;
                 // SAFETY: the gate's first run, inside the matrix.
                 let gate = unsafe { a.q.ptr().cast::<u8>().add(run * a.q.row_bytes) };
-                let parts = [(a.q.ptr(), st.q.as_mut_ptr(), rows, run), (a.k.ptr(), st.k.as_mut_ptr(), a.k.rows, 0),
-                    (a.v.ptr(), st.v.as_mut_ptr(), a.v.rows, 0), (gate.cast(), h.attn_gate.as_mut_ptr(), rows, run)];
-                if !st.q8act.valid.get() {
-                    ops::quantize_act(st.xb.as_ptr(), st.q8act.buf.as_mut_ptr(), n * a.q.k, stream)?;
-                    st.q8act.valid.set(true);
-                }
-                ops::matvec_q6k_group(&parts.iter().map(|p| p.0).collect::<Vec<_>>(),
-                    &parts.iter().map(|p| p.1).collect::<Vec<_>>(), &parts.iter().map(|p| p.2).collect::<Vec<_>>(),
-                    &parts.iter().map(|p| p.3).collect::<Vec<_>>(), 0, st.q8act.buf.as_ptr().cast(), a.q.k, n, a.q.row_bytes,
-                    stream)?;
+                let mats = [wide_mat(&a.q, a.q.ptr(), st.q.as_mut_ptr().cast(), rows, run),
+                    wide_mat(&a.k, a.k.ptr(), st.k.as_mut_ptr().cast(), a.k.rows, 0),
+                    wide_mat(&a.v, a.v.ptr(), st.v.as_mut_ptr().cast(), a.v.rows, 0),
+                    wide_mat(&a.q, gate.cast(), h.attn_gate.as_mut_ptr().cast(), rows, run)];
+                launch_group(&[&a.q, &a.k, &a.v, &a.q], &mats, &st.xb, n, &st.q8act, stream)?;
             } else {
                 // k and v read the same xb: one launch where the types allow.
                 let qkv = [(&a.q, &h.q_wide), (&a.k, &st.k), (&a.v, &st.v)];
@@ -6587,12 +6583,13 @@ impl Runtime {
         // ones reads the activations it quantized.
         let float = |w: &GpuTensor| !on_cpu(w) && !takes_q8(w, n) && !fp4_prefill(w, n, q8);
         let (mut joint, mut beside, mut after) = (vec![(&l.qkv, &sh.raw)], Vec::new(), Vec::new());
+        let with_qkv = |w: &GpuTensor| w.kernel_type() == l.qkv.kernel_type() || one_launch(&[&l.qkv, w], n, q8);
         for (w, out) in [(&l.alpha, &h.a), (&l.beta, &h.b)] {
-            if w.kernel_type() == l.qkv.kernel_type() { joint.push((w, out)) }
+            if with_qkv(w) { joint.push((w, out)) }
             else if float(w) { beside.push((w, out)) }
             else { after.push((w, out)) }
         }
-        let gate_joint = l.gate.kernel_type() == l.qkv.kernel_type();
+        let gate_joint = with_qkv(&l.gate);
         if gate_joint {
             joint.push((&l.gate, &h.z));
         }
@@ -8416,9 +8413,9 @@ fn matvec(
 }
 
 /// [`matvec`] of several matrices against the same fresh `x`, each into its
-/// own buffer. Q6_K matrices of one width on the wide decode kernel (decode,
-/// verify) go in one launch; anything else runs one by one, as matvec and
-/// matvec_reuse would.
+/// own buffer. Those the wide kernels take (decode, verify; [`one_launch`]) go
+/// in one launch; anything else runs one by one, as matvec and matvec_reuse
+/// would.
 fn matvec_group(ws: &[(&GpuTensor, &DeviceBuffer<f32>)], x: &DeviceBuffer<f32>, n: usize, q8: &QAct,
     stream: &Stream) -> Result<()> {
     q8.forget();
@@ -8426,16 +8423,54 @@ fn matvec_group(ws: &[(&GpuTensor, &DeviceBuffer<f32>)], x: &DeviceBuffer<f32>, 
 }
 
 /// Whether an attention layer whose query matrix has each head's output gate
-/// behind its query computes the two apart, with k and v, in one launch.
+/// behind its query computes the two apart, with k and v, in one launch
+/// ([`one_launch`]).
 fn gated_queries(a: &crate::model::AttentionWeights, n: usize, q8: &QAct) -> bool {
-    let q6k = |w: &GpuTensor| w.kernel_type().0 == 14 && w.k == a.q.k && w.row_bytes == a.q.row_bytes
-        && w.global_scale == 1.0 && !on_cpu(w) && takes_q8(w, n);
     // The variables that name another layout.
     let plain = ["AIRUN_ATTN_GATE_BLOCKED", "AIRUN_ATTN_GATE_FIRST"].iter().all(|k| std::env::var_os(k).is_none());
-    // SAFETY: the gate's first run starts inside the matrix (half of its rows).
-    plain && n <= 8 && [&a.q, &a.k, &a.v].into_iter().all(q6k)
-        && ops::matvec_q6k_group_takes(&[a.q.ptr(), a.q.ptr(), a.k.ptr(), a.v.ptr()],
-            &[a.q.rows / 2, a.q.rows / 2, a.k.rows, a.v.rows], q8.buf.as_ptr().cast(), a.q.k, n, a.q.row_bytes)
+    plain && n <= 8 && one_launch(&[&a.q, &a.q, &a.k, &a.v], n, q8)
+}
+
+/// Whether [`launch_group`] takes these matrices against `n` quantized tokens:
+/// all Q6_K of one row size, or with 2 to 8 tokens any of the wide kernels'
+/// types (ops::matvec_wide_group).
+fn one_launch(ws: &[&GpuTensor], n: usize, q8: &QAct) -> bool {
+    let Some(w0) = ws.first() else { return false };
+    ws.iter().all(|w| w.k == w0.k && w.global_scale == 1.0 && w.n_experts <= 1 && !on_cpu(w) && takes_q8(w, n))
+        && (all_q6k(ws, n, q8) || ops::matvec_wide_group_takes(
+            &ws.iter().map(|w| wide_mat(w, w.ptr(), std::ptr::null_mut(), w.rows, 0)).collect::<Vec<_>>(),
+            q8.buf.as_ptr().cast(), w0.k, n))
+}
+
+/// Whether ops::matvec_q6k_group takes these matrices.
+fn all_q6k(ws: &[&GpuTensor], n: usize, q8: &QAct) -> bool {
+    ws.iter().all(|w| w.kernel_type().0 == 14 && w.row_bytes == ws[0].row_bytes)
+        && ops::matvec_q6k_group_takes(&ws.iter().map(|w| w.ptr()).collect::<Vec<_>>(),
+            &ws.iter().map(|w| w.rows).collect::<Vec<_>>(), q8.buf.as_ptr().cast(), ws[0].k, n, ws[0].row_bytes)
+}
+
+/// `rows` rows of `w` from `at`, `run` at a time, and where their products go.
+fn wide_mat(w: &GpuTensor, at: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: usize, run: usize)
+    -> ops::WideMat {
+    ops::WideMat { ty: w.kernel_type(), w: at, y, rows, row_bytes: w.row_bytes, run }
+}
+
+/// The products of [`one_launch`]'s matrices `ws`, whole or in part (`mats`,
+/// one each), with `x`.
+fn launch_group(ws: &[&GpuTensor], mats: &[ops::WideMat], x: &DeviceBuffer<f32>, n: usize, q8: &QAct, stream: &Stream)
+    -> Result<()> {
+    let k = ws[0].k;
+    if !q8.valid.get() {
+        ops::quantize_act(x.as_ptr(), q8.buf.as_mut_ptr(), n * k, stream)?;
+        q8.valid.set(true);
+    }
+    let xq = q8.buf.as_ptr().cast();
+    if all_q6k(ws, n, q8) {
+        return Ok(ops::matvec_q6k_group(&mats.iter().map(|m| m.w).collect::<Vec<_>>(),
+            &mats.iter().map(|m| m.y).collect::<Vec<_>>(), &mats.iter().map(|m| m.rows).collect::<Vec<_>>(),
+            &mats.iter().map(|m| m.run).collect::<Vec<_>>(), 0, xq, k, n, ws[0].row_bytes, stream)?);
+    }
+    Ok(ops::matvec_wide_group(mats, xq, k, n, stream)?)
 }
 
 /// Whether an attention layer's output gate and the quantized input of its
@@ -8449,23 +8484,10 @@ fn gated_q8(a: &crate::model::AttentionWeights, n: usize, cfg: &Config, q8: &QAc
 /// [`matvec_group`] whose `x` may be quantized in `q8` already.
 fn matvec_group_reuse(ws: &[(&GpuTensor, &DeviceBuffer<f32>)], x: &DeviceBuffer<f32>, n: usize, q8: &QAct,
     stream: &Stream) -> Result<()> {
-    let Some(&(w0, _)) = ws.first() else { return Ok(()) };
-    let q6k = |w: &GpuTensor| w.kernel_type().0 == 14;   // Q6_K
-    let same = ws.len() >= 2 && ws.len() <= ops::Q6K_GROUP_MAX
-        && ws.iter().all(|&(w, _)| q6k(w) && w.k == w0.k && w.row_bytes == w0.row_bytes && w.global_scale == 1.0
-            && w.n_experts <= 1 && !on_cpu(w) && takes_q8(w, n));
-    if same {
-        let ptrs: Vec<*const std::ffi::c_void> = ws.iter().map(|(w, _)| w.ptr()).collect();
-        let rows: Vec<usize> = ws.iter().map(|(w, _)| w.rows).collect();
-        if ops::matvec_q6k_group_takes(&ptrs, &rows, q8.buf.as_ptr().cast(), w0.k, n, w0.row_bytes) {
-            if !q8.valid.get() {
-                ops::quantize_act(x.as_ptr(), q8.buf.as_mut_ptr(), n * w0.k, stream)?;
-                q8.valid.set(true);
-            }
-            let outs: Vec<*mut std::ffi::c_void> = ws.iter().map(|(_, o)| o.as_mut_ptr().cast()).collect();
-            return Ok(ops::matvec_q6k_group(&ptrs, &outs, &rows, &vec![0; ws.len()], 0, q8.buf.as_ptr().cast(), w0.k, n,
-                w0.row_bytes, stream)?);
-        }
+    let all: Vec<&GpuTensor> = ws.iter().map(|&(w, _)| w).collect();
+    if all.len() >= 2 && one_launch(&all, n, q8) {
+        let mats: Vec<_> = ws.iter().map(|(w, o)| wide_mat(w, w.ptr(), o.as_mut_ptr().cast(), w.rows, 0)).collect();
+        return launch_group(&all, &mats, x, n, q8, stream);
     }
     for &(w, out) in ws {
         matvec_reuse(w, x, out, n, q8, stream)?;

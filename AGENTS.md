@@ -85,7 +85,8 @@ crates/
     spec.rs            MTP speculative decoding
     draft_pace.rs      how many tokens each step drafts
     draft_words.rs     the words the drafts choose among
-    head_share.rs      a verify's output head on two GPUs
+    head_share.rs      a verify's output head on two GPUs (kernels/head_look.cu:
+                       its best tokens without reading all of it)
     delta_late.rs      delta-net states that take accepted tokens late
     span_plan.rs       which RAM experts a layer-by-layer prompt copies to VRAM
     cpu.rs, cpu/       CPU (AVX2, AVX-VNNI) matmuls for weights kept in RAM;
@@ -264,7 +265,11 @@ Every one of these has already produced a wrong conclusion here.
   Qwen4 step ran ~530 Q6_K launches, the small ones mostly fixed cost
   (inject 8192x4: ~3.5 us for 27 KB); ~200 fewer took ~0.6 ms off a ~15 ms
   `--draft 3` step on Qwen4-35B-A3B, bit-identical.
-  `AIRUN_NO_Q6K_GROUP=1` launches them one by one. The IQ types and Q2_0
+  `AIRUN_NO_Q6K_GROUP=1` launches them one by one. With 2–8 tokens Q4_K, Q5_K
+  and IQ4_XS have wide kernels too (`matvec_k_wide_kernel` in `wide.cu`,
+  `AIRUN_NO_K_WIDE=1`), whose blocks can hold matrices of different types:
+  where a file mixes them, a delta-net's gate or an attention's q/k/v still go
+  in one launch (`one_launch`, `airun_matvec_wide_group`). The IQ types and Q2_0
   take dp4a up to 63 tokens
   (`AIRUN_FOR_EACH_Q8_DECODE_ONLY_TYPE`, `Q8_DECODE_ONLY_MAX`), in passes of
   up to 8. Their f32 kernel was compute-bound on the grid lookups, and a 27B
@@ -341,10 +346,14 @@ Every one of these has already produced a wrong conclusion here.
     Of up to 8 tokens, four streams and Q8_0 matrices it is three
     (`hc_mix.cu`): the combine that ends the block before, the mix, and the
     quantized input of the block after. `AIRUN_NO_HC_FUSED=1`.
-  - Products of 1–8 tokens in Q6_K and BF16 (`wide.cu`), the mixes and the
-    experts read their matrix before they wait for their input
+  - Products of a few tokens in Q6_K, BF16, Q4_K, Q5_K and IQ4_XS (`wide.cu`),
+    the mixes and the experts read their matrix before they wait for their input
     (`AIRUN_PDL_HOLD`, *Kernel pitfalls*): in a graph its first bytes come in
-    while the kernel before still runs.
+    while the kernel before still runs. The mix's first and last kernel let the
+    next one start only once their own input is there: when all three did so
+    at once, four matrices were read at the same time and the last product
+    took twice as long, in the layers where nothing on another stream broke
+    the chain.
 
 ### NVFP4
 
@@ -570,7 +579,9 @@ Every one of these has already produced a wrong conclusion here.
   A kernel that reads its matrix ahead waits with `AIRUN_PDL_HOLD()` after
   that instead (`AIRUN_PDL_LAUNCH_NEXT()` first lets the next one start as
   well). Before the hold it may read only what no earlier kernel of the graph
-  and no other stream still writes.
+  and no other stream still writes. A kernel that depends on two others starts
+  early only on the stream of the later one; on another stream it starts when
+  that one has ended.
 - **A kernel that waits for a word in host memory** (`pool.cu`, `relay.cu`,
   `moe_few.cu`, `qsa_share.cu`) holds up everything behind it in its hardware
   queue, and streams past `CUDA_DEVICE_MAX_CONNECTIONS` share queues. Queue
@@ -1090,6 +1101,22 @@ Every one of these has already produced a wrong conclusion here.
   `AIRUN_NO_HEAD_PREVIEW=1`): when the whole vocabulary then says otherwise
   they are dropped, the same random numbers are used again and nothing of the
   guess has left the step.
+- **Neither GPU reads all of its part of a Q6_K head**
+  (`head_look.cu`, `AIRUN_NO_HEAD_LOOK=1`): with one draft its part was what
+  the next verify waited for. The copy lies in two parts, the two high bits of
+  every weight with the scales (39% of the bytes) and the four low ones. The
+  high part gives each logit an estimate and a bound 7 deviations above it;
+  the exact logits of the 256 best estimates give a floor; then only the
+  tokens whose bound reaches it get their exact logit, bit for bit that of the
+  whole product, and the rest −inf. The floor has to come from the best
+  estimates: from the highest bounds it let 9 of 10 rows through, because
+  those belong to the vocabulary's longest rows whatever their logits. It
+  gets the best 64 of a row right, so samplers that want every logit (no
+  top-k, grammar, logprobs, mirostat, top-n-sigma) have a verify graph of
+  their own with the whole product (`ShardedVerifyGraph::whole`,
+  `head_share_whole`). The other GPU has such a copy of the rows the drafts
+  choose from (`DraftParts`, ~52 MB for Flash-Next; without VRAM for it they
+  are read whole): the drafts and its first score of a verify use it.
 - **With temperature** (`Sampler::sample_draft`): drafts are drawn from the
   head's own distribution under the request's sampling settings (its 32 best
   tokens, `draft_draw`), the repeat, presence and frequency penalties over the
@@ -1404,9 +1431,15 @@ Measured; do not repeat without a new reason.
 - Pacing drafts by the drawn token's own q, by how sure the row is, or by both
   with the head's probability: none tells a taken draft better than the head's
   probability alone.
-- A Q4_K twin of `matvec_q6k_wide_kernel`: 5% over the f32 kernel on a 50 MB
-  matrix, nothing on smaller ones; Flash-Next's MTP head is Q8_0 where it
-  counts, whatever its file name says.
+- `matvec_k_wide_kernel` for one token: 5% over the f32 kernel on a 50 MB
+  matrix, nothing on smaller ones (with 2 to 4 it is 10–35% faster).
+- A delta-net layer's gate as a launch of its own beside `delta_verify`, or the
+  recurrence on the stream of the products so that the output product reads
+  ahead during it: both read what the other needs the memory for.
+- Drafts drawn from the head's estimates (`head_look.cu`) without the exact
+  logits of the best: 3 in 100 fewer were taken, more than the time it saved.
+- A block's kernels in one chain of early starts (each lets the next one in
+  before its own input is there): see the mixes in §7.
 - Holding `matvec_q6k_wide_kernel`'s 4-token variant to 96 registers with
   `__launch_bounds__` minimum blocks: its accumulators spill to the stack and
   it ran ~20x slower.
@@ -1460,6 +1493,13 @@ Measured; do not repeat without a new reason.
   took a page of the table for each one it read.
 - `--parallel` rows graphs captured in pieces per shard (like the verify's)
   instead of one per shard: no gain outside nsys, which inflates launches.
+- Accepting a step's drafts as a block instead of one by one (block
+  verification, Flash-Next at temperature 0.7): 0.4% more accepted drafts.
+- A correction of the MTP head learned from the model's own replies (low-rank
+  plus a bias per word): a first draft taken 60.8% of the times instead of
+  60.6% on replies it had not seen, less with more training.
+- Kernels instead of memcpy nodes for a verify graph's small copies: within
+  noise.
 - `--parallel` prefill parts sized from a least-squares fixed + per-token
   cost, at least 3x the fixed cost (Qwen4-35B-A3B, 17k-token prompt joining
   three streams): 512-token parts at ~500 tok/s against 420-600 with the

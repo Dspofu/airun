@@ -3028,6 +3028,37 @@ airun_status airun_matvec_q6k_group(const void* const* w, void* const* y, const 
     AIRUN_CHECK_LAUNCH();
 }
 
+// 1 when airun_matvec_wide_group takes these count matrices of width k, each of
+// its own type (types) and row size, against n_tokens rows at xq in one launch.
+int32_t airun_matvec_wide_group_takes(const int32_t* types, const void* const* w, const int32_t* n_rows,
+                                      const uint64_t* row_bytes, int32_t count, const void* xq, int32_t k,
+                                      int32_t n_tokens) {
+    if (count < 1 || count > Q6K_MATS) return 0;
+    for (int i = 0; i < count; ++i)
+        if (!k_wide_ok(types[i], w[i], xq, k, n_rows[i], n_tokens, row_bytes[i])) return 0;
+    return 1;
+}
+
+// airun_matvec_q6k_group for matrices of several types.
+airun_status airun_matvec_wide_group(const int32_t* types, const void* const* w, void* const* y, const int32_t* n_rows,
+                                     const int32_t* runs, const uint64_t* row_bytes, int32_t count, int32_t stride,
+                                     const void* xq, int32_t k, int32_t n_tokens, cudaStream_t stream) {
+    if (!airun_matvec_wide_group_takes(types, w, n_rows, row_bytes, count, xq, k, n_tokens)) return AIRUN_ERR_BAD_TYPE;
+    KMats mats = {};
+    for (int i = 0; i < count; ++i) {
+        mats.m.w[i] = (const uint8_t*)w[i];
+        mats.m.y[i] = (float*)y[i];
+        mats.m.rows[i] = n_rows[i];
+        mats.m.stride[i] = stride > 0 ? stride : n_rows[i];
+        mats.m.run[i] = runs[i];
+        mats.type[i] = types[i];
+        mats.row_bytes[i] = (int)row_bytes[i];
+    }
+    mats.m.count = count;
+    launch_k_wide(mats, xq, k, n_tokens, stream);
+    AIRUN_CHECK_LAUNCH();
+}
+
 airun_status airun_matvec_q8(
     int32_t type_id,
     const void* w,
@@ -3043,6 +3074,18 @@ airun_status airun_matvec_q8(
     if (n_rows <= 0 || n_tokens <= 0) return AIRUN_OK;
 
     const dim3 block(32, ROWS_PER_BLOCK);
+
+    if (type_id != AIRUN_TYPE_Q6_K && k_wide_ok(type_id, w, xq, k, n_rows, n_tokens, row_bytes)) {
+        KMats mats = {};
+        mats.m.w[0] = (const uint8_t*)w;
+        mats.m.y[0] = (float*)y;
+        mats.m.rows[0] = mats.m.stride[0] = n_rows;
+        mats.m.count = 1;
+        mats.type[0] = type_id;
+        mats.row_bytes[0] = (int)row_bytes;
+        launch_k_wide(mats, xq, k, n_tokens, stream);
+        AIRUN_CHECK_LAUNCH();
+    }
 
     // IQ types and Q2_0, up to AIRUN_Q8_DECODE_ONLY_MAX tokens: decode, MTP
     // verify and short prompt chunks, in passes of up to 8 tokens. The f32

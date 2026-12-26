@@ -702,6 +702,7 @@ measured again after the 2026-09-26 fix and is the best.
 | `AIRUN_NO_FP4=1` | NVFP4 prefill on the int8 MMQ (8-bit activations) instead of Blackwell's FP4 tensor cores (4-bit activations). Slower, slightly more exact. |
 | `AIRUN_NO_Q8_WIDE=1` | NVFP4 decode and verify go back to the one-warp-per-four-rows kernels. |
 | `AIRUN_NO_Q6K_WIDE=1` | Q6_K decode and verify (1–8 tokens) go back to the per-group kernels instead of the one that takes half a superblock a thread. |
+| `AIRUN_NO_K_WIDE=1` | Q4_K, Q5_K and IQ4_XS matrices against 2 to 8 tokens (a speculative verify) go back to the per-group kernels, and matrices of different types that read the same input are launched one by one. |
 | `AIRUN_NO_Q6K_GROUP=1` | Q6_K matrices that read the same input in decode and verify (hyper-connection down and inject, delta-net projections, q/k/v, a shared expert's gate and up) are launched one by one instead of together. |
 | `AIRUN_HC_INJECT_BF16=1` | Converts a quantized hyper-connection inject matrix to BF16 at load, so a step of up to 64 tokens takes it inside the norm's launch instead of a matvec and two quantizes of its own (80 launches a token fewer on Qwen4-35B-A3B NVFP4). Off by default: with `AIRUN_BF16_EXACT=1` too, that model's MTP drafts were accepted about a fifth less often (see Tasks.md, Warn). |
 | `AIRUN_BF16_EXACT=1` | Uploads the F32 MoE routers and delta-net alpha projections as BF16 when every value already is one: the same values in half the bytes, on a faster kernel. Off by default (see `AIRUN_HC_INJECT_BF16`). |
@@ -829,6 +830,7 @@ can delay kernels by ~8%, and two separate sessions vary by ~15%.
 | `AIRUN_NO_POOL_AHEAD=1` | That GPU no longer reads the experts it will probably be asked for into its L2 cache between two layers. |
 | `AIRUN_NO_HEAD_SHARE=1` | The output head of an MTP verify is scored by the GPU that holds it alone. |
 | `AIRUN_NO_HEAD_PREVIEW=1` | With the head on two GPUs, the next drafts wait for both parts instead of starting on what the first one says (they are dropped if the other disagrees). |
+| `AIRUN_NO_HEAD_LOOK=1` | With a Q6_K head on two GPUs, each reads every row of its part whole, instead of the high bits of all rows and the rest of the few that may be among the best. The same choices either way. |
 | `AIRUN_NO_INDEX_SHARE=1` | The searches of Qwen4's sparse attention in a verify stay on the GPU that runs the layers. |
 | `AIRUN_NO_PLE_SHARE=1` | So do the two products of Qwen4's n-gram block. |
 | `AIRUN_HOST_TIMING=1` | On stderr: how long the host takes to queue each forward pass (for decode, how much of it reading PLE rows), and the moves of experts between RAM and VRAM: how many, how large, and their speed. |

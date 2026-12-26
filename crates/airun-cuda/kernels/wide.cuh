@@ -17,6 +17,18 @@ struct Q6kMats {
 // quantized rows. The caller checked every matrix with q6k_wide_ok.
 void launch_q6k_wide(Q6kMats& mats, const void* xq, int k, int n_tokens, uint64_t row_bytes, cudaStream_t stream);
 
+// Matrices of Q4_K, Q5_K, IQ4_XS and Q6_K, each with its own type.
+struct KMats {
+    Q6kMats m;
+    int type[Q6K_MATS];
+    int row_bytes[Q6K_MATS];
+};
+
+// Whether launch_k_wide takes a matrix against n_tokens (2..8) quantized rows
+// (not with AIRUN_NO_K_WIDE=1), and the launch: launch_q6k_wide's.
+bool k_wide_ok(int type, const void* w, const void* xq, int k, int n_rows, int n_tokens, uint64_t row_bytes);
+void launch_k_wide(KMats& mats, const void* xq, int k, int n_tokens, cudaStream_t stream);
+
 // Whether launch_bf16_wide takes a BF16 matrix, and the launch.
 bool bf16_wide_ok(const void* w, const void* x, int k, int n_rows, int n_tokens, uint64_t row_bytes);
 void launch_bf16_wide(const void* w, const void* x, void* y, int k, int n_rows, int n_tokens, cudaStream_t stream);

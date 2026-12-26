@@ -224,3 +224,88 @@ fn narrow_q8_shapes() {
     }
     println!("{line}");
 }
+
+/// The dense matrices of a hybrid layer (2560 wide model) by type, 2 to 4
+/// tokens, in a captured graph: each type alone, then a Q6_K matrix followed
+/// by one of another type, as two launches and as one (matvec_wide_group).
+/// Matrices rotate past the L2.
+///
+///     cargo test --release -p airun-cuda --test matvec_bench mixed -- --ignored --nocapture
+///
+/// AIRUN_NO_K_WIDE=1 times the kernels the wide one replaced.
+#[test]
+#[ignore]
+fn mixed_dense_shapes() {
+    use airun_cuda::Graph;
+    use airun_cuda::ops::WideMat;
+    let dev: i32 = std::env::var("AIRUN_BENCH_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    device::set_device(dev).unwrap();
+    let stream = Stream::new(dev).unwrap();
+    const MAX_K: usize = 6144;
+    let act: Vec<f32> = (0..4 * MAX_K).map(|i| ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 0.3).collect();
+    let act = DeviceBuffer::<f32>::from_slice(dev, &act, &stream).unwrap();
+    let xq = DeviceBuffer::<u8>::new(dev, 4 * MAX_K / 32 * 36 + 64).unwrap();
+    let y = DeviceBuffer::<f32>::new(dev, 8 * 10240).unwrap();
+    // Random codes under sane scales would need every layout here; the time
+    // does not depend on the values.
+    let pool_bytes = 192usize << 20;
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<u8> = (0..pool_bytes).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    let pool = DeviceBuffer::<u8>::from_slice(dev, &noise, &stream).unwrap();
+    let time = |bytes: usize, launch: &dyn Fn(usize)| {
+        let step = bytes.next_multiple_of(256);
+        let copies = pool_bytes / step;
+        let launches = copies.max(32);
+        Graph::begin_capture(&stream).unwrap();
+        for i in 0..launches {
+            launch(i % copies * step);
+        }
+        let g = Graph::end_capture(&stream).unwrap();
+        g.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            g.launch(&stream).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let us = t.elapsed().as_secs_f64() * 1e6 / (20 * launches) as f64;
+        format!("{us:6.1} us ({:3.0} GB/s)", bytes as f64 / us / 1e3)
+    };
+    let mat = |ty: i32, block: usize, rows: usize, k: usize, at: usize, out: usize| WideMat {
+        ty: KernelType(ty), w: pool.offset_ptr(at) as *const _, y: y.offset_ptr(out).cast(), rows, row_bytes: k / 256 * block, run: 0,
+    };
+    let one = |m: WideMat, k: usize, n: usize|
+        ops::matvec_q8(m.ty, m.w, xq.as_ptr(), m.y, k, m.rows, n, m.row_bytes, &stream).unwrap();
+    let types = [("Q6_K", 14, 210usize), ("IQ4_XS", 23, 136), ("Q4_K", 12, 144), ("Q5_K", 13, 176)];
+    for (rows, k) in [(6144usize, 2560usize), (10240, 2560), (2560, 6144)] {
+        for (name, id, block) in types {
+            let mut line = format!("{rows:>5} x {k:<4} {name:>6}:");
+            for n in [2usize, 3, 4] {
+                ops::quantize_act(act.as_ptr(), xq.as_mut_ptr(), n * k, &stream).unwrap();
+                line.push_str(&format!("  {n} tok {}",
+                    time(rows * k / 256 * block, &|at| one(mat(id, block, rows, k, at, 0), k, n))));
+            }
+            println!("{line}");
+        }
+    }
+    // qkv in Q6_K, the gate in each type.
+    let (big, small, k) = (6144usize, 6144usize, 2560usize);
+    let first = (big * k / 256 * 210).next_multiple_of(256);
+    for (name, id, block) in types {
+        for joint in [false, true] {
+            let mut line = format!("Q6_K + {name:>6}, {}:", if joint { "one launch  " } else { "two launches" });
+            for n in [2usize, 3, 4] {
+                ops::quantize_act(act.as_ptr(), xq.as_mut_ptr(), n * k, &stream).unwrap();
+                line.push_str(&format!("  {n} tok {}", time(first + small * k / 256 * block, &|at| {
+                    let m = [mat(14, 210, big, k, at, 0), mat(id, block, small, k, at + first, 4 * big)];
+                    if joint && ops::matvec_wide_group_takes(&m, xq.as_ptr().cast(), k, n) {
+                        ops::matvec_wide_group(&m, xq.as_ptr().cast(), k, n, &stream).unwrap();
+                    } else {
+                        m.into_iter().for_each(|m| one(m, k, n));
+                    }
+                })));
+            }
+            println!("{line}");
+        }
+    }
+}

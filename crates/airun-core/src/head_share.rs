@@ -17,12 +17,19 @@
 //! will: the next drafts start on the strength of them, and are dropped when
 //! the whole vocabulary says otherwise ([`Runtime::head_preview`]).
 //!
+//! The layers' GPU holds up the next pass with its part where a step has one
+//! draft. It holds a Q6_K matrix in two parts and reads the 39% with the high
+//! bits of every weight, then all of the few rows whose logit may be among the
+//! best ([`Look`], kernels/head_look.cu); the whole product runs where the
+//! sampler wants every logit.
+//!
 //! AIRUN_NO_HEAD_SHARE=1 leaves the head to the GPU that holds it,
-//! AIRUN_NO_HEAD_PREVIEW=1 waits for both parts before the next drafts.
+//! AIRUN_NO_HEAD_PREVIEW=1 waits for both parts before the next drafts,
+//! AIRUN_NO_HEAD_LOOK=1 reads every row whole.
 
 use super::*;
 use crate::sample::SPARSE_CANDIDATES;
-use airun_cuda::relay;
+use airun_cuda::{head_look, relay};
 
 pub(super) struct HeadShare {
     /// The shard with the model's last layer.
@@ -31,8 +38,10 @@ pub(super) struct HeadShare {
     pub(super) split: usize,
     /// The most tokens of a verify it has room for.
     rows: usize,
-    /// The output matrix from row `split` on, and the final mix.
+    /// The output matrix from row `split` on (its rows' high parts with
+    /// `look`), and the final mix.
     weight: GpuTensor,
+    look: Option<Look>,
     mix: crate::model::HcMix,
     logits: DeviceBuffer<f32>,
     best: DeviceBuffer<f32>,
@@ -56,6 +65,32 @@ pub(super) struct HeadShare {
 
 const REST: usize = 0;
 const HERE: usize = 1;
+
+/// The rows' low parts, and what a look at the high ones leaves beside the
+/// estimates: the bounds, the ranking of the estimates, its scratch and the
+/// exact logits it leads to.
+struct Look {
+    low: DeviceBuffer<u8>,
+    upper: DeviceBuffer<f32>,
+    ranked: DeviceBuffer<f32>,
+    scratch: DeviceBuffer<f32>,
+    floor: DeviceBuffer<f32>,
+    /// The last verify's logits are those of every token.
+    whole: std::cell::Cell<bool>,
+}
+
+// A look gets no more of a row's best logits right than that.
+const _: () = assert!(SPARSE_CANDIDATES <= head_look::TOP);
+
+/// Bytes of a row's two parts, where a GPU looks at the `take` rows of the
+/// head it scores before it reads them: `k` weights of type `ty`, up to `rows`
+/// tokens.
+pub(super) fn look_bytes(k: usize, ty: ops::KernelType, take: usize, rows: usize) -> Option<(usize, usize)> {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var("AIRUN_NO_HEAD_LOOK").is_ok_and(|v| v.trim() != "0"));
+    let fits = take >= head_look::MIN_ROWS && take % head_look::PARTS == 0 && rows <= head_look::TOKENS;
+    head_look::row_bytes(k).filter(|_| !off && ty == ops::Q6_K && fits)
+}
 
 /// A verify's rows and streams on their way to the other GPU (relay.cu).
 struct Relay {
@@ -187,6 +222,45 @@ fn copy_rows(t: &GpuTensor, rows: std::ops::Range<usize>, from: &Stream, device:
     })
 }
 
+/// [`copy_rows`] of Q6_K rows as their high parts, `bytes.0` a row, and their
+/// low ones, `bytes.1` a row.
+fn copy_rows_parted(t: &GpuTensor, rows: std::ops::Range<usize>, bytes: (usize, usize), from: &Stream, device: i32,
+    to: &Stream) -> Result<(GpuTensor, DeviceBuffer<u8>)> {
+    const PART: usize = 16 << 10;
+    device::set_device(device)?;
+    let (high, low) = (DeviceBuffer::<u8>::new(device, rows.len() * bytes.0)?, DeviceBuffer::<u8>::new(device, rows.len() * bytes.1)?);
+    let most = rows.len().min(PART);
+    let pinned = |n: usize| airun_cuda::PinnedBuffer::<u8>::new(most * n);
+    let (mut whole, mut hi, mut lo) = (pinned(t.row_bytes)?, pinned(bytes.0)?, pinned(bytes.1)?);
+    for at in (0..rows.len()).step_by(PART) {
+        let n = (rows.len() - at).min(PART);
+        device::set_device(t.device)?;
+        t.data.copy_to_host_at((rows.start + at) * t.row_bytes, &mut whole.as_mut_slice()[..n * t.row_bytes], from)?;
+        from.synchronize()?;
+        head_look::split_rows(&whole.as_slice()[..n * t.row_bytes], t.k, &mut hi.as_mut_slice()[..n * bytes.0],
+            &mut lo.as_mut_slice()[..n * bytes.1]);
+        device::set_device(device)?;
+        high.copy_from_host_at(at * bytes.0, &hi.as_slice()[..n * bytes.0], to)?;
+        low.copy_from_host_at(at * bytes.1, &lo.as_slice()[..n * bytes.1], to)?;
+        to.synchronize()?;
+    }
+    Ok((GpuTensor {
+        data: high,
+        host_experts: None,
+        mapped: None,
+        ty: t.ty,
+        k: t.k,
+        rows: rows.len(),
+        row_bytes: bytes.0,
+        expert_stride: 0,
+        n_experts: 0,
+        device,
+        global_scale: t.global_scale,
+        expert_scale: None,
+        ram: None,
+    }, low))
+}
+
 /// The first token the other GPU leaves to the GPU of the layers if the
 /// drafts are to start on its candidates: the end of the drafts' own
 /// vocabulary. None where they cannot.
@@ -231,8 +305,15 @@ pub fn head_share_bytes(gguf: &airun_gguf::GgufFile, config: &Config, draft: usi
     // A 16-bit head goes in as Q8_0, split by the GPUs' speeds like any but Q6_K.
     let bytes = crate::model::head_q8_bytes(gguf).map_or(t.nbytes, |(_, q8)| q8);
     let mix = gguf.tensors().iter().filter(|t| t.name.starts_with("output_hc")).map(|t| t.nbytes).sum();
-    rows_taken(config.vocab_size, ops::KernelType(t.ty.id() as i32), home, out)
-        .map_or(0, |take| taken_bytes(take, bytes as usize / config.vocab_size, draft + 1, mix))
+    let ty = ops::KernelType(t.ty.id() as i32);
+    rows_taken(config.vocab_size, ty, home, out).map_or(0, |take| {
+        // In two parts: a second row of floats a token, the bounds.
+        let (row, floats) = match look_bytes(config.n_embd, ty, take, draft + 1) {
+            Some((hi, lo)) => (hi + lo, 2),
+            None => (bytes as usize / config.vocab_size, 1),
+        };
+        taken_bytes(take, row, floats * (draft + 1), mix)
+    })
 }
 
 impl Runtime {
@@ -279,7 +360,23 @@ impl Runtime {
             up: copy(&from.up, 0..from.up.rows)?,
             inject: None,
         };
-        let weight = copy(self.model.output_tensor(), split..vocab)?;
+        let w = self.model.output_tensor();
+        let bytes = look_bytes(d, w.kernel_type(), take, rows).filter(|_| w.global_scale == 1.0);
+        let parted = ops::topk_scratch(rows * head_look::PARTS, take / head_look::PARTS, head_look::TOP);
+        let (weight, look) = match bytes.zip(parted) {
+            Some((bytes, scratch)) => {
+                let (weight, low) = copy_rows_parted(w, split..vocab, bytes, &out.stream, home.device, &home.stream)?;
+                (weight, Some(Look {
+                    low,
+                    upper: DeviceBuffer::new(home.device, rows * take)?,
+                    ranked: DeviceBuffer::new(home.device, rows * head_look::RANKED)?,
+                    scratch: DeviceBuffer::new(home.device, scratch)?,
+                    floor: DeviceBuffer::new(home.device, rows * head_look::FLOOR)?,
+                    whole: Default::default(),
+                }))
+            }
+            None => (copy(w, split..vocab)?, None),
+        };
         home.stream.synchronize()?;
         let best = |dev: i32, f: usize| -> Result<_> {
             device::set_device(dev)?;
@@ -293,7 +390,7 @@ impl Runtime {
         let near = self.pool.as_ref().map_or(home.device, |p| p.stream().device());
         let relay = Relay::new(rows, hw / d, d, &home.stream, &out.stream, near)?;
         self.head_share = Some(HeadShare {
-            si, split, rows, weight, mix, best, scratch, best_host, rest, preview, one, relay,
+            si, split, rows, weight, look, mix, best, scratch, best_host, rest, preview, one, relay,
             logits: DeviceBuffer::new(home.device, rows * take)?,
             extra: Vec::new(),
             landed: airun_cuda::PinnedBuffer::new(2)?,
@@ -321,7 +418,7 @@ impl Runtime {
         st.join.record(&st.side)?;
         self.hc_mix(h.si, &h.mix, false, n, cfg)?;
         // A quarter of the bytes, and what the product would make of the rows.
-        let blocks = (2..64).contains(&n) && st.q8act.mixed.get() && takes_q8(&h.weight, n);
+        let blocks = (2..64).contains(&n) && st.q8act.mixed.get() && (h.look.is_some() || takes_q8(&h.weight, n));
         r.blocks.set(r.blocks.get() & !(1 << (n % 64)) | u64::from(blocks) << (n % 64));
         let rows = if blocks { st.q8act.buf.as_ptr() } else { st.xb.as_ptr() };
         relay::post(r.rows.device_ptr(st.device)?.cast_mut(), rows, r.row_bytes(n, d), r.sent.as_mut_ptr(),
@@ -343,21 +440,36 @@ impl Runtime {
         Ok(device::set_device(self.states[h.si].device)?)
     }
 
-    /// The candidates among this GPU's tokens, on their way to the host.
-    pub(super) fn head_share_score(&mut self, n: usize) -> Result<()> {
+    /// The candidates among this GPU's tokens, on their way to the host;
+    /// `whole`: and every token's logit, for a sampler that wants them.
+    pub(super) fn head_share_score(&mut self, n: usize, whole: bool) -> Result<()> {
         let Some(h) = self.head_share.as_mut() else { return Ok(()) };
         let st = &self.states[h.si];
         let k = SPARSE_CANDIDATES;
         st.q8act.start_block();
-        matvec_reuse(&h.weight, &st.xb, &h.logits, n, &st.q8act, &st.stream)?;
+        match h.look.as_ref() {
+            Some(look) => {
+                let p = h.product(look, st, n)?;
+                if whole {
+                    head_look::exact(&p, None, h.logits.as_mut_ptr().cast(), &st.stream)?;
+                } else {
+                    head_look::look(&p, h.logits.as_mut_ptr(), look.upper.as_mut_ptr(), &st.stream)?;
+                    ops::topk_rows(h.logits.as_ptr(), n * head_look::PARTS, h.weight.rows / head_look::PARTS, head_look::TOP,
+                        look.ranked.as_mut_ptr(), look.scratch.as_mut_ptr(), &st.stream)?;
+                    let among = (look.upper.as_ptr(), look.ranked.as_ptr(), look.floor.as_mut_ptr());
+                    head_look::exact(&p, Some(among), h.logits.as_mut_ptr().cast(), &st.stream)?;
+                }
+            }
+            None => matvec_reuse(&h.weight, &st.xb, &h.logits, n, &st.q8act, &st.stream)?,
+        }
         ops::topk_rows(h.logits.as_ptr(), n, h.weight.rows, k, h.best.as_mut_ptr(), h.scratch.as_mut_ptr(), &st.stream)?;
         h.post(HERE, st.device, &h.best, &h.best_host, n, &st.stream)
     }
 
     /// The other GPU's part, queued ahead: it waits for the mixed rows and
     /// scores its tokens while the streams follow into x, where the drafts read
-    /// them.
-    pub(super) fn head_share_rest(&self, n: usize) -> Result<()> {
+    /// them. `whole`: every logit, as in [`Self::head_share_score`].
+    pub(super) fn head_share_rest(&self, n: usize, whole: bool) -> Result<()> {
         let Some(h) = self.head_share.as_ref() else { return Ok(()) };
         let cfg = &self.model.config;
         let st = &self.states[h.si + 1];
@@ -376,12 +488,13 @@ impl Runtime {
             r.taken.offset_ptr(1), r.mark(STREAMS, st.device)?, stop, &st.side)?;
         relay::unpack(st.x.as_mut_ptr(), r.kept.as_ptr(), streams, d, &st.side)?;
         st.join.record(&st.side)?;
-        self.head_share_rest_score(n)?;
+        self.head_share_rest_score(n, whole)?;
         Ok(st.stream.wait_for(&st.join)?)
     }
 
-    /// The candidates among the other GPU's tokens, from rows it has.
-    fn head_share_rest_score(&self, n: usize) -> Result<()> {
+    /// The candidates among the other GPU's tokens, from rows it has; `whole`:
+    /// and every token's logit.
+    fn head_share_rest_score(&self, n: usize, whole: bool) -> Result<()> {
         let (Some(h), Some(sp)) = (self.head_share.as_ref(), self.spec.as_ref()) else { return Ok(()) };
         let (d, k, logits) = (self.model.config.n_embd, SPARSE_CANDIDATES, &sp.logits);
         let st = &self.states[h.si + 1];
@@ -394,8 +507,11 @@ impl Runtime {
                     ops::quantize_act(st.xb.as_ptr(), st.q8act.buf.as_mut_ptr(), n * d, &st.stream)?;
                     st.q8act.valid.set(true);
                 }
-                ops::matvec_q6k_group(&[w.ptr(), x.rows()], &[logits.as_mut_ptr(), logits.offset_ptr(h.split)],
-                    &[h.split, e], &[0, 0], h.split + e, st.q8act.buf.as_ptr().cast(), d, n, w.row_bytes, &st.stream)?;
+                let xq = st.q8act.buf.as_ptr().cast();
+                if whole || !x.best(xq, d, n, logits, &st.stream)? {
+                    ops::matvec_q6k_group(&[w.ptr(), x.rows()], &[logits.as_mut_ptr(), logits.offset_ptr(h.split)],
+                        &[h.split, e], &[0, 0], h.split + e, xq, d, n, w.row_bytes, &st.stream)?;
+                }
             }
             None => matvec_prefix(w, h.split, &st.xb, logits, n, &st.q8act, &st.stream)?,
         }
@@ -418,8 +534,9 @@ impl Runtime {
             &st.stream)?)
     }
 
-    /// The last verify's logits there, unless they still are: drafts begun
-    /// ahead of the verdict wrote over them.
+    /// The last verify's logits there, every one of them, unless they still
+    /// are: drafts begun ahead of the verdict wrote over them, or its score left
+    /// some out.
     pub(super) fn head_share_restore(&self, n: usize) -> Result<()> {
         let Some(h) = self.head_share.as_ref().filter(|h| h.relay.stale.replace(false)) else { return Ok(()) };
         let (r, st) = (&h.relay, &self.states[h.si + 1]);
@@ -430,20 +547,42 @@ impl Runtime {
         ops::copy_words(rows, words, r.rows.device_ptr(st.device)?, words, words, 1, &st.stream)?;
         st.q8act.forget();
         st.q8act.valid.set(blocks);
-        self.head_share_rest_score(n)
+        self.head_share_rest_score(n, true)
     }
 
-    /// Before a verify whose candidates [`HeadShare::has_landed`] tells of.
-    pub(super) fn head_share_expect(&mut self) -> Result<()> {
+    /// Every logit of the last verify's `n` rows on the layers' GPU, if its
+    /// score left some out.
+    pub(super) fn head_share_whole(&self, n: usize) -> Result<()> {
+        let Some(h) = self.head_share.as_ref() else { return Ok(()) };
+        let Some(look) = h.look.as_ref().filter(|l| !l.whole.replace(true)) else { return Ok(()) };
+        let (r, st) = (&h.relay, &self.states[h.si]);
+        device::set_device(st.device)?;
+        // The rows as they went to the other GPU: a pass since may have
+        // written over them here.
+        let blocks = r.blocks.get() >> (n % 64) & 1 == 1;
+        let rows = if blocks { st.q8act.buf.as_mut_ptr() } else { st.xb.as_mut_ptr() };
+        let words = r.row_bytes(n, self.model.config.n_embd) / 4;
+        ops::copy_words(rows, words, r.rows.device_ptr(st.device)?, words, words, 1, &st.stream)?;
+        st.q8act.forget();
+        st.q8act.valid.set(blocks);
+        head_look::exact(&h.product(look, st, n)?, None, h.logits.as_mut_ptr().cast(), &st.stream)?;
+        st.q8act.forget();
+        Ok(())
+    }
+
+    /// Before a verify whose candidates [`HeadShare::has_landed`] tells of;
+    /// `whole`: with every logit.
+    pub(super) fn head_share_expect(&mut self, whole: bool) -> Result<()> {
         let (Some(h), Some(sp)) = (self.head_share.as_mut(), self.spec.as_ref()) else { return Ok(()) };
         if h.relay.open.replace(true) {
             h.relay.settle(&self.states[h.si].stream, &self.states[h.si + 1].stream)?;
             h.relay.open.set(true);
         }
-        h.relay.stale.set(false);
+        let words = sp.words.as_ref().filter(|_| h.preview);
+        h.relay.stale.set(!whole && words.is_some_and(|x| x.looks()));
         h.landed.as_mut_slice().fill(-1);
         h.extra.clear();
-        if let Some(x) = sp.words.as_ref().filter(|_| h.preview) {
+        if let Some(x) = words {
             h.extra.extend_from_slice(x.tokens());
         }
         Ok(())
@@ -451,6 +590,23 @@ impl Runtime {
 }
 
 impl HeadShare {
+    /// What scores the `n` rows of xb, whose blocks it makes if they are not
+    /// there.
+    fn product(&self, look: &Look, st: &DeviceState, n: usize) -> Result<head_look::Product> {
+        if !st.q8act.valid.get() {
+            ops::quantize_act(st.xb.as_ptr(), st.q8act.buf.as_mut_ptr(), n * self.weight.k, &st.stream)?;
+            st.q8act.valid.set(true);
+        }
+        Ok(head_look::Product { hi: self.weight.ptr(), lo: look.low.as_ptr().cast(), xq: st.q8act.buf.as_ptr().cast(),
+            k: self.weight.k, rows: self.weight.rows, tokens: n })
+    }
+
+    /// Whether the score of a verify leaves tokens out unless it is asked for
+    /// `whole` ([`Runtime::head_share_score`]); notes what the next one is.
+    pub(super) fn looks(&self, whole: bool) -> bool {
+        self.look.as_ref().map(|l| l.whole.set(whole)).is_some()
+    }
+
     /// Candidates `best` of `n` rows to `host`, then their mark.
     fn post(&self, which: usize, device: i32, best: &DeviceBuffer<f32>, host: &airun_cuda::PinnedBuffer<f32>, n: usize,
         stream: &Stream) -> Result<()> {

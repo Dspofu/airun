@@ -411,6 +411,8 @@ pub fn load(
             sizes.output = sizes.output - stored + q8;
         }
     }
+    // With it go the rows its drafts score, in two parts.
+    let head_bytes = head_bytes + crate::runtime::draft_parts_bytes(&gguf, &config, if load_mtp { draft } else { 0 });
     let auto;
     let opts = if opts.ctx_auto {
         let ctx = auto_ctx(&config, &sizes, &devices, opts, load_mtp.then_some(head_bytes));

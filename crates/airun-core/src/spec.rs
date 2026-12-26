@@ -53,6 +53,8 @@ pub(super) struct Spec {
     /// with the picks; and how many rows' the last one brought.
     cands_wanted: bool,
     cands_rows: usize,
+    /// The next verifies are sampled from all of their logits.
+    whole_wanted: bool,
     /// The last verify's, when two GPUs scored it (head_share.rs).
     merged: Option<Vec<(u32, f32)>>,
     /// Drafts drawn as the sampler would draw them; None when the draft
@@ -353,6 +355,10 @@ impl Spec {
 pub(super) struct ShardedVerifyGraph {
     /// Per shard, its pieces in launch order; empty until captured.
     graphs: Vec<Vec<airun_cuda::Graph>>,
+    /// In the place of the last piece of the shards that look at their part of
+    /// the head's rows first, the layers' and the other: every logit
+    /// (head_share.rs).
+    whole: [Option<airun_cuda::Graph>; 2],
     tokens: airun_cuda::PinnedBuffer<i32>,
     positions: airun_cuda::PinnedBuffer<i32>,
 }
@@ -540,6 +546,7 @@ impl Runtime {
             picks_host: airun_cuda::PinnedBuffer::new(rows)?,
             scratch: DeviceBuffer::new(dev, ops::ARGMAX_SCRATCH)?,
             cands_wanted: false,
+            whole_wanted: false,
             cands_rows: 0,
             merged: None,
             draw: {
@@ -1565,14 +1572,20 @@ impl Runtime {
         }
         let (ptrs, sizes) = (parts.iter().map(|p| p.0).collect::<Vec<_>>(), parts.iter().map(|p| p.2).collect::<Vec<_>>());
         // The last mix left the row's Q8 blocks.
-        if st.q8act.mixed.get() && out_w.kernel_type() == ops::Q6_K
-            && ops::matvec_q6k_group_takes(&ptrs, &sizes, st.q8act.buf.as_ptr().cast(), d, 1, out_w.row_bytes) {
-            ops::matvec_q6k_group(&ptrs, &parts.iter().map(|p| p.1).collect::<Vec<_>>(), &sizes, &vec![0; parts.len()], 0,
-                st.q8act.buf.as_ptr().cast(), d, 1, out_w.row_bytes, stream)?;
-        } else {
-            for &(w, out, n) in &parts {
+        let blocks = st.q8act.mixed.get().then(|| st.q8act.buf.as_ptr().cast());
+        let looked = match (blocks, sp.words.as_ref()) {
+            (Some(xq), Some(x)) => x.best(xq, d, 1, &sp.logits, stream)?,
+            _ => false,
+        };
+        let together = blocks.filter(|&xq| out_w.kernel_type() == ops::Q6_K
+            && ops::matvec_q6k_group_takes(&ptrs, &sizes, xq, d, 1, out_w.row_bytes));
+        match together {
+            _ if looked => {}
+            Some(xq) => ops::matvec_q6k_group(&ptrs, &parts.iter().map(|p| p.1).collect::<Vec<_>>(), &sizes,
+                &vec![0; parts.len()], 0, xq, d, 1, out_w.row_bytes, stream)?,
+            None => for &(w, out, n) in &parts {
                 ops::matvec(out_w.kernel_type(), w, st.xb.as_ptr(), out, d, n, 1, out_w.row_bytes, stream)?;
-            }
+            },
         }
         let pick = sp.picks.offset_ptr(slot);
         if let Some(w) = sp.draw.as_ref() {
@@ -1913,6 +1926,7 @@ impl Runtime {
         let st = self.states.last().expect("a runtime has at least one device");
         if let Some(h) = self.head_share.as_ref().filter(|_| self.sp().merged.is_some()) {
             self.head_share_restore(n)?;
+            self.head_share_whole(n)?;
             let home = &self.states[h.shard()];
             for (r, row) in dst.chunks_exact_mut(vocab).enumerate().take(n) {
                 let (low, high) = row.split_at_mut(h.split);
@@ -2105,8 +2119,13 @@ impl Runtime {
         let shards = self.states.len();
         // The shard that scores part of the vocabulary, behind its layers.
         let share = self.shared_head(n).map(|h| h.shard());
+        let whole = self.sp().whole_wanted && share.is_some();
+        // A graph of its own only where the usual one leaves tokens out.
+        let looks = self.shared_head(n).is_some_and(|h| h.looks(whole))
+            || self.sp().words.as_ref().is_some_and(|x| x.looks());
+        let whole = looks && whole;
         if share.is_some() {
-            self.head_share_expect()?;
+            self.head_share_expect(whole)?;
         }
         let taken = {
             let sp = self.spec.as_mut().expect("set up by spec_init");
@@ -2119,6 +2138,7 @@ impl Runtime {
             Some(vg) => vg,
             None => ShardedVerifyGraph {
                 graphs: (0..shards).map(|_| Vec::new()).collect(),
+                whole: [None, None],
                 tokens: airun_cuda::PinnedBuffer::new(n)?,
                 positions: airun_cuda::PinnedBuffer::new(n)?,
             },
@@ -2131,10 +2151,16 @@ impl Runtime {
             vg.positions.as_mut_slice()[i] = (self.n_past + i) as i32;
         }
         let mut result = self.pool_ready(n, true);
-        let ple_shared = result.is_ok() && self.ple_expect(n)?;
+        // The first piece needs nothing of the pool's GPU, which has until the
+        // n-gram layer to multiply its rows: where all is captured the layers'
+        // GPU starts first.
+        let all = vg.graphs.iter().enumerate()
+            .all(|(si, g)| !g.is_empty() || whole && si > 0 && share == Some(si - 1) && vg.whole[1].is_some());
+        let first = all && self.decode_pieces(0).first().is_some_and(|p| !p.ple);
+        let mut ple_shared = !first && result.is_ok() && self.ple_expect(n)?;
         let mut unstaged = ple_shared;
         // Nothing on a GPU may wait for the host while it captures (pool_ready).
-        if unstaged && vg.graphs.iter().any(Vec::is_empty) {
+        if unstaged && !all {
             result = self.ple_fill(vg.tokens.as_slice());
             self.ple_staged();
             unstaged = false;
@@ -2146,11 +2172,13 @@ impl Runtime {
                 if result.is_err() { break; }
             }
             device::set_device(self.states[si].device)?;
-            let built = !vg.graphs[si].is_empty();
-            self.spec.as_mut().expect("set up by spec_init").captured |= !built;
             let pieces = self.decode_pieces(si);
             for pi in 0..pieces.len() + usize::from(share == Some(si)) {
                 let piece = pieces.get(pi);
+                let rest = piece.is_some_and(|p| p.output);
+                let every = whole && (piece.is_none() || rest);
+                let built = if every { vg.whole[usize::from(rest)].is_some() } else { vg.graphs[si].len() > pi };
+                self.spec.as_mut().expect("set up by spec_init").captured |= !built;
                 if share == Some(si) && pi + 1 == pieces.len() {
                     result = self.head_share_near();
                     if result.is_err() { break 'shards; }
@@ -2162,12 +2190,16 @@ impl Runtime {
                     self.defer = true;
                     self.skip_logits = true;
                     airun_cuda::Graph::begin_capture(&self.states[si].stream)?;
-                    let queued = self.queue_verify_piece(si, piece, share, vg.tokens.as_slice(), vg.positions.as_slice(),
-                        pi + 1 == pieces.len());
+                    let queued = match piece {
+                        Some(piece) => self.queue_verify_piece(si, piece, share, vg.tokens.as_slice(), vg.positions.as_slice(),
+                            pi + 1 == pieces.len(), every),
+                        None => self.head_share_score(n, whole),
+                    };
                     let ended = airun_cuda::Graph::end_capture(&self.states[si].stream);
                     self.defer = false;
                     self.skip_logits = false;
                     match queued.and_then(|_| Ok(ended?)) {
+                        Ok(g) if every => vg.whole[usize::from(rest)] = Some(g),
                         Ok(g) => vg.graphs[si].push(g),
                         Err(e) => {
                             vg.graphs[si].clear();
@@ -2186,10 +2218,21 @@ impl Runtime {
                     result = self.pool_start(n, true, true);
                     if result.is_err() { break 'shards; }
                 }
-                result = vg.graphs[si][pi].launch(&self.states[si].stream).map_err(Into::into);
+                let graph = if every { vg.whole[usize::from(rest)].as_ref() } else { vg.graphs[si].get(pi) };
+                let graph = graph.ok_or_else(|| CoreError::Other("a verify without its graph; this is a bug".into()));
+                result = graph.and_then(|g| Ok(g.launch(&self.states[si].stream)?));
                 if result.is_err() { break 'shards; }
                 // The pool has until the first layer routes.
                 if si == 0 && pi == 0 {
+                    if first {
+                        match self.ple_expect(n) {
+                            Ok(shared) => (ple_shared, unstaged) = (shared, shared),
+                            Err(e) => {
+                                result = Err(e);
+                                break 'shards;
+                            }
+                        }
+                    }
                     result = self.pool_launch(n, false, true);
                     if result.is_err() { break 'shards; }
                 }
@@ -2301,13 +2344,12 @@ impl Runtime {
     }
 
     /// One graph's worth of [`Self::verify_shards`]: a piece of shard `si`'s
-    /// layers (`last` of them), or with None its part of the output head.
-    fn queue_verify_piece(&mut self, si: usize, piece: Option<&DecodePiece>, share: Option<usize>, tokens: &[i32],
-        positions: &[i32], last: bool) -> Result<()> {
+    /// layers (`last` of them); `whole`: as [`Self::head_share_rest`].
+    fn queue_verify_piece(&mut self, si: usize, piece: &DecodePiece, share: Option<usize>, tokens: &[i32],
+        positions: &[i32], last: bool, whole: bool) -> Result<()> {
         let n = tokens.len();
-        let Some(piece) = piece else { return self.head_share_score(n) };
         if piece.output && share.is_some() {
-            return self.head_share_rest(n);
+            return self.head_share_rest(n, whole);
         }
         self.queue_piece(si, piece, tokens, positions)?;
         if piece.output {
@@ -2568,6 +2610,7 @@ impl Runtime {
                 {
                     let sp = self.spec.as_mut().expect("set up by spec_init");
                     sp.cands_wanted = sampling && !sparse_off() && sampler.sparse_rank().is_some();
+                    sp.whole_wanted = sampling && !sp.cands_wanted;
                     sp.cands_rows = 0;
                 }
                 // What the drafts were drawn from: the next ones' may take its
